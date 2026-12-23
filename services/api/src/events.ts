@@ -10,7 +10,11 @@ export type EventType =
   | "order.updated" | "order.closed" | "order.cancelled"
   | "item.updated" | "table.updated" | "cash.updated"
   | "alert.call_waiter" | "alert.bill_requested"
-  | "payment.updated" | "fiscal.updated" | "print.updated";
+  | "payment.updated" | "fiscal.updated" | "print.updated"
+  // Câmeras/edge/alertas (migration 0008): o web recarrega alertas,
+  // ocupação e câmeras ao receber estes eventos.
+  | "alert.created" | "alert.updated"
+  | "occupancy.updated" | "camera.updated";
 
 export interface TenantEvent {
   type: EventType;
@@ -21,12 +25,16 @@ export interface TenantEvent {
   paymentIntentId?: string;
   fiscalDocumentId?: string;
   printJobId?: string;
+  alertId?: string;
+  cameraId?: string;
+  zoneId?: string;
   at: string;
 }
 
 export type TenantEventIds = {
   orderId?: string; tableId?: string; itemId?: string;
   paymentIntentId?: string; fiscalDocumentId?: string; printJobId?: string;
+  alertId?: string; cameraId?: string; zoneId?: string;
 };
 
 type Listener = (event: TenantEvent) => void;

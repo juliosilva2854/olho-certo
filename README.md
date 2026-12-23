@@ -6,18 +6,22 @@ Takeat, Sischef, Colibri/TOTVS) e com um diferencial: **visão computacional no
 salão** para detectar mesa vaga, cliente esperando, mesa pedindo atenção e
 outros eventos, cruzando câmera + estado do pedido no PDV.
 
-> Status: **refatoração visual/UX completa + customização do tenant**
-> implementadas em 22/12/2026 (visual acolhedor e suave, design system
-> novo, tema claro/escuro, 8 cores de acento por estabelecimento,
-> densidade, sidebar agrupada recolhível, busca Ctrl+K, onboarding
-> guiado; ver `docs/ux-referencias.md`), sobre dashboard + admin da
-> plataforma e
+> Status: **Fase 5 — câmera e alertas** implementada em 22/12/2026
+> (câmeras/zonas por mesa, edge local em Python com pareamento por
+> token, motor de 7 regras cruzando ocupação + PDV/KDS, central de
+> alertas ao vivo, simulador sandbox; ver `docs/camera-e-alertas.md`),
+> sobre a refatoração visual/UX completa + customização do tenant
+> (visual acolhedor e suave, design system novo, tema claro/escuro, 8
+> cores de acento por estabelecimento, densidade, sidebar agrupada
+> recolhível, busca Ctrl+K, onboarding guiado; ver
+> `docs/ux-referencias.md`), sobre dashboard + admin da plataforma e
 > sobre as fases 1–4 (fundação multi-tenant, catálogo/salão,
 > pedidos/PDV/KDS/QR e pagamentos/fiscal como adaptadores **simulados
 > (sandbox)**: nenhum provedor real conectado, nenhuma nota com valor
 > fiscal). Dashboard interativo do estabelecimento, admin do SaaS
 > (planos/status, suspender/reativar), convite de membro por link e
-> recuperação de senha. 44 testes de API passando. Nome de trabalho:
+> recuperação de senha. 54 testes de API + 27 do camera-edge passando.
+Nome de trabalho:
 > **Olho Certo** ("Seu salão, no olho certo."). Arquitetura e roadmap:
 > [`docs/arquitetura.md`](docs/arquitetura.md); adaptadores:
 > [`docs/integracoes.md`](docs/integracoes.md); gestão:
@@ -168,8 +172,12 @@ Detalhes: [`services/api/README.md`](services/api/README.md) e
   (tema/densidade/sidebar), menus agrupados, command palette Ctrl+K,
   microinterações com `prefers-reduced-motion`, onboarding guiado
   (ver `docs/ux-referencias.md`).
-- **Fase 5 — Câmera/alertas**: edge RTSP/ONVIF, zonas por mesa, regras de
-  alerta ligadas aos eventos reais.
+- **Fase 5 — Câmera/alertas** ✅: câmeras e zonas por mesa, edge local
+  (Python, pareamento por token, fontes/detectores plugáveis), motor de
+  7 regras cruzando ocupação + PDV/KDS com dedupe/auto-resolve, central
+  de alertas ao vivo, simulador sandbox (ver `docs/camera-e-alertas.md`).
+  Hardware real (câmera RTSP, modelo de detecção calibrado) é o próximo
+  passo de validação.
 - **Fase 6 — Delivery/integrações**: iFood/99Food, WhatsApp, estoque/CMV,
   financeiro/DRE, fidelidade, BI multi-loja.
 

@@ -7,6 +7,17 @@
 import { api, unwrapItem, unwrapList } from "./api";
 import type {
   AccentColor,
+  AlertRule,
+  AlertSeverity,
+  AlertStatus,
+  AlertType,
+  Camera,
+  CameraStatus,
+  CameraZone,
+  EdgeDevice,
+  Occupancy,
+  SalonAlert,
+  ZonePoint,
   AdminOverview,
   AdminTenant,
   AdminTenantDetail,
@@ -1318,4 +1329,351 @@ export async function updateMyPreferences(
   return normalizePreferences(
     unwrapItem<Partial<UserPreferences>>(data, "preferences"),
   );
+}
+
+// ---- Câmeras, zonas, regras, alertas, ocupação, edge e simulador ----
+// A câmera guarda host/caminho RTSP + secretRef (referência do segredo
+// no edge). URL RTSP com senha embutida é rejeitada pela API — e a tela
+// nem deixa enviar, para a senha não trafegar.
+
+/** Lista aceitando a chave do recurso ou variantes plausíveis do contrato. */
+function unwrapAny<T>(data: unknown, keys: string[]): T[] {
+  for (const key of keys) {
+    const list = unwrapList<T>(data, key);
+    if (list.length > 0) return list;
+  }
+  return unwrapList<T>(data, keys[0] ?? "items");
+}
+
+const ALERT_TYPES: AlertType[] = [
+  "mesa_vaga",
+  "esperando_atendimento",
+  "esperando_pedido",
+  "mesa_ociosa",
+  "conta_pedida_sem_pagamento",
+  "camera_offline",
+  "salao_cheio",
+];
+
+function normalizeCamera(raw: Partial<Camera>, tenantId: string): Camera {
+  return {
+    id: String(raw.id ?? ""),
+    tenantId: typeof raw.tenantId === "string" ? raw.tenantId : tenantId,
+    name: raw.name ?? "Câmera",
+    areaId: strOrNull(raw.areaId),
+    rtspHost: raw.rtspHost ?? "",
+    rtspPath: raw.rtspPath ?? "",
+    secretRef: strOrNull(raw.secretRef),
+    status:
+      raw.status === "online" || raw.status === "offline"
+        ? raw.status
+        : "unknown",
+    lastHeartbeatAt: strOrNull(raw.lastHeartbeatAt),
+    createdAt: raw.createdAt ?? "",
+    updatedAt: raw.updatedAt ?? "",
+  };
+}
+
+export async function listCameras(tenantId: string): Promise<Camera[]> {
+  const data = await api<unknown>(`${base(tenantId)}/cameras`);
+  return unwrapList<Partial<Camera>>(data, "cameras")
+    .map((c) => normalizeCamera(c, tenantId))
+    .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+}
+
+export interface CameraInput {
+  name: string;
+  areaId?: string | null;
+  /** Alternativa a rtspHost/rtspPath — sem senha embutida. */
+  rtspUrl?: string;
+  rtspHost?: string;
+  rtspPath?: string;
+  secretRef?: string | null;
+}
+
+export async function createCamera(
+  tenantId: string,
+  input: CameraInput,
+): Promise<Camera> {
+  const data = await api<unknown>(`${base(tenantId)}/cameras`, {
+    method: "POST",
+    body: input,
+  });
+  return normalizeCamera(unwrapItem<Partial<Camera>>(data, "camera"), tenantId);
+}
+
+export async function updateCamera(
+  tenantId: string,
+  cameraId: string,
+  input: Partial<CameraInput>,
+): Promise<Camera> {
+  const data = await api<unknown>(`${base(tenantId)}/cameras/${cameraId}`, {
+    method: "PATCH",
+    body: input,
+  });
+  return normalizeCamera(unwrapItem<Partial<Camera>>(data, "camera"), tenantId);
+}
+
+export async function deleteCamera(
+  tenantId: string,
+  cameraId: string,
+): Promise<void> {
+  await api(`${base(tenantId)}/cameras/${cameraId}`, { method: "DELETE" });
+}
+
+// Zonas: polígono normalizado 0–1 sobre a imagem, vinculado a uma mesa.
+
+function normalizeZone(raw: Partial<CameraZone>, tenantId: string): CameraZone {
+  const polygon = (Array.isArray(raw.polygon) ? raw.polygon : [])
+    .map((point) => ({
+      x: Math.min(1, Math.max(0, num((point as ZonePoint)?.x))),
+      y: Math.min(1, Math.max(0, num((point as ZonePoint)?.y))),
+    }))
+    .filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y));
+  return {
+    id: String(raw.id ?? ""),
+    tenantId: typeof raw.tenantId === "string" ? raw.tenantId : tenantId,
+    cameraId: String(raw.cameraId ?? ""),
+    tableId: String(raw.tableId ?? ""),
+    polygon,
+  };
+}
+
+export async function listCameraZones(
+  tenantId: string,
+): Promise<CameraZone[]> {
+  const data = await api<unknown>(`${base(tenantId)}/camera-zones`);
+  return unwrapAny<Partial<CameraZone>>(data, ["zones", "cameraZones"]).map((z) =>
+    normalizeZone(z, tenantId),
+  );
+}
+
+export interface CameraZoneInput {
+  cameraId: string;
+  tableId: string;
+  polygon: ZonePoint[];
+}
+
+export async function createCameraZone(
+  tenantId: string,
+  input: CameraZoneInput,
+): Promise<CameraZone> {
+  const data = await api<unknown>(`${base(tenantId)}/camera-zones`, {
+    method: "POST",
+    body: input,
+  });
+  return normalizeZone(unwrapItem<Partial<CameraZone>>(data, "zone"), tenantId);
+}
+
+export async function updateCameraZone(
+  tenantId: string,
+  zoneId: string,
+  input: Partial<CameraZoneInput>,
+): Promise<CameraZone> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/camera-zones/${zoneId}`,
+    { method: "PATCH", body: input },
+  );
+  return normalizeZone(unwrapItem<Partial<CameraZone>>(data, "zone"), tenantId);
+}
+
+export async function deleteCameraZone(
+  tenantId: string,
+  zoneId: string,
+): Promise<void> {
+  await api(`${base(tenantId)}/camera-zones/${zoneId}`, { method: "DELETE" });
+}
+
+// Regras de alerta (7 tipos; em salao_cheio o limiar é percentual).
+
+function normalizeAlertRule(raw: Partial<AlertRule>): AlertRule | null {
+  if (!ALERT_TYPES.includes(raw.type as AlertType)) return null;
+  return {
+    type: raw.type as AlertType,
+    enabled: raw.enabled === true,
+    thresholdMinutes: Math.max(0, num(raw.thresholdMinutes)),
+    severity:
+      raw.severity === "warning" || raw.severity === "critical"
+        ? raw.severity
+        : "info",
+  };
+}
+
+export async function getAlertRules(tenantId: string): Promise<AlertRule[]> {
+  const data = await api<unknown>(`${base(tenantId)}/alert-rules`);
+  return unwrapAny<Partial<AlertRule>>(data, ["rules", "alertRules"])
+    .map(normalizeAlertRule)
+    .filter((rule): rule is AlertRule => rule !== null);
+}
+
+export async function updateAlertRules(
+  tenantId: string,
+  rules: AlertRule[],
+): Promise<AlertRule[]> {
+  const data = await api<unknown>(`${base(tenantId)}/alert-rules`, {
+    method: "PUT",
+    body: { rules },
+  });
+  const saved = unwrapAny<Partial<AlertRule>>(data, ["rules", "alertRules"])
+    .map(normalizeAlertRule)
+    .filter((rule): rule is AlertRule => rule !== null);
+  return saved.length > 0 ? saved : rules;
+}
+
+// Alertas gerados pelas regras.
+
+function normalizeAlert(raw: Partial<SalonAlert>): SalonAlert {
+  const acknowledgedBy =
+    typeof raw.acknowledgedBy === "string"
+      ? raw.acknowledgedBy
+      : raw.acknowledgedBy && typeof raw.acknowledgedBy === "object"
+        ? strOrNull(
+            (raw.acknowledgedBy as Record<string, unknown>).name as string,
+          )
+        : null;
+  return {
+    id: String(raw.id ?? ""),
+    type: ALERT_TYPES.includes(raw.type as AlertType)
+      ? (raw.type as AlertType)
+      : "mesa_vaga",
+    tableId: strOrNull(raw.tableId),
+    cameraId: strOrNull(raw.cameraId),
+    status:
+      raw.status === "acknowledged" || raw.status === "resolved"
+        ? raw.status
+        : "active",
+    severity: (raw.severity === "warning" || raw.severity === "critical"
+      ? raw.severity
+      : "info") as AlertSeverity,
+    message: typeof raw.message === "string" ? raw.message : "",
+    createdAt: raw.createdAt ?? "",
+    resolvedAt: strOrNull(raw.resolvedAt),
+    acknowledgedBy,
+    silencedUntil: strOrNull(raw.silencedUntil),
+  };
+}
+
+export async function listAlerts(
+  tenantId: string,
+  status?: AlertStatus,
+): Promise<SalonAlert[]> {
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  const data = await api<unknown>(`${base(tenantId)}/alerts${query}`);
+  return unwrapList<Partial<SalonAlert>>(data, "alerts").map(normalizeAlert);
+}
+
+/** Reconhece o alerta; silenceMinutes silencia repetições por esse tempo. */
+export async function ackAlert(
+  tenantId: string,
+  alertId: string,
+  silenceMinutes?: number,
+): Promise<void> {
+  await api(`${base(tenantId)}/alerts/${alertId}/ack`, {
+    method: "POST",
+    body: silenceMinutes ? { silenceMinutes } : {},
+  });
+}
+
+export async function resolveAlert(
+  tenantId: string,
+  alertId: string,
+): Promise<void> {
+  await api(`${base(tenantId)}/alerts/${alertId}/resolve`, {
+    method: "POST",
+    body: {},
+  });
+}
+
+// Ocupação detectada por mesa (edge real ou simulador).
+
+export async function listOccupancy(
+  tenantId: string,
+): Promise<Occupancy[]> {
+  const data = await api<unknown>(`${base(tenantId)}/occupancy`);
+  return unwrapAny<Partial<Occupancy>>(data, ["occupancy", "occupancies"]).map((row) => ({
+    tableId: String(row.tableId ?? ""),
+    zoneId: strOrNull(row.zoneId),
+    people: Math.max(0, Math.round(num(row.people))),
+    confidence: num(row.confidence),
+    source: row.source === "simulated" ? "simulated" : "edge",
+    updatedAt: row.updatedAt ?? "",
+  }));
+}
+
+// Agentes edge pareados. O token só aparece na criação.
+
+function normalizeEdgeDevice(raw: Record<string, unknown>): EdgeDevice {
+  return {
+    id: String(raw.id ?? ""),
+    name: typeof raw.name === "string" && raw.name ? raw.name : "Agente edge",
+    lastSeenAt:
+      strOrNull(raw.lastSeenAt as string) ??
+      strOrNull(raw.lastHeartbeatAt as string) ??
+      strOrNull(raw.lastSeen as string),
+    version:
+      strOrNull(raw.version as string) ??
+      strOrNull(raw.agentVersion as string) ??
+      strOrNull(raw.appVersion as string),
+    createdAt: strOrNull(raw.createdAt as string),
+  };
+}
+
+export async function listEdgeDevices(
+  tenantId: string,
+): Promise<EdgeDevice[]> {
+  const data = await api<unknown>(`${base(tenantId)}/edge-devices`);
+  return unwrapAny<Record<string, unknown>>(data, ["devices", "edgeDevices"]).map(
+    normalizeEdgeDevice,
+  );
+}
+
+export async function createEdgeDevice(
+  tenantId: string,
+  name: string,
+): Promise<{ device: EdgeDevice; token: string }> {
+  const data = await api<Record<string, unknown>>(
+    `${base(tenantId)}/edge-devices`,
+    { method: "POST", body: { name } },
+  );
+  const deviceRaw =
+    data.device && typeof data.device === "object"
+      ? (data.device as Record<string, unknown>)
+      : data;
+  return {
+    device: normalizeEdgeDevice(deviceRaw),
+    token: typeof data.token === "string" ? data.token : "",
+  };
+}
+
+export async function deleteEdgeDevice(
+  tenantId: string,
+  deviceId: string,
+): Promise<void> {
+  await api(`${base(tenantId)}/edge-devices/${deviceId}`, {
+    method: "DELETE",
+  });
+}
+
+// Simulador sandbox: ocupação e câmera sem hardware, para demonstração.
+
+export async function simulateOccupancy(
+  tenantId: string,
+  tableId: string,
+  people: number,
+): Promise<void> {
+  await api(`${base(tenantId)}/simulator/occupancy`, {
+    method: "POST",
+    body: { tableId, people },
+  });
+}
+
+export async function simulateCamera(
+  tenantId: string,
+  cameraId: string,
+  status: Extract<CameraStatus, "online" | "offline">,
+): Promise<void> {
+  await api(`${base(tenantId)}/simulator/camera`, {
+    method: "POST",
+    body: { cameraId, status },
+  });
 }

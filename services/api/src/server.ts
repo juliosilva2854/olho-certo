@@ -27,6 +27,7 @@ const app = buildApp(store, {
   platformAdminEmails: config.platformAdminEmails,
   appBaseUrl: config.appBaseUrl,
   nodeEnv: config.nodeEnv,
+  alertScanSeconds: config.alertScanSeconds,
 });
 await app.listen({ port: config.port, host: config.host });
 console.log(`Olho Certo API ouvindo em http://${config.host}:${config.port}`);

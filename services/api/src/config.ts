@@ -11,6 +11,11 @@ export interface ServerConfig {
   /** Base do web p/ links de e-mail (recuperação de senha). */
   appBaseUrl?: string;
   nodeEnv?: string;
+  /**
+   * Varredura periódica do motor de alertas (segundos).
+   * Env ALERT_SCAN_SECONDS; padrão 60; 0 desliga.
+   */
+  alertScanSeconds: number;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
@@ -38,5 +43,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       .split(",").map((e) => e.trim().toLowerCase()).filter(Boolean),
     appBaseUrl: env.APP_BASE_URL || undefined,
     nodeEnv: env.NODE_ENV,
+    // Motor de alertas: varredura a cada N segundos (alertas por
+    // tempo, ex.: esperando_pedido, disparam mesmo sem evento novo).
+    // 0 desliga; valor inválido cai no padrão de 60s.
+    alertScanSeconds: (() => {
+      const raw = env.ALERT_SCAN_SECONDS;
+      if (raw === undefined || raw.trim() === "") return 60;
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : 60;
+    })(),
   };
 }

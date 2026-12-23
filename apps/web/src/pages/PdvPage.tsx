@@ -3,6 +3,7 @@
 // Atualiza sozinho via SSE (polling de 15s se o SSE cair).
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { alertSeverityIcon, useSalonAlerts } from "../alerts-context";
 import { ApiError, errorMessage } from "../api";
 import { useAuth } from "../auth";
 import {
@@ -19,6 +20,8 @@ import { elapsedSecondsSince, formatElapsed, formatPrice } from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
 import { createOrder, listAreas, listOpenOrders, listTables } from "../resources";
 import {
+  ALERT_SEVERITY_WEIGHT,
+  ALERT_TYPE_LABELS,
   ORDER_TYPE_LABELS,
   STATUS_LABELS,
   STATUS_ORDER,
@@ -27,6 +30,7 @@ import {
   type DiningTable,
   type OrderSummary,
   type OrderType,
+  type SalonAlert,
   type TableStatus,
 } from "../types";
 import type { Page } from "../App";
@@ -37,6 +41,7 @@ type CounterOrderType = Exclude<OrderType, "table">;
 export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
   const { activeTenant } = useAuth();
   const toast = useToast();
+  const { alertsByTable } = useSalonAlerts();
   const now = useNow(5000);
   const tenantId = activeTenant?.id;
 
@@ -110,6 +115,23 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
         : "occupied";
     }
     return table.status;
+  }
+
+  /** Alerta mais grave em aberto na mesa (ícone/pulso no mapa e na lista). */
+  function topAlert(tableId: string): SalonAlert | null {
+    const list = alertsByTable.get(tableId);
+    if (!list || list.length === 0) return null;
+    return [...list].sort(
+      (a, b) =>
+        ALERT_SEVERITY_WEIGHT[b.severity] - ALERT_SEVERITY_WEIGHT[a.severity],
+    )[0] ?? null;
+  }
+
+  function alertTitle(table: DiningTable): string {
+    const list = alertsByTable.get(table.id) ?? [];
+    if (list.length === 0) return "";
+    const names = list.map((a) => ALERT_TYPE_LABELS[a.type]).join(", ");
+    return ` · ${list.length} ${list.length === 1 ? "alerta" : "alertas"}: ${names}`;
   }
 
   const stats = useMemo(() => {
@@ -270,16 +292,28 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                     {visibleTables.map((table) => {
                       const order = orderByTable.get(table.id);
                       const status = displayStatus(table);
+                      const alert = topAlert(table.id);
+                      const alertCount = alertsByTable.get(table.id)?.length ?? 0;
                       return (
                         <button
                           key={table.id}
                           type="button"
-                          className={`map-table shape-${table.shape} status-${status}`}
+                          className={`map-table shape-${table.shape} status-${status}${alert ? ` map-table-alert map-table-alert-${alert.severity}` : ""}`}
                           style={{ left: `${table.posX}%`, top: `${table.posY}%` }}
-                          title={`${table.label} · ${STATUS_LABELS[status]}${order ? ` · ${formatPrice(order.totalCents)}` : ""}`}
+                          title={`${table.label} · ${STATUS_LABELS[status]}${order ? ` · ${formatPrice(order.totalCents)}` : ""}${alertTitle(table)}`}
+                          aria-label={`${table.label}, ${STATUS_LABELS[status]}${alertTitle(table)}`}
                           disabled={busyTableId === table.id}
                           onClick={() => handleTableClick(table)}
                         >
+                          {alert && (
+                            <span
+                              className={`map-table-alert-badge map-table-alert-badge-${alert.severity}`}
+                              aria-hidden="true"
+                            >
+                              <Icon name={alertSeverityIcon(alert.severity)} size={13} />
+                              {alertCount > 1 ? alertCount : null}
+                            </span>
+                          )}
                           <span className="map-table-label">{table.label}</span>
                           {order ? (
                             <>
@@ -304,6 +338,12 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                         {STATUS_LABELS[status]}
                       </li>
                     ))}
+                    <li>
+                      <span className="map-legend-alert" aria-hidden="true">
+                        <Icon name="bell" size={12} />
+                      </span>
+                      Com alerta ativo
+                    </li>
                   </ul>
                 </div>
               ) : (
@@ -311,18 +351,30 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                   {visibleTables.map((table) => {
                     const order = orderByTable.get(table.id);
                     const status = displayStatus(table);
+                    const alert = topAlert(table.id);
+                    const alertCount = alertsByTable.get(table.id)?.length ?? 0;
                     return (
                       <button
                         key={table.id}
                         type="button"
-                        className={`pdv-table-card status-${status}`}
+                        className={`pdv-table-card status-${status}${alert ? ` pdv-table-card-alert pdv-table-card-alert-${alert.severity}` : ""}`}
+                        aria-label={`${table.label}, ${STATUS_LABELS[status]}${alertTitle(table)}`}
                         disabled={busyTableId === table.id}
                         onClick={() => handleTableClick(table)}
                       >
                         <span className="pdv-table-head">
                           <strong>{table.label}</strong>
-                          <span className="badge badge-status">
-                            {STATUS_LABELS[status]}
+                          <span className="badge-row">
+                            {alert && (
+                              <span className={`badge badge-severity-${alert.severity}`}>
+                                <Icon name={alertSeverityIcon(alert.severity)} size={13} />
+                                {alertCount} {alertCount === 1 ? "alerta" : "alertas"}:{" "}
+                                {ALERT_TYPE_LABELS[alert.type]}
+                              </span>
+                            )}
+                            <span className="badge badge-status">
+                              {STATUS_LABELS[status]}
+                            </span>
                           </span>
                         </span>
                         {order ? (

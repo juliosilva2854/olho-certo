@@ -12,6 +12,7 @@ import {
   type FormEvent,
   type ReactNode,
 } from "react";
+import { useSalonAlerts } from "./alerts-context";
 import { errorMessage } from "./api";
 import { useAuth } from "./auth";
 import {
@@ -24,6 +25,7 @@ import { Icon, type IconName } from "./icons";
 import { initials } from "./lib";
 import { AdminPage } from "./pages/AdminPage";
 import { AuthPage } from "./pages/AuthPage";
+import { CamerasPage } from "./pages/CamerasPage";
 import { CashPage } from "./pages/CashPage";
 import { CatalogPage } from "./pages/CatalogPage";
 import { HomePage } from "./pages/HomePage";
@@ -45,6 +47,7 @@ export type Page =
   | "home"
   | "pdv"
   | "kds"
+  | "cameras"
   | "catalog"
   | "salon"
   | "cash"
@@ -72,6 +75,7 @@ const NAV_GROUPS: NavGroup[] = [
       { page: "home", label: "Início", icon: "home", keywords: "dashboard vendas resumo" },
       { page: "pdv", label: "PDV", icon: "pdv", keywords: "mesas comandas pedidos balcão" },
       { page: "kds", label: "KDS", icon: "kds", keywords: "cozinha bar produção pedidos" },
+      { page: "cameras", label: "Câmeras e Alertas", icon: "camera", keywords: "câmeras alertas ocupação zonas edge mesa vaga salão cheio simulador" },
       { page: "cash", label: "Caixa", icon: "cash", keywords: "turno sangria suprimento fechar" },
     ],
   },
@@ -102,6 +106,8 @@ export function App() {
   const { settings, sidebarCollapsed, setSidebarCollapsed, savePreferences, preferences } =
     useAppearance();
   const toast = useToast();
+  const { activeCount: activeAlerts, criticalCount: criticalAlerts } =
+    useSalonAlerts();
   const isPlatformAdmin = user?.platformRole === "admin";
   const [page, setPage] = useState<Page>("home");
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -186,6 +192,20 @@ export function App() {
     if (item.page === "admin") {
       return <span className="nav-badge">plataforma</span>;
     }
+    if (item.page === "cameras" && activeAlerts > 0) {
+      return (
+        <span
+          className={`nav-badge nav-badge-alert${criticalAlerts > 0 ? " nav-badge-alert-critical" : ""}`}
+          title={`${activeAlerts} ${activeAlerts === 1 ? "alerta ativo" : "alertas ativos"}${criticalAlerts > 0 ? ` (${criticalAlerts} crítico${criticalAlerts === 1 ? "" : "s"})` : ""}`}
+        >
+          {activeAlerts}
+          <span className="sr-only">
+            {" "}
+            {activeAlerts === 1 ? "alerta ativo" : "alertas ativos"}
+          </span>
+        </span>
+      );
+    }
     return null;
   }
 
@@ -211,7 +231,9 @@ export function App() {
             ? "Restrito ao seu papel"
             : item.page === "kds" && activeTenant.role === "kitchen"
               ? "Sua tela principal"
-              : undefined,
+              : item.page === "cameras" && activeAlerts > 0
+                ? `${activeAlerts} ${activeAlerts === 1 ? "alerta ativo" : "alertas ativos"}`
+                : undefined,
         icon: item.icon,
         keywords: item.keywords,
         run: () => goTo(item.page),
@@ -326,7 +348,11 @@ export function App() {
                     .filter(Boolean)
                     .join(" ")}
                   aria-current={page === item.page ? "page" : undefined}
-                  aria-label={item.label}
+                  aria-label={
+                    item.page === "cameras" && activeAlerts > 0
+                      ? `${item.label} (${activeAlerts} ${activeAlerts === 1 ? "alerta ativo" : "alertas ativos"})`
+                      : item.label
+                  }
                   title={navTitle(item)}
                   onClick={() => goTo(item.page)}
                 >
@@ -371,7 +397,7 @@ export function App() {
 
         {/* key por tenant: trocar de estabelecimento recarrega as telas. */}
         <main
-          className={`shell-content${page === "pdv" || page === "kds" || page === "admin" ? " shell-content-wide" : ""}`}
+          className={`shell-content${page === "pdv" || page === "kds" || page === "cameras" || page === "admin" ? " shell-content-wide" : ""}`}
           key={activeTenant.id}
         >
           {/* Tenant suspenso: aviso claro no lugar das telas (o Admin da
@@ -385,6 +411,7 @@ export function App() {
               {page === "home" && <HomePage onNavigate={setPage} />}
               {page === "pdv" && <PdvPage onNavigate={setPage} />}
               {page === "kds" && <KdsPage />}
+              {page === "cameras" && <CamerasPage />}
               {page === "catalog" && <CatalogPage />}
               {page === "salon" && <SalonPage />}
               {page === "cash" && <CashPage />}
@@ -425,8 +452,25 @@ export function App() {
             aria-expanded={mobileSheetOpen}
             onClick={() => setMobileSheetOpen(true)}
           >
-            <Icon name="menu" size={23} />
+            <span className="mobile-nav-icon">
+              <Icon name="menu" size={23} />
+              {activeAlerts > 0 && (
+                <span
+                  className={`mobile-nav-badge${criticalAlerts > 0 ? " mobile-nav-badge-critical" : ""}`}
+                  aria-hidden="true"
+                >
+                  {activeAlerts}
+                </span>
+              )}
+            </span>
             Mais
+            {activeAlerts > 0 && (
+              <span className="sr-only">
+                ({activeAlerts}{" "}
+                {activeAlerts === 1 ? "alerta ativo" : "alertas ativos"} em
+                Câmeras e Alertas)
+              </span>
+            )}
           </button>
         </nav>
       </div>

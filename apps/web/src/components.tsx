@@ -103,7 +103,7 @@ export function TenantAvatar({
 
 interface Toast {
   id: number;
-  kind: "success" | "error" | "info";
+  kind: "success" | "error" | "info" | "warning";
   message: string;
 }
 
@@ -111,6 +111,7 @@ const TOAST_ICONS: Record<Toast["kind"], IconName> = {
   success: "check",
   error: "alert",
   info: "info",
+  warning: "bell",
 };
 
 const ToastContext = createContext<(kind: Toast["kind"], message: string) => void>(

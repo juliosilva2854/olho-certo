@@ -53,7 +53,14 @@ export type IconName =
   | "pix"
   | "card"
   | "sparkle"
-  | "menu";
+  | "menu"
+  | "camera"
+  | "camera-off"
+  | "users"
+  | "bell-off"
+  | "polygon"
+  | "flask"
+  | "cpu";
 
 const PATHS: Record<IconName, ReactNode> = {
   home: (
@@ -303,6 +310,55 @@ const PATHS: Record<IconName, ReactNode> = {
     <path d="M12 3.5 13.8 9l5.7 1.8-5.7 1.8L12 18l-1.8-5.4L4.5 10.8 10.2 9Z" />
   ),
   menu: <path d="M4.5 7h15M4.5 12h15M4.5 17h15" />,
+  camera: (
+    <>
+      <rect x="3" y="7" width="12.5" height="10" rx="2.5" />
+      <path d="m15.5 10.8 5-2.8v8l-5-2.8" />
+      <circle cx="9.2" cy="12" r="2.4" />
+    </>
+  ),
+  "camera-off": (
+    <>
+      <rect x="3" y="7" width="12.5" height="10" rx="2.5" />
+      <path d="m15.5 10.8 5-2.8v8l-5-2.8" />
+      <path d="m4 4 16 16" />
+    </>
+  ),
+  users: (
+    <>
+      <circle cx="9" cy="8.5" r="3.5" />
+      <path d="M3.5 20c.6-3.2 2.8-5 5.5-5s4.9 1.8 5.5 5" />
+      <circle cx="17.5" cy="9.5" r="2.8" />
+      <path d="M16.5 15.2c2 .3 3.5 1.9 4 4.3" />
+    </>
+  ),
+  "bell-off": (
+    <>
+      <path d="M6 16.5v-5a6 6 0 0 1 9.3-5" />
+      <path d="M18 13.5v3l1.5 3h-15l1.5-3" />
+      <path d="M10 21a2.2 2.2 0 0 0 4 0" />
+      <path d="m4 4 16 16" />
+    </>
+  ),
+  polygon: (
+    <>
+      <path d="M8.5 4.5h7l4 6.5-4.5 8H9L4.5 11Z" />
+      <path d="M8.5 4.5h.01M15.5 4.5h.01M19.5 11h.01M15 19h.01M9 19h.01M4.5 11h.01" />
+    </>
+  ),
+  flask: (
+    <>
+      <path d="M10 3.5h4M10.8 3.5v5.2L5.4 18a2 2 0 0 0 1.8 3h9.6a2 2 0 0 0 1.8-3L13.2 8.7V3.5" />
+      <path d="M7.8 14.5h8.4" />
+    </>
+  ),
+  cpu: (
+    <>
+      <rect x="7" y="7" width="10" height="10" rx="2" />
+      <rect x="10.2" y="10.2" width="3.6" height="3.6" rx="1" />
+      <path d="M9.5 7V4M14.5 7V4M9.5 20v-3M14.5 20v-3M7 9.5H4M7 14.5H4M20 9.5h-3M20 14.5h-3" />
+    </>
+  ),
 };
 
 export function Icon({

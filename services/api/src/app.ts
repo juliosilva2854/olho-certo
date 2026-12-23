@@ -10,6 +10,7 @@ import {
   verifyEventTicket, verifyPassword,
 } from "./security.js";
 import { EventBus } from "./events.js";
+import { evaluateAlerts, mergeAlertRules } from "./alerts.js";
 import { isValidTimeZone } from "./analytics.js";
 import { LogEmailAdapter, type EmailAdapter } from "./email.js";
 import {
@@ -20,7 +21,8 @@ import {
   verifyWebhookSignature, type FiscalConfigLike, type PrintWidth,
 } from "./integrations.js";
 import {
-  ACCENT_COLORS, DASHBOARD_RANGES, DENSITIES, FISCAL_DOCUMENT_TYPES,
+  ACCENT_COLORS, ALERT_SEVERITIES, ALERT_TYPES, CAMERA_STATUSES,
+  DASHBOARD_RANGES, DENSITIES, FISCAL_DOCUMENT_TYPES,
   INTEGRATION_TYPES, ITEM_STATUSES,
   ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, PRINT_JOB_KINDS,
   PRINT_JOB_STATUSES, ROLES, STATIONS, TABLE_SHAPES,
@@ -37,7 +39,23 @@ import {
   type TableShape, type TableStatus, type Tenant, type TenantIntegration,
   type TenantSettings, type ThemePreference, type User,
   type UserPreferences,
+  type AlertRuleSetting, type AlertSeverity, type AlertType,
+  type Camera, type CameraPatch, type CameraZone, type EdgeDevice,
+  type OccupancyEvent, type TenantAlert,
 } from "./store.js";
+
+/**
+ * Motor de alertas exposto na instância (testes injetam o relógio:
+ * app.evaluateAlerts(tenantId, new Date(...))). Em produção quem
+ * chama é o hook por evento + a varredura periódica.
+ */
+declare module "fastify" {
+  interface FastifyInstance {
+    evaluateAlerts: (
+      tenantId: string, now?: Date,
+    ) => Promise<TenantAlert[]>;
+  }
+}
 
 export interface AppConfig {
   jwtSecret: string;
@@ -58,6 +76,15 @@ export interface AppConfig {
   appBaseUrl?: string;
   /** NODE_ENV; 'production' nunca loga link de recuperação. */
   nodeEnv?: string;
+  /**
+   * Varredura periódica do motor de alertas, em segundos
+   * (env ALERT_SCAN_SECONDS no server; padrão do server: 60).
+   * Ausente/0 = desligada (testes usam evaluateAlerts com relógio
+   * injetado). A avaliação por evento roda sempre.
+   */
+  alertScanSeconds?: number;
+  /** Relógio injetável (testes); padrão: hora real. */
+  now?: () => Date;
 }
 
 const emailSchema = z.string().trim().toLowerCase().email().max(254);
@@ -404,6 +431,92 @@ const putUserPreferencesSchema = z.object({
   sidebarCollapsed: z.boolean().optional(),
 }).strict();
 
+// ---- Câmeras/zonas/edge/alertas (migration 0008) ----
+// Credencial de câmera nunca em claro: rtspUrl com user:pass@ é
+// rejeitada na rota (400 orientando secretRef). secretRef volta
+// mascarado ("***"), como nas integrações da fase 4.
+const cameraNameSchema = z.string().trim().min(1).max(80);
+const secretRefSchema = z.string().trim().min(1).max(200)
+  .nullable().optional();
+const createCameraSchema = z.object({
+  name: cameraNameSchema,
+  areaId: uuidSchema.nullable().optional(),
+  rtspUrl: z.string().trim().min(1).max(1000).optional(),
+  rtspHost: z.string().trim().max(255).optional(),
+  rtspPath: z.string().trim().min(1).max(500).optional(),
+  secretRef: secretRefSchema,
+});
+const patchCameraSchema = nonEmptyPatch({
+  name: cameraNameSchema.optional(),
+  areaId: uuidSchema.nullable().optional(),
+  rtspUrl: z.string().trim().min(1).max(1000).optional(),
+  rtspHost: z.string().trim().max(255).optional(),
+  rtspPath: z.string().trim().min(1).max(500).optional(),
+  secretRef: secretRefSchema,
+});
+const polygonSchema = z.array(z.object({
+  x: z.number().finite().min(0).max(1),
+  y: z.number().finite().min(0).max(1),
+})).min(3).max(100);
+const createZoneSchema = z.object({
+  cameraId: uuidSchema,
+  tableId: uuidSchema,
+  polygon: polygonSchema,
+});
+const patchZoneSchema = nonEmptyPatch({
+  cameraId: uuidSchema.optional(),
+  tableId: uuidSchema.optional(),
+  polygon: polygonSchema.optional(),
+});
+const alertTypeSchema = z.enum(
+  ALERT_TYPES as [AlertType, ...AlertType[]]);
+const alertSeveritySchema = z.enum(
+  ALERT_SEVERITIES as [AlertSeverity, ...AlertSeverity[]]);
+const putAlertRulesSchema = z.object({
+  rules: z.array(z.object({
+    type: alertTypeSchema,
+    enabled: z.boolean().optional(),
+    thresholdMinutes: z.number().finite().min(0).max(10_080).optional(),
+    severity: alertSeveritySchema.optional(),
+  })).min(1).max(7),
+});
+const listAlertsQuerySchema = z.object({
+  status: z.enum(["active", "acknowledged", "resolved", "all"]).optional(),
+});
+const ackAlertSchema = z.object({
+  silenceMinutes: z.number().finite().positive().max(10_080).optional(),
+});
+const createEdgeDeviceSchema = z.object({ name: cameraNameSchema });
+const peopleSchema = z.number().int().min(0).max(1000);
+const confidenceSchema = z.number().finite().min(0).max(1).optional();
+const cameraStatusSchema = z.enum(
+  CAMERA_STATUSES as ["online", "offline", "unknown"]);
+const edgeHeartbeatSchema = z.object({
+  version: z.string().trim().min(1).max(60).optional(),
+  cameras: z.array(z.object({
+    cameraId: uuidSchema, status: cameraStatusSchema,
+  })).max(200).optional(),
+});
+const edgeOccupancySchema = z.object({
+  zoneId: uuidSchema.optional(),
+  tableId: uuidSchema.optional(),
+  people: peopleSchema,
+  confidence: confidenceSchema,
+});
+const edgeCameraStatusSchema = z.object({
+  cameraId: uuidSchema,
+  status: z.enum(["online", "offline"]),
+});
+const simulatorOccupancySchema = z.object({
+  tableId: uuidSchema,
+  people: peopleSchema,
+  confidence: confidenceSchema,
+});
+const simulatorCameraSchema = z.object({
+  cameraId: uuidSchema,
+  status: z.enum(["online", "offline"]),
+});
+
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
 const publicOrderItem = (i: OrderItem) => ({
@@ -569,6 +682,39 @@ const publicTable = (t: DiningTable) => ({
   active: t.active,
   createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString(),
 });
+/** secretRef nunca volta em claro: só "***" quando presente. */
+const publicCamera = (c: Camera) => ({
+  id: c.id, tenantId: c.tenantId, name: c.name, areaId: c.areaId,
+  rtspHost: c.rtspHost, rtspPath: c.rtspPath,
+  secretRef: c.secretRef ? "***" : null,
+  status: c.status, lastHeartbeatAt: iso(c.lastHeartbeatAt),
+  createdAt: c.createdAt.toISOString(), updatedAt: c.updatedAt.toISOString(),
+});
+const publicZone = (z: CameraZone) => ({
+  id: z.id, tenantId: z.tenantId, cameraId: z.cameraId,
+  tableId: z.tableId, polygon: z.polygon,
+  createdAt: z.createdAt.toISOString(), updatedAt: z.updatedAt.toISOString(),
+});
+/** Dispositivo edge sem token/hash: o token só vai na criação. */
+const publicEdgeDevice = (d: EdgeDevice) => ({
+  id: d.id, tenantId: d.tenantId, name: d.name,
+  lastSeenAt: iso(d.lastSeenAt), version: d.version,
+  createdAt: d.createdAt.toISOString(), revokedAt: iso(d.revokedAt),
+});
+const publicAlert = (a: TenantAlert) => ({
+  id: a.id, tenantId: a.tenantId, type: a.type, tableId: a.tableId,
+  cameraId: a.cameraId, status: a.status, severity: a.severity,
+  message: a.message,
+  createdAt: a.createdAt.toISOString(), updatedAt: a.updatedAt.toISOString(),
+  resolvedAt: iso(a.resolvedAt), acknowledgedBy: a.acknowledgedBy,
+  acknowledgedAt: iso(a.acknowledgedAt),
+  silencedUntil: iso(a.silencedUntil),
+});
+const publicOccupancy = (e: OccupancyEvent) => ({
+  tableId: e.tableId, zoneId: e.zoneId, people: e.people,
+  confidence: e.confidence, source: e.source,
+  updatedAt: e.createdAt.toISOString(),
+});
 
 export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   const platformAdminEmails = new Set(
@@ -581,6 +727,50 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   const accessTtl = config.accessTokenTtlSeconds ?? 15 * 60;
   const refreshTtlMs = (config.refreshTokenTtlDays ?? 30) * 24 * 3600 * 1000;
   const app = Fastify({ logger: false });
+
+  // Barramento SSE + motor de alertas (migration 0008). Avaliação por
+  // evento: escritas que mudam comanda/item/mesa/câmera/zona/regras/
+  // simulador disparam evaluateAlerts antes da resposta sair (hook
+  // onSend), para o alerta já existir quando o web recarregar.
+  // Ingestão do edge e QR público chamam evaluateAlertsQuiet direto
+  // (não têm tenantId na rota). Ack/resolve NÃO avaliam: resolver na
+  // mão com a condição presente não recria na hora (só na próxima
+  // avaliação/varredura). Falha da avaliação nunca derruba a escrita.
+  const events = new EventBus();
+  const nowFn = config.now ?? (() => new Date());
+  const evaluateBound = (tenantId: string, at?: Date) =>
+    evaluateAlerts(store, tenantId, at ?? nowFn(), events);
+  async function evaluateAlertsQuiet(tenantId: string) {
+    try {
+      await evaluateBound(tenantId);
+    } catch (err) {
+      app.log.error(err);
+    }
+  }
+  app.decorate("evaluateAlerts", evaluateBound);
+  const ALERT_EVAL_PATH =
+    /^\/tenants\/[^/]+\/(orders|kds|tables|cameras|camera-zones|alert-rules|simulator)(\/|$)/;
+  app.addHook("onSend", async (req, reply, payload) => {
+    if (req.method !== "GET" && reply.statusCode < 300 &&
+        ALERT_EVAL_PATH.test(req.url.split("?")[0] ?? "")) {
+      const tenantId = (req.params as { tenantId?: string })?.tenantId;
+      if (tenantId) await evaluateAlertsQuiet(tenantId);
+    }
+    return payload;
+  });
+  // Varredura periódica: alertas por tempo (esperando_pedido etc.)
+  // disparam mesmo sem evento novo. 0/ausente desliga (testes).
+  const alertScanSeconds = config.alertScanSeconds ?? 0;
+  if (alertScanSeconds > 0) {
+    const scan = setInterval(() => {
+      void (async () => {
+        for (const tenantId of await store.listTenantIds())
+          await evaluateAlertsQuiet(tenantId);
+      })().catch((err) => app.log.error(err));
+    }, alertScanSeconds * 1000);
+    scan.unref?.();
+    app.addHook("onClose", async () => clearInterval(scan));
+  }
 
   // Corpo cru guardado p/ conferir a assinatura HMAC do webhook Pix
   // (a assinatura é sobre os bytes recebidos, não do JSON reserializado).
@@ -614,7 +804,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       );
       reply.header(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, X-Signature",
+        "Authorization, Content-Type, X-Signature, X-Edge-Token",
       );
       reply.header("Access-Control-Max-Age", "86400");
     }
@@ -1249,7 +1439,6 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // ---- Pedidos/PDV/KDS/caixa/QR/SSE (fase 3) ----
   // Não-membro: 404. Papéis por rota (403 se membro sem papel).
   // Eventos SSE em memória (sem Redis nesta fase; ver src/events.ts).
-  const events = new EventBus();
   const ORDER_STAFF: Role[] = ["owner", "manager", "cashier", "waiter"];
   const CASH_STAFF: Role[] = ["owner", "manager", "cashier"];
 
@@ -1757,6 +1946,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       events.emit("order.updated", tenant.id,
         { orderId: order.id, tableId: table.id });
       events.emit("table.updated", tenant.id, { tableId: table.id });
+      await evaluateAlertsQuiet(tenant.id);
       return reply.status(201).send({
         orderId: order.id, items: items.map(publicOrderItem),
       });
@@ -1789,6 +1979,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         if (table.status === "occupied")
           events.emit("table.updated", tenant.id, { tableId: table.id });
       }
+      await evaluateAlertsQuiet(tenant.id);
       return reply.status(202).send({ ok: true });
     },
   );
@@ -2691,6 +2882,483 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (!consumed) throw invalid();
     await store.audit(null, reset.userId, "auth.password_reset");
     return { ok: true };
+  });
+
+  // ---- Câmeras, zonas, regras, alertas, edge, simulador (0008) ----
+  // Leitura: qualquer membro. Escrita: owner/manager (ack/resolve de
+  // alerta é operacional: qualquer membro). Não-membro: 404; tenant
+  // suspenso: 403 TENANT_SUSPENDED (requireMembership). O edge local
+  // autentica com x-edge-token (hash no banco, revogável) e só
+  // publica eventos de ocupação/heartbeat — nunca vídeo. O motor de
+  // alertas (src/alerts.ts) avalia por evento (hook onSend + rotas
+  // /edge/*) e na varredura periódica (ALERT_SCAN_SECONDS).
+
+  const RTSP_CREDENTIAL_MSG =
+    "Não envie credencial de câmera na URL (user:pass@): a API não " +
+    "guarda senha em texto claro. Informe rtspHost/rtspPath (ou a " +
+    "rtspUrl sem credencial) e a referência do segredo em secretRef " +
+    "(a senha fica no cofre local do edge)";
+
+  function parseRtspUrl(raw: string): { rtspHost: string; rtspPath: string } {
+    let url: URL;
+    try {
+      url = new URL(raw);
+    } catch {
+      throw badRequest("rtspUrl inválida");
+    }
+    if (url.protocol !== "rtsp:" && url.protocol !== "rtsps:")
+      throw badRequest("rtspUrl deve começar com rtsp:// ou rtsps://");
+    if (url.username || url.password)
+      throw badRequest(RTSP_CREDENTIAL_MSG);
+    return {
+      rtspHost: url.hostname + (url.port ? `:${url.port}` : ""),
+      rtspPath: (url.pathname || "/") + url.search,
+    };
+  }
+  function validateRtspHost(host: string): string {
+    if (host === "") return host;
+    if (/[\s/@]/.test(host) || host.includes("://"))
+      throw badRequest(
+        "rtspHost deve ser só host[:porta], sem credencial nem caminho; " +
+        "use secretRef para a senha");
+    return host;
+  }
+  function validateRtspPath(path: string): string {
+    if (!path.startsWith("/") || /\s/.test(path))
+      throw badRequest("rtspPath deve começar com / e não ter espaços");
+    return path;
+  }
+  /** rtspUrl (sem credencial) vira host/path; campo explícito vence. */
+  function resolveRtsp(body: {
+    rtspUrl?: string; rtspHost?: string; rtspPath?: string;
+  }): { rtspHost?: string; rtspPath?: string } {
+    const parsed: { rtspHost?: string; rtspPath?: string } =
+      body.rtspUrl ? parseRtspUrl(body.rtspUrl) : {};
+    const rtspHost = body.rtspHost !== undefined
+      ? validateRtspHost(body.rtspHost) : parsed.rtspHost;
+    const rtspPath = body.rtspPath !== undefined
+      ? validateRtspPath(body.rtspPath) : parsed.rtspPath;
+    return {
+      ...(rtspHost !== undefined ? { rtspHost } : {}),
+      ...(rtspPath !== undefined ? { rtspPath } : {}),
+    };
+  }
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/cameras", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const cameras = await store.listCameras(req.params.tenantId);
+      return { cameras: cameras.map(publicCamera) };
+    },
+  );
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/cameras", async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      const body = createCameraSchema.parse(req.body);
+      await requireAreaInTenant(req.params.tenantId, body.areaId);
+      const rtsp = resolveRtsp(body);
+      const camera = await store.createCamera(req.params.tenantId, {
+        name: body.name,
+        areaId: body.areaId ?? null,
+        rtspHost: rtsp.rtspHost ?? "",
+        rtspPath: rtsp.rtspPath ?? "/",
+        secretRef: body.secretRef ?? null,
+      });
+      await store.audit(req.params.tenantId, user.id, "camera.create",
+        { cameraId: camera.id, name: camera.name });
+      return reply.status(201).send({ camera: publicCamera(camera) });
+    },
+  );
+
+  app.patch<{ Params: { tenantId: string; cameraId: string } }>(
+    "/tenants/:tenantId/cameras/:cameraId", async (req) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.cameraId, "Câmera não encontrada");
+      const body = patchCameraSchema.parse(req.body);
+      await requireAreaInTenant(req.params.tenantId, body.areaId);
+      const patch: CameraPatch = {
+        ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.areaId !== undefined ? { areaId: body.areaId } : {}),
+        ...resolveRtsp(body),
+        ...(body.secretRef !== undefined
+          ? { secretRef: body.secretRef } : {}),
+      };
+      const camera = await store.updateCamera(
+        req.params.tenantId, req.params.cameraId, patch);
+      if (!camera) throw notFound("Câmera não encontrada");
+      await store.audit(req.params.tenantId, user.id, "camera.update",
+        { cameraId: camera.id, fields: Object.keys(body) });
+      events.emit("camera.updated", req.params.tenantId,
+        { cameraId: camera.id });
+      return { camera: publicCamera(camera) };
+    },
+  );
+
+  app.delete<{ Params: { tenantId: string; cameraId: string } }>(
+    "/tenants/:tenantId/cameras/:cameraId", async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.cameraId, "Câmera não encontrada");
+      const deleted = await store.deleteCamera(
+        req.params.tenantId, req.params.cameraId);
+      if (!deleted) throw notFound("Câmera não encontrada");
+      await store.audit(req.params.tenantId, user.id, "camera.delete",
+        { cameraId: req.params.cameraId });
+      events.emit("camera.updated", req.params.tenantId,
+        { cameraId: req.params.cameraId });
+      return reply.status(204).send();
+    },
+  );
+
+  async function requireCameraInTenant(tenantId: string, cameraId: string) {
+    const camera = await store.getCamera(tenantId, cameraId);
+    if (!camera) throw notFound("Câmera não encontrada");
+    return camera;
+  }
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/camera-zones", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const zones = await store.listCameraZones(req.params.tenantId);
+      return { zones: zones.map(publicZone) };
+    },
+  );
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/camera-zones", async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      const body = createZoneSchema.parse(req.body);
+      await requireCameraInTenant(req.params.tenantId, body.cameraId);
+      await requireTableInTenant(req.params.tenantId, body.tableId);
+      const zone = await store.createCameraZone(req.params.tenantId, body);
+      await store.audit(req.params.tenantId, user.id, "camera_zone.create",
+        { zoneId: zone.id, cameraId: zone.cameraId, tableId: zone.tableId });
+      return reply.status(201).send({ zone: publicZone(zone) });
+    },
+  );
+
+  app.patch<{ Params: { tenantId: string; zoneId: string } }>(
+    "/tenants/:tenantId/camera-zones/:zoneId", async (req) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.zoneId, "Zona não encontrada");
+      const body = patchZoneSchema.parse(req.body);
+      if (body.cameraId !== undefined)
+        await requireCameraInTenant(req.params.tenantId, body.cameraId);
+      if (body.tableId !== undefined)
+        await requireTableInTenant(req.params.tenantId, body.tableId);
+      const zone = await store.updateCameraZone(
+        req.params.tenantId, req.params.zoneId, body);
+      if (!zone) throw notFound("Zona não encontrada");
+      await store.audit(req.params.tenantId, user.id, "camera_zone.update",
+        { zoneId: zone.id, fields: Object.keys(body) });
+      return { zone: publicZone(zone) };
+    },
+  );
+
+  app.delete<{ Params: { tenantId: string; zoneId: string } }>(
+    "/tenants/:tenantId/camera-zones/:zoneId", async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.zoneId, "Zona não encontrada");
+      const deleted = await store.deleteCameraZone(
+        req.params.tenantId, req.params.zoneId);
+      if (!deleted) throw notFound("Zona não encontrada");
+      await store.audit(req.params.tenantId, user.id, "camera_zone.delete",
+        { zoneId: req.params.zoneId });
+      return reply.status(204).send();
+    },
+  );
+
+  // Regras: GET devolve a lista completa dos 7 tipos (defaults se não
+  // configurado). Para salao_cheio, thresholdMinutes é o percentual
+  // (1–100) de mesas com gente — ver src/alerts.ts.
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/alert-rules", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const stored = await store.listAlertRules(req.params.tenantId);
+      return mergeAlertRules(stored);
+    },
+  );
+
+  app.put<{ Params: TenantParams }>(
+    "/tenants/:tenantId/alert-rules", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = putAlertRulesSchema.parse(req.body);
+      const seen = new Set<string>();
+      for (const rule of body.rules) {
+        if (seen.has(rule.type))
+          throw badRequest(`Regra duplicada no payload: ${rule.type}`);
+        seen.add(rule.type);
+        if (rule.type === "salao_cheio" &&
+            rule.thresholdMinutes !== undefined &&
+            (rule.thresholdMinutes < 1 || rule.thresholdMinutes > 100))
+          throw badRequest(
+            "Para salao_cheio, thresholdMinutes é o percentual de " +
+            "mesas com gente (1–100)");
+      }
+      const current = mergeAlertRules(
+        await store.listAlertRules(req.params.tenantId));
+      const merged: AlertRuleSetting[] = body.rules.map((rule) => ({
+        ...current.find((r) => r.type === rule.type)!,
+        ...Object.fromEntries(
+          Object.entries(rule).filter(([, v]) => v !== undefined)),
+      }));
+      const stored = await store.upsertAlertRules(
+        req.params.tenantId, merged);
+      await store.audit(req.params.tenantId, user.id, "alert_rules.update",
+        { rules: merged });
+      return mergeAlertRules(stored);
+    },
+  );
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/alerts", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const query = listAlertsQuerySchema.parse(req.query);
+      const statuses = query.status === undefined
+        ? ["active", "acknowledged"] as const
+        : query.status === "all"
+          ? ["active", "acknowledged", "resolved"] as const
+          : [query.status] as const;
+      const alerts = await store.listAlerts(
+        req.params.tenantId, [...statuses]);
+      return alerts.map(publicAlert);
+    },
+  );
+
+  app.post<{ Params: { tenantId: string; alertId: string } }>(
+    "/tenants/:tenantId/alerts/:alertId/ack", async (req) => {
+      const { user } = await requireMembership(req, req.params.tenantId);
+      requireUuidId(req.params.alertId, "Alerta não encontrado");
+      const body = ackAlertSchema.parse(req.body ?? {});
+      const existing = await store.getAlert(
+        req.params.tenantId, req.params.alertId);
+      if (!existing) throw notFound("Alerta não encontrado");
+      if (existing.status === "resolved")
+        throw conflict("Alerta já resolvido");
+      const at = nowFn();
+      const alert = await store.updateAlert(
+        req.params.tenantId, req.params.alertId, {
+          status: "acknowledged",
+          acknowledgedBy: user.id,
+          acknowledgedAt: at,
+          silencedUntil: body.silenceMinutes !== undefined
+            ? new Date(at.getTime() + body.silenceMinutes * 60_000)
+            : null,
+        }, at);
+      if (!alert) throw notFound("Alerta não encontrado");
+      await store.audit(req.params.tenantId, user.id, "alert.ack",
+        { alertId: alert.id, type: alert.type,
+          silenceMinutes: body.silenceMinutes ?? null });
+      events.emit("alert.updated", req.params.tenantId, {
+        alertId: alert.id,
+        tableId: alert.tableId ?? undefined,
+        cameraId: alert.cameraId ?? undefined,
+      });
+      return { alert: publicAlert(alert) };
+    },
+  );
+
+  app.post<{ Params: { tenantId: string; alertId: string } }>(
+    "/tenants/:tenantId/alerts/:alertId/resolve", async (req) => {
+      const { user } = await requireMembership(req, req.params.tenantId);
+      requireUuidId(req.params.alertId, "Alerta não encontrado");
+      const existing = await store.getAlert(
+        req.params.tenantId, req.params.alertId);
+      if (!existing) throw notFound("Alerta não encontrado");
+      // Idempotente: resolver de novo devolve o alerta como está.
+      if (existing.status === "resolved")
+        return { alert: publicAlert(existing) };
+      const at = nowFn();
+      const alert = await store.updateAlert(
+        req.params.tenantId, req.params.alertId, {
+          status: "resolved", resolvedAt: at, silencedUntil: null,
+        }, at);
+      if (!alert) throw notFound("Alerta não encontrado");
+      await store.audit(req.params.tenantId, user.id, "alert.resolve",
+        { alertId: alert.id, type: alert.type });
+      events.emit("alert.updated", req.params.tenantId, {
+        alertId: alert.id,
+        tableId: alert.tableId ?? undefined,
+        cameraId: alert.cameraId ?? undefined,
+      });
+      return { alert: publicAlert(alert) };
+    },
+  );
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/occupancy", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const latest = await store.listLatestOccupancy(req.params.tenantId);
+      return latest.map(publicOccupancy);
+    },
+  );
+
+  // Pareamento do edge: token em claro só nesta resposta (hash no
+  // banco). Revogar invalida na hora.
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/edge-devices", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const devices = await store.listEdgeDevices(req.params.tenantId);
+      return { devices: devices.map(publicEdgeDevice) };
+    },
+  );
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/edge-devices", async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      const body = createEdgeDeviceSchema.parse(req.body);
+      const token = `oc_edge_${newOpaqueToken(32)}`;
+      const device = await store.createEdgeDevice(req.params.tenantId, {
+        name: body.name, tokenHash: hashOpaqueToken(token),
+      });
+      await store.audit(req.params.tenantId, user.id, "edge_device.pair",
+        { deviceId: device.id, name: device.name });
+      return reply.status(201).send({
+        device: publicEdgeDevice(device), token,
+      });
+    },
+  );
+
+  app.delete<{ Params: { tenantId: string; deviceId: string } }>(
+    "/tenants/:tenantId/edge-devices/:deviceId", async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.deviceId, "Dispositivo não encontrado");
+      const device = await store.revokeEdgeDevice(
+        req.params.tenantId, req.params.deviceId, nowFn());
+      if (!device) throw notFound("Dispositivo não encontrado");
+      await store.audit(req.params.tenantId, user.id, "edge_device.revoke",
+        { deviceId: device.id, name: device.name });
+      return reply.status(204).send();
+    },
+  );
+
+  // Simulador sandbox (owner/manager): injeta ocupação/status de
+  // câmera marcados como simulated, p/ testar alertas sem hardware.
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/simulator/occupancy", async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      const body = simulatorOccupancySchema.parse(req.body);
+      const table = await store.getTable(req.params.tenantId, body.tableId);
+      if (!table) throw notFound("Mesa não encontrada");
+      const event = await store.createOccupancyEvent(req.params.tenantId, {
+        tableId: body.tableId, zoneId: null, cameraId: null,
+        people: body.people, confidence: body.confidence ?? 1,
+        source: "simulated", at: nowFn(),
+      });
+      await store.audit(req.params.tenantId, user.id,
+        "simulator.occupancy",
+        { tableId: body.tableId, people: body.people });
+      events.emit("occupancy.updated", req.params.tenantId,
+        { tableId: body.tableId });
+      return reply.status(201).send({ occupancy: publicOccupancy(event) });
+    },
+  );
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/simulator/camera", async (req) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      const body = simulatorCameraSchema.parse(req.body);
+      const camera = await store.setCameraStatus(
+        req.params.tenantId, body.cameraId, body.status, nowFn());
+      if (!camera) throw notFound("Câmera não encontrada");
+      await store.audit(req.params.tenantId, user.id, "simulator.camera",
+        { cameraId: body.cameraId, status: body.status });
+      events.emit("camera.updated", req.params.tenantId,
+        { cameraId: camera.id });
+      return { camera: publicCamera(camera) };
+    },
+  );
+
+  // ---- Ingestão do edge (x-edge-token) ----
+  // Token inválido/revogado: 401 genérico. Tudo é validado contra o
+  // tenant do token: zona/mesa/câmera de outro tenant = 404.
+  async function requireEdgeDevice(req: FastifyRequest) {
+    checkRate(`edge-ip:${req.ip}`, 1200, 60_000);
+    const token = req.headers["x-edge-token"];
+    if (typeof token !== "string" || token.length < 10 ||
+        token.length > 200)
+      throw unauthorized("Token de edge inválido");
+    const hash = hashOpaqueToken(token);
+    checkRate(`edge:${hash}`, 600, 60_000);
+    const found = await store.findEdgeDeviceByTokenHash(hash);
+    if (!found || found.device.revokedAt)
+      throw unauthorized("Token de edge inválido");
+    if (found.tenant.status === "suspended")
+      throw new ApiError(403, "TENANT_SUSPENDED",
+        "Estabelecimento suspenso; fale com o suporte da plataforma");
+    return found;
+  }
+
+  app.post("/edge/heartbeat", async (req) => {
+    const { device, tenant } = await requireEdgeDevice(req);
+    const body = edgeHeartbeatSchema.parse(req.body ?? {});
+    const at = nowFn();
+    // Valida todas as câmeras antes de aplicar qualquer status.
+    const cameras = [];
+    for (const entry of body.cameras ?? []) {
+      const camera = await store.getCamera(tenant.id, entry.cameraId);
+      if (!camera) throw notFound("Câmera não encontrada");
+      cameras.push({ camera, status: entry.status });
+    }
+    await store.touchEdgeDevice(device.id,
+      { version: body.version ?? null, at });
+    for (const { camera, status } of cameras) {
+      await store.setCameraStatus(tenant.id, camera.id, status, at);
+      if (camera.status !== status)
+        events.emit("camera.updated", tenant.id, { cameraId: camera.id });
+    }
+    await evaluateAlertsQuiet(tenant.id);
+    return {
+      ok: true, deviceId: device.id, tenantId: tenant.id,
+      serverTime: at.toISOString(),
+    };
+  });
+
+  app.post("/edge/occupancy", async (req, reply) => {
+    const { device, tenant } = await requireEdgeDevice(req);
+    const body = edgeOccupancySchema.parse(req.body);
+    if (!body.zoneId && !body.tableId)
+      throw badRequest("Informe zoneId ou tableId");
+    let tableId = body.tableId ?? null;
+    let cameraId: string | null = null;
+    if (body.zoneId) {
+      const zone = await store.getCameraZone(tenant.id, body.zoneId);
+      if (!zone) throw notFound("Zona não encontrada");
+      if (tableId && tableId !== zone.tableId)
+        throw badRequest("tableId não corresponde à zona informada");
+      tableId = zone.tableId;
+      cameraId = zone.cameraId;
+    }
+    const table = await store.getTable(tenant.id, tableId!);
+    if (!table) throw notFound("Mesa não encontrada");
+    const at = nowFn();
+    const event = await store.createOccupancyEvent(tenant.id, {
+      tableId: table.id, zoneId: body.zoneId ?? null, cameraId,
+      people: body.people, confidence: body.confidence ?? 1,
+      source: "edge", at,
+    });
+    await store.touchEdgeDevice(device.id, { at });
+    events.emit("occupancy.updated", tenant.id, {
+      tableId: table.id, zoneId: body.zoneId,
+    });
+    await evaluateAlertsQuiet(tenant.id);
+    return reply.status(201).send({
+      ok: true, occupancy: publicOccupancy(event),
+    });
+  });
+
+  app.post("/edge/camera-status", async (req) => {
+    const { device, tenant } = await requireEdgeDevice(req);
+    const body = edgeCameraStatusSchema.parse(req.body);
+    const at = nowFn();
+    const camera = await store.setCameraStatus(
+      tenant.id, body.cameraId, body.status, at);
+    if (!camera) throw notFound("Câmera não encontrada");
+    await store.touchEdgeDevice(device.id, { at });
+    events.emit("camera.updated", tenant.id, { cameraId: camera.id });
+    await evaluateAlertsQuiet(tenant.id);
+    return { ok: true, camera: publicCamera(camera) };
   });
 
   return app;

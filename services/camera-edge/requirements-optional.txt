@@ -1,0 +1,7 @@
+# Dependências OPCIONAIS do camera-edge (mini-PC com câmera real).
+# O modo --simulate e todos os testes rodam só com a stdlib.
+# Instale apenas o que for usar:
+#   pip install -r requirements-optional.txt
+opencv-python-headless>=4.8
+onnxruntime>=1.17
+numpy>=1.26

@@ -25,6 +25,11 @@ export const TENANT_EVENT_TYPES = [
   "payment.updated",
   "fiscal.updated",
   "print.updated",
+  // Câmeras e alertas: alerta novo/atualizado, ocupação e câmera.
+  "alert.created",
+  "alert.updated",
+  "occupancy.updated",
+  "camera.updated",
 ] as const;
 
 export type TenantEventType = (typeof TENANT_EVENT_TYPES)[number];

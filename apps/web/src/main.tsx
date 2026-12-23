@@ -1,5 +1,6 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import { AlertsProvider } from "./alerts-context";
 import { App } from "./App";
 import { AuthProvider } from "./auth";
 import { ToastProvider } from "./components";
@@ -41,7 +42,9 @@ createRoot(root).render(
             ) : resetMatch?.[1] ? (
               <ResetPasswordPage token={decodeURIComponent(resetMatch[1])} />
             ) : (
-              <App />
+              <AlertsProvider>
+                <App />
+              </AlertsProvider>
             )}
           </AppearanceProvider>
         </AuthProvider>

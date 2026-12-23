@@ -10,7 +10,11 @@ import {
   toAdminTenantSummary, type AdminTenantRaw,
 } from "./analytics.js";
 import type {
-  AdminTenantFilters, AdminTenantPatch, Area, AreaInput, AreaPatch,
+  AdminTenantFilters, AdminTenantPatch, AlertRuleSetting, AlertStatus,
+  Area, AreaInput, AreaPatch,
+  Camera, CameraInput, CameraPatch, CameraStatus, CameraZone,
+  CameraZoneInput, CameraZonePatch, EdgeDevice, OccupancyEvent,
+  OccupancySource, TenantAlert, TenantAlertInput, TenantAlertPatch,
   CashMovement, CashMovementKind, CashSession, DashboardRange,
   CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
   FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
@@ -60,6 +64,13 @@ export class MemoryStore implements Store {
   passwordResets: PasswordReset[] = [];
   tenantSettings = new Map<string, TenantSettings>();
   userPreferences = new Map<string, UserPreferences>();
+  cameras: Camera[] = [];
+  cameraZones: CameraZone[] = [];
+  edgeDevices: EdgeDevice[] = [];
+  occupancyEvents: OccupancyEvent[] = [];
+  alertRules: Array<AlertRuleSetting & { tenantId: string }> = [];
+  alerts: TenantAlert[] = [];
+  private occupancySeq = 0;
   auditLog: Array<Record<string, unknown>> = [];
 
   async ping() { return true; }
@@ -360,6 +371,9 @@ export class MemoryStore implements Store {
     if (this.tables.some((t) => t.tenantId === tenantId && t.areaId === id))
       throw conflict(AREA_HAS_TABLES_MSG);
     this.areas = this.areas.filter((x) => x !== a);
+    // FK cameras.area_id ON DELETE SET NULL (migration 0008).
+    for (const c of this.cameras)
+      if (c.tenantId === tenantId && c.areaId === id) c.areaId = null;
     return true;
   }
 
@@ -400,7 +414,16 @@ export class MemoryStore implements Store {
     this.tables = this.tables.filter(
       (t) => !(t.tenantId === tenantId && t.id === id),
     );
-    return this.tables.length < before;
+    if (this.tables.length >= before) return false;
+    // FKs da migration 0008: zonas/ocupação da mesa somem (CASCADE);
+    // alertas perdem o vínculo (SET NULL).
+    this.cameraZones = this.cameraZones.filter(
+      (z) => !(z.tenantId === tenantId && z.tableId === id));
+    this.occupancyEvents = this.occupancyEvents.filter(
+      (e) => !(e.tenantId === tenantId && e.tableId === id));
+    for (const a of this.alerts)
+      if (a.tenantId === tenantId && a.tableId === id) a.tableId = null;
+    return true;
   }
 
   // ---- Pedidos/PDV/KDS/caixa (fase 3) ----
@@ -1373,6 +1396,274 @@ export class MemoryStore implements Store {
     };
     this.userPreferences.set(userId, preferences);
     return { ...preferences };
+  }
+
+  // ---- Câmeras/zonas/edge/ocupação/alertas (migration 0008) ----
+
+  private cloneZone(z: CameraZone): CameraZone {
+    return { ...z, polygon: z.polygon.map((p) => ({ ...p })) };
+  }
+
+  async listCameras(tenantId: string) {
+    return this.cameras
+      .filter((c) => c.tenantId === tenantId)
+      .sort((a, b) => byName(a.name, b.name) ||
+        a.createdAt.getTime() - b.createdAt.getTime())
+      .map((c) => ({ ...c }));
+  }
+  async getCamera(tenantId: string, id: string) {
+    const c = this.cameras.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return c ? { ...c } : null;
+  }
+  async createCamera(tenantId: string, input: CameraInput) {
+    const now = new Date();
+    const camera: Camera = {
+      id: randomUUID(), tenantId, ...input, status: "unknown",
+      lastHeartbeatAt: null, statusChangedAt: now,
+      createdAt: now, updatedAt: now,
+    };
+    this.cameras.push(camera);
+    return { ...camera };
+  }
+  async updateCamera(tenantId: string, id: string, patch: CameraPatch) {
+    const c = this.cameras.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!c) return null;
+    Object.assign(c, cleanPatch(patch), { updatedAt: touch(c.updatedAt) });
+    return { ...c };
+  }
+  async deleteCamera(tenantId: string, id: string) {
+    const before = this.cameras.length;
+    this.cameras = this.cameras.filter(
+      (c) => !(c.tenantId === tenantId && c.id === id));
+    if (this.cameras.length >= before) return false;
+    // Zonas da câmera somem (CASCADE); ocupação/alertas perdem o
+    // vínculo com câmera/zona (SET NULL).
+    const zoneIds = new Set(this.cameraZones
+      .filter((z) => z.tenantId === tenantId && z.cameraId === id)
+      .map((z) => z.id));
+    this.cameraZones = this.cameraZones.filter((z) => !zoneIds.has(z.id));
+    for (const e of this.occupancyEvents) {
+      if (e.tenantId !== tenantId) continue;
+      if (e.cameraId === id) e.cameraId = null;
+      if (e.zoneId && zoneIds.has(e.zoneId)) e.zoneId = null;
+    }
+    for (const a of this.alerts)
+      if (a.tenantId === tenantId && a.cameraId === id) a.cameraId = null;
+    return true;
+  }
+  async setCameraStatus(
+    tenantId: string, id: string, status: CameraStatus, at: Date,
+  ) {
+    const c = this.cameras.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!c) return null;
+    if (c.status !== status) {
+      c.status = status;
+      c.statusChangedAt = at;
+    }
+    if (status === "online") c.lastHeartbeatAt = at;
+    c.updatedAt = new Date(Math.max(at.getTime(), c.updatedAt.getTime() + 1));
+    return { ...c };
+  }
+
+  async listCameraZones(tenantId: string) {
+    return this.cameraZones
+      .filter((z) => z.tenantId === tenantId)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .map((z) => this.cloneZone(z));
+  }
+  async getCameraZone(tenantId: string, id: string) {
+    const z = this.cameraZones.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return z ? this.cloneZone(z) : null;
+  }
+  async createCameraZone(tenantId: string, input: CameraZoneInput) {
+    const now = new Date();
+    const zone: CameraZone = {
+      id: randomUUID(), tenantId, cameraId: input.cameraId,
+      tableId: input.tableId,
+      polygon: input.polygon.map((p) => ({ ...p })),
+      createdAt: now, updatedAt: now,
+    };
+    this.cameraZones.push(zone);
+    return this.cloneZone(zone);
+  }
+  async updateCameraZone(
+    tenantId: string, id: string, patch: CameraZonePatch,
+  ) {
+    const z = this.cameraZones.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!z) return null;
+    Object.assign(z, cleanPatch(patch), { updatedAt: touch(z.updatedAt) });
+    z.polygon = z.polygon.map((p) => ({ ...p }));
+    return this.cloneZone(z);
+  }
+  async deleteCameraZone(tenantId: string, id: string) {
+    const before = this.cameraZones.length;
+    this.cameraZones = this.cameraZones.filter(
+      (z) => !(z.tenantId === tenantId && z.id === id));
+    if (this.cameraZones.length >= before) return false;
+    for (const e of this.occupancyEvents)
+      if (e.tenantId === tenantId && e.zoneId === id) e.zoneId = null;
+    return true;
+  }
+
+  async listEdgeDevices(tenantId: string) {
+    return this.edgeDevices
+      .filter((d) => d.tenantId === tenantId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .map((d) => ({ ...d }));
+  }
+  async createEdgeDevice(tenantId: string, input: {
+    name: string; tokenHash: string;
+  }) {
+    const device: EdgeDevice = {
+      id: randomUUID(), tenantId, name: input.name,
+      tokenHash: input.tokenHash, lastSeenAt: null, version: null,
+      createdAt: new Date(), revokedAt: null,
+    };
+    this.edgeDevices.push(device);
+    return { ...device };
+  }
+  async revokeEdgeDevice(tenantId: string, id: string, at: Date) {
+    const d = this.edgeDevices.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!d) return null;
+    if (!d.revokedAt) d.revokedAt = at;
+    return { ...d };
+  }
+  async findEdgeDeviceByTokenHash(hash: string) {
+    const device = this.edgeDevices.find((d) => d.tokenHash === hash);
+    if (!device) return null;
+    const tenant = this.tenants.get(device.tenantId);
+    if (!tenant) return null;
+    return { device: { ...device }, tenant: { ...tenant } };
+  }
+  async touchEdgeDevice(
+    id: string, input: { version?: string | null; at: Date },
+  ) {
+    const d = this.edgeDevices.find((x) => x.id === id);
+    if (!d) return null;
+    d.lastSeenAt = input.at;
+    if (input.version !== undefined && input.version !== null)
+      d.version = input.version;
+    return { ...d };
+  }
+
+  async listAlertRules(tenantId: string) {
+    return this.alertRules
+      .filter((r) => r.tenantId === tenantId)
+      .map(({ tenantId: _t, ...rule }) => ({ ...rule }));
+  }
+  async upsertAlertRules(tenantId: string, rules: AlertRuleSetting[]) {
+    for (const rule of rules) {
+      const existing = this.alertRules.find(
+        (r) => r.tenantId === tenantId && r.type === rule.type);
+      if (existing) Object.assign(existing, rule);
+      else this.alertRules.push({ tenantId, ...rule });
+    }
+    return this.listAlertRules(tenantId);
+  }
+
+  async createOccupancyEvent(tenantId: string, input: {
+    tableId: string;
+    zoneId: string | null;
+    cameraId: string | null;
+    people: number;
+    confidence: number;
+    source: OccupancySource;
+    at: Date;
+  }) {
+    const event: OccupancyEvent = {
+      id: randomUUID(), tenantId, tableId: input.tableId,
+      zoneId: input.zoneId, cameraId: input.cameraId,
+      people: input.people, confidence: input.confidence,
+      source: input.source, createdAt: input.at,
+      seq: ++this.occupancySeq,
+    };
+    this.occupancyEvents.push(event);
+    return { ...event };
+  }
+  /** Eventos do tenant ordenados por inserção (createdAt, seq). */
+  private occupancySorted(tenantId: string) {
+    return this.occupancyEvents
+      .filter((e) => e.tenantId === tenantId)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime() ||
+        (a.seq ?? 0) - (b.seq ?? 0));
+  }
+  async listLatestOccupancy(tenantId: string) {
+    const latest = new Map<string, OccupancyEvent>();
+    for (const e of this.occupancySorted(tenantId))
+      latest.set(e.tableId, e);
+    return [...latest.values()].map((e) => ({ ...e }));
+  }
+  async getOccupancyStates(tenantId: string) {
+    const byTable = new Map<string, OccupancyEvent[]>();
+    for (const e of this.occupancySorted(tenantId)) {
+      const list = byTable.get(e.tableId) ?? [];
+      list.push(e);
+      byTable.set(e.tableId, list);
+    }
+    return [...byTable.values()].map((events) => {
+      const latest = events[events.length - 1]!;
+      // Início da sequência atual (vaga people=0 ou com gente >0).
+      let since = latest.createdAt;
+      for (let i = events.length - 2; i >= 0; i--) {
+        if ((events[i]!.people === 0) !== (latest.people === 0)) break;
+        since = events[i]!.createdAt;
+      }
+      return {
+        tableId: latest.tableId, zoneId: latest.zoneId,
+        cameraId: latest.cameraId, people: latest.people,
+        confidence: latest.confidence, source: latest.source,
+        updatedAt: latest.createdAt, since,
+      };
+    });
+  }
+
+  async listAlerts(tenantId: string, statuses: AlertStatus[]) {
+    return this.alerts
+      .filter((a) => a.tenantId === tenantId && statuses.includes(a.status))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .map((a) => ({ ...a }));
+  }
+  async getAlert(tenantId: string, id: string) {
+    const a = this.alerts.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return a ? { ...a } : null;
+  }
+  async createAlert(tenantId: string, input: TenantAlertInput) {
+    const existing = this.alerts.find((a) =>
+      a.tenantId === tenantId && a.type === input.type &&
+      a.tableId === input.tableId && a.cameraId === input.cameraId &&
+      a.status !== "resolved");
+    if (existing) return { alert: { ...existing }, created: false };
+    const alert: TenantAlert = {
+      id: randomUUID(), tenantId, type: input.type,
+      tableId: input.tableId, cameraId: input.cameraId,
+      status: "active", severity: input.severity, message: input.message,
+      createdAt: input.at, updatedAt: input.at, resolvedAt: null,
+      acknowledgedBy: null, acknowledgedAt: null, silencedUntil: null,
+    };
+    this.alerts.push(alert);
+    return { alert: { ...alert }, created: true };
+  }
+  async updateAlert(
+    tenantId: string, id: string, patch: TenantAlertPatch, at: Date,
+  ) {
+    const a = this.alerts.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!a) return null;
+    Object.assign(a, cleanPatch(patch), {
+      updatedAt: new Date(Math.max(at.getTime(), a.updatedAt.getTime() + 1)),
+    });
+    return { ...a };
+  }
+
+  async listTenantIds() {
+    return [...this.tenants.keys()];
   }
 
   async audit(

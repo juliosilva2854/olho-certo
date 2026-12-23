@@ -697,6 +697,184 @@ export const userPreferencesDefaults = (
   userId, theme: "auto", density: null, sidebarCollapsed: false,
 });
 
+// ---- Câmeras, zonas, edge, ocupação e alertas (migration 0008) ----
+//
+// O edge local (services/camera-edge) só publica EVENTOS de ocupação
+// (contagem de pessoas por zona/mesa) e heartbeat/status de câmera —
+// nunca vídeo. Credencial de câmera nunca é guardada em claro: a
+// câmera guarda host/caminho RTSP + secretRef (referência ao cofre
+// local do edge), e a API rejeita rtspUrl com user:pass@ embutido.
+
+export type CameraStatus = "online" | "offline" | "unknown";
+export const CAMERA_STATUSES: CameraStatus[] = [
+  "online", "offline", "unknown",
+];
+
+export interface Camera {
+  id: string;
+  tenantId: string;
+  name: string;
+  areaId: string | null;
+  /** Host[:porta] do RTSP, sem credencial (ex.: "192.168.0.10:554"). */
+  rtspHost: string;
+  /** Caminho do stream (ex.: "/stream1"); sempre começa com "/". */
+  rtspPath: string;
+  /** Só a referência do segredo (cofre do edge), nunca a senha. */
+  secretRef: string | null;
+  status: CameraStatus;
+  /** Última vez que a câmera foi vista online (heartbeat/status). */
+  lastHeartbeatAt: Date | null;
+  /** Quando o status atual começou (interno; p/ camera_offline). */
+  statusChangedAt: Date;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface CameraInput {
+  name: string;
+  areaId: string | null;
+  rtspHost: string;
+  rtspPath: string;
+  secretRef: string | null;
+}
+export type CameraPatch = Partial<CameraInput>;
+
+/** Ponto do polígono da zona, normalizado 0–1 sobre o frame. */
+export interface PolygonPoint { x: number; y: number }
+
+export interface CameraZone {
+  id: string;
+  tenantId: string;
+  cameraId: string;
+  tableId: string;
+  /** Polígono normalizado (0–1), no mínimo 3 pontos. */
+  polygon: PolygonPoint[];
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface CameraZoneInput {
+  cameraId: string;
+  tableId: string;
+  polygon: PolygonPoint[];
+}
+export type CameraZonePatch = Partial<CameraZoneInput>;
+
+/**
+ * Dispositivo edge pareado (mini-PC da loja). O token em claro só
+ * aparece na resposta da criação; aqui fica só o hash SHA-256.
+ * Revogar (revokedAt) invalida o token imediatamente.
+ */
+export interface EdgeDevice {
+  id: string;
+  tenantId: string;
+  name: string;
+  tokenHash: string;
+  lastSeenAt: Date | null;
+  version: string | null;
+  createdAt: Date;
+  revokedAt: Date | null;
+}
+
+export type OccupancySource = "edge" | "simulated";
+
+/** Evento de ocupação: contagem de pessoas numa mesa (via zona ou direto). */
+export interface OccupancyEvent {
+  id: string;
+  tenantId: string;
+  tableId: string;
+  zoneId: string | null;
+  cameraId: string | null;
+  people: number;
+  /** Confiança da detecção 0–1 (1 = certeza/simulado sem ruído). */
+  confidence: number;
+  source: OccupancySource;
+  createdAt: Date;
+  /** Ordem de inserção (interno; desempata eventos no mesmo instante). */
+  seq?: number;
+}
+
+/**
+ * Ocupação atual de uma mesa (último evento) + desde quando a mesa
+ * está continuamente com gente (people>0) ou vaga (people=0) — é o
+ * `since` que o motor de alertas compara com os limiares.
+ */
+export interface OccupancyState {
+  tableId: string;
+  zoneId: string | null;
+  cameraId: string | null;
+  people: number;
+  confidence: number;
+  source: OccupancySource;
+  updatedAt: Date;
+  since: Date;
+}
+
+export type AlertType =
+  | "mesa_vaga" | "esperando_atendimento" | "esperando_pedido"
+  | "mesa_ociosa" | "conta_pedida_sem_pagamento" | "camera_offline"
+  | "salao_cheio";
+export const ALERT_TYPES: AlertType[] = [
+  "mesa_vaga", "esperando_atendimento", "esperando_pedido",
+  "mesa_ociosa", "conta_pedida_sem_pagamento", "camera_offline",
+  "salao_cheio",
+];
+export type AlertSeverity = "info" | "warning" | "critical";
+export const ALERT_SEVERITIES: AlertSeverity[] = [
+  "info", "warning", "critical",
+];
+export type AlertStatus = "active" | "acknowledged" | "resolved";
+export const ALERT_STATUSES: AlertStatus[] = [
+  "active", "acknowledged", "resolved",
+];
+
+/**
+ * Regra de alerta configurável por tenant. ATENÇÃO: para
+ * `salao_cheio`, `thresholdMinutes` NÃO é tempo — é o percentual
+ * (1–100) de mesas com gente que dispara o alerta. O campo mantém o
+ * nome do contrato com o web; o motor (src/alerts.ts) interpreta.
+ */
+export interface AlertRuleSetting {
+  type: AlertType;
+  enabled: boolean;
+  thresholdMinutes: number;
+  severity: AlertSeverity;
+}
+
+export interface TenantAlert {
+  id: string;
+  tenantId: string;
+  type: AlertType;
+  tableId: string | null;
+  cameraId: string | null;
+  status: AlertStatus;
+  severity: AlertSeverity;
+  message: string;
+  createdAt: Date;
+  updatedAt: Date;
+  resolvedAt: Date | null;
+  acknowledgedBy: string | null;
+  acknowledgedAt: Date | null;
+  /** Ack com silêncio: até quando o alerta fica quieto (null = sem prazo). */
+  silencedUntil: Date | null;
+}
+export interface TenantAlertInput {
+  type: AlertType;
+  tableId: string | null;
+  cameraId: string | null;
+  severity: AlertSeverity;
+  message: string;
+  at: Date;
+}
+/** Patch do motor/ack/resolve: undefined não mexe, null limpa. */
+export interface TenantAlertPatch {
+  status?: AlertStatus;
+  severity?: AlertSeverity;
+  message?: string;
+  resolvedAt?: Date | null;
+  acknowledgedBy?: string | null;
+  acknowledgedAt?: Date | null;
+  silencedUntil?: Date | null;
+}
+
 export const OPEN_ORDER_ON_TABLE_MSG =
   "Mesa já possui comanda aberta";
 export const ORDER_NOT_OPEN_MSG = "Comanda não está aberta";
@@ -1073,4 +1251,94 @@ export interface Store {
   upsertUserPreferences(
     userId: string, patch: UserPreferencesPatch,
   ): Promise<UserPreferences>;
+
+  // Câmeras/zonas/edge/ocupação/alertas (migration 0008). Tudo
+  // tenant-scoped: id de outro tenant = inexistente (null/false).
+  // `at` opcional injeta o relógio (testes do motor de alertas).
+  listCameras(tenantId: string): Promise<Camera[]>;
+  getCamera(tenantId: string, id: string): Promise<Camera | null>;
+  createCamera(tenantId: string, input: CameraInput): Promise<Camera>;
+  updateCamera(
+    tenantId: string, id: string, patch: CameraPatch,
+  ): Promise<Camera | null>;
+  /** Exclui a câmera e suas zonas (alertas/ocupação perdem o vínculo). */
+  deleteCamera(tenantId: string, id: string): Promise<boolean>;
+  /**
+   * Status vindo do edge/simulador: online atualiza lastHeartbeatAt;
+   * offline/unknown não (heartbeat é "vista online"). Transição de
+   * status grava statusChangedAt=at. null = câmera inexistente.
+   */
+  setCameraStatus(
+    tenantId: string, id: string, status: CameraStatus, at: Date,
+  ): Promise<Camera | null>;
+
+  listCameraZones(tenantId: string): Promise<CameraZone[]>;
+  getCameraZone(tenantId: string, id: string): Promise<CameraZone | null>;
+  createCameraZone(
+    tenantId: string, input: CameraZoneInput,
+  ): Promise<CameraZone>;
+  updateCameraZone(
+    tenantId: string, id: string, patch: CameraZonePatch,
+  ): Promise<CameraZone | null>;
+  deleteCameraZone(tenantId: string, id: string): Promise<boolean>;
+
+  listEdgeDevices(tenantId: string): Promise<EdgeDevice[]>;
+  createEdgeDevice(tenantId: string, input: {
+    name: string; tokenHash: string;
+  }): Promise<EdgeDevice>;
+  /**
+   * Revoga o dispositivo. null = inexistente neste tenant; já
+   * revogado devolve o registro (revogar é idempotente).
+   */
+  revokeEdgeDevice(
+    tenantId: string, id: string, at: Date,
+  ): Promise<EdgeDevice | null>;
+  /** Resolve o token do edge (qualquer estado; a rota barra revogado). */
+  findEdgeDeviceByTokenHash(
+    hash: string,
+  ): Promise<{ device: EdgeDevice; tenant: Tenant } | null>;
+  /** Heartbeat do edge: lastSeenAt=at e version quando informada. */
+  touchEdgeDevice(
+    id: string, input: { version?: string | null; at: Date },
+  ): Promise<EdgeDevice | null>;
+
+  /** Só as regras gravadas (a rota/motor mesclam com os defaults). */
+  listAlertRules(tenantId: string): Promise<AlertRuleSetting[]>;
+  /** Upsert das regras informadas; devolve as gravadas do tenant. */
+  upsertAlertRules(
+    tenantId: string, rules: AlertRuleSetting[],
+  ): Promise<AlertRuleSetting[]>;
+
+  createOccupancyEvent(tenantId: string, input: {
+    tableId: string;
+    zoneId: string | null;
+    cameraId: string | null;
+    people: number;
+    confidence: number;
+    source: OccupancySource;
+    at: Date;
+  }): Promise<OccupancyEvent>;
+  /** Último evento por mesa (só mesas com algum evento). */
+  listLatestOccupancy(tenantId: string): Promise<OccupancyEvent[]>;
+  /** Ocupação atual por mesa + início da sequência vaga/com gente. */
+  getOccupancyStates(tenantId: string): Promise<OccupancyState[]>;
+
+  listAlerts(
+    tenantId: string, statuses: AlertStatus[],
+  ): Promise<TenantAlert[]>;
+  getAlert(tenantId: string, id: string): Promise<TenantAlert | null>;
+  /**
+   * Cria o alerta; se já houver um aberto (active/acknowledged) do
+   * mesmo tipo+mesa/câmera, devolve o existente (dedupe, também sob
+   * corrida — índice único parcial no Postgres).
+   */
+  createAlert(
+    tenantId: string, input: TenantAlertInput,
+  ): Promise<{ alert: TenantAlert; created: boolean }>;
+  updateAlert(
+    tenantId: string, id: string, patch: TenantAlertPatch, at: Date,
+  ): Promise<TenantAlert | null>;
+
+  /** Ids de todos os tenants (varredura periódica de alertas). */
+  listTenantIds(): Promise<string[]>;
 }

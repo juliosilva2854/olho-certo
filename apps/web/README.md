@@ -222,6 +222,50 @@ npm run preview     # serve o dist/ na porta 5173
   exibição, cor de acento, mensagem da casa, taxa/gorjeta), navegação
   por categoria fixa no topo e check animado ao enviar o pedido.
 
+## O que tem (câmeras e alertas)
+
+- **Câmeras e Alertas** (Operação: sidebar, folha "Mais" no celular e
+  Ctrl+K) — central de alertas ao vivo (ativos primeiro, por severidade
+  e tempo, com ícone + rótulo por severidade, tempo decorrido ao vivo,
+  reconhecer, silenciar por 15/30/60min, resolver e histórico de
+  resolvidos), ocupação por mesa em tempo real (pessoas detectadas,
+  confiança, origem **edge** ou **simulado** marcada) e resumo no topo.
+  Atualiza pelo SSE (`alert.created`/`alert.updated`,
+  `occupancy.updated`, `camera.updated`, com polling de reserva);
+  `alert.created` de severidade atenção/crítico vira toast em qualquer
+  tela (informativo não, sem repetir o mesmo alerta).
+- **Badge e indicadores** — o item de menu mostra a contagem de alertas
+  ativos (no celular, o badge vai no "Mais"), a mesa com alerta em
+  aberto ganha ícone/pulso no mapa e selo na lista do PDV (respeita
+  `prefers-reduced-motion`) e o dashboard ganha o card clicável de
+  alertas ativos + ocupação atual (mesas com gente/total e pessoas);
+  garçom/cozinha ganham o atalho na home simplificada.
+- **Câmeras** — lista com status online/offline/sem sinal e último
+  heartbeat; cadastrar/editar/excluir (nome, área, host+caminho RTSP ou
+  URL RTSP, `secretRef` opcional) só para dono/gerente, demais leem.
+  URL com senha embutida é recusada na tela (a senha nem trafega) e o
+  erro da API aparece no formulário; aviso de privacidade/LGPD na tela
+  e no cadastro — a credencial fica só no agente edge, referenciada
+  pelo `secretRef`.
+- **Editor de zonas** — sobre salão genérico desenhado (SVG) ou URL de
+  snapshot informada na hora (não é salva nem enviada à API): clicar
+  adiciona vértices, fechar polígono, vincular a uma mesa, arrastar
+  vértices (mouse/toque; teclado com setas nos vértices focados),
+  listar/editar/excluir zonas por câmera. Coordenadas normalizadas
+  0–1. Só dono/gerente altera.
+- **Agente edge** — parear por nome gera o token mostrado **uma única
+  vez**, com copiar e instruções curtas de instalação/variáveis
+  (`OLHO_CERTO_API_URL`, `OLHO_CERTO_EDGE_TOKEN`); lista com último
+  visto/versão e revogar com confirmação (dono/gerente).
+- **Regras de alerta** — os 7 tipos (mesa vaga, esperando atendimento,
+  esperando pedido, mesa ociosa, conta pedida sem pagamento, câmera
+  offline, salão cheio): ligar/desligar, limiar em minutos (percentual
+  no salão cheio), severidade e salvar (dono/gerente; demais leem).
+- **Simulador sandbox** — claramente marcado como dados simulados:
+  ocupar mesa com N pessoas/liberar e derrubar/religar câmera para
+  demonstrar sem hardware (dono/gerente). Reconhecer/resolver alerta é
+  da equipe toda.
+
 ## Estrutura
 
 ```
@@ -240,7 +284,11 @@ src/auth.tsx        sessão (login/cadastro/logout, tenant ativo,
 src/api.ts          cliente HTTP + refresh automático no 401 (+ details)
 src/resources.ts    chamadas tipadas (catálogo/salão/equipe/comandas/KDS/
                     caixa/QR/cardápio público/ticket SSE/dashboard/
-                    admin/convites/senha/settings/preferences)
+                    admin/convites/senha/settings/preferences/câmeras/
+                    zonas/regras/alertas/ocupação/edge/simulador)
+src/alerts-context.tsx  alertas em aberto no shell: badge do menu,
+                    indicador do PDV, card do dashboard e toasts de
+                    alert.created (atenção/crítico, sem duplicar)
 src/realtime.ts     hook SSE por tenant (reconexão + polling de reserva)
 src/types.ts        tipos e rótulos do contrato da API
 src/lib.ts          formatação (R$ <-> centavos, tempos decorridos)
@@ -251,7 +299,8 @@ src/pages/          AuthPage (+ AuthForm embutível), HomePage (dashboard
                     PublicAuthPages (convite/redefinir senha),
                     PdvPage, OrderModal, KdsPage, CatalogPage, SalonPage,
                     TableQrModal, CashPage, TeamPage, PublicMenuPage,
-                    IntegrationsPage
+                    IntegrationsPage, CamerasPage (alertas/ocupação/
+                    câmeras/zonas/edge/regras/simulador)
 src/styles.css      identidade visual completa (CSS próprio)
 ```
 
@@ -267,8 +316,10 @@ src/styles.css      identidade visual completa (CSS próprio)
 - Ainda não é PWA/offline-first — a fila local desenhada na arquitetura
   entra numa fase seguinte. Sem rede, o tempo real cai para polling e as
   telas mostram o erro da API.
-- O status "estourado" (vermelho) ainda não existe na API; aparece só na
-  legenda como reserva para os alertas da fase da câmera.
+- A URL de snapshot do editor de zonas é só para desenhar por cima na
+  sessão: não é salva nem enviada à API, e precisa estar acessível do
+  navegador de quem desenha. Sem snapshot, o salão desenhado serve de
+  referência aproximada.
 
 - **Integrações** (fase 4, sandbox) — cards Pix/TEF/Fiscal/Impressoras por
   praça com avisos de modo simulado; só owner/manager edita. Fila de

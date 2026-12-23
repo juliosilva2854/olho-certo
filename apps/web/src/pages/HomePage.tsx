@@ -4,6 +4,7 @@
 // então a tela nem chama. Atualização ao vivo pelo SSE existente.
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useSalonAlerts } from "../alerts-context";
 import { errorMessage } from "../api";
 import { useAuth } from "../auth";
 import {
@@ -27,6 +28,7 @@ import {
   getDashboard,
   listAreas,
   listCategories,
+  listOccupancy,
   listProducts,
   listTables,
 } from "../resources";
@@ -40,6 +42,7 @@ import {
   canWrite,
   type DashboardData,
   type DashboardRange,
+  type Occupancy,
   type Role,
 } from "../types";
 import type { Page } from "../App";
@@ -114,17 +117,29 @@ function SimpleHome({
   role: "waiter" | "kitchen";
   onNavigate: (page: Page) => void;
 }) {
+  const { activeCount } = useSalonAlerts();
+  const camerasShortcut: { page: Page; title: string; hint: string; icon: IconName } = {
+    page: "cameras",
+    title: "Câmeras e Alertas",
+    hint:
+      activeCount > 0
+        ? `${activeCount} ${activeCount === 1 ? "alerta ativo" : "alertas ativos"} esperando atenção`
+        : "Ocupação das mesas e avisos do salão",
+    icon: "camera",
+  };
   const shortcuts: { page: Page; title: string; hint: string; icon: IconName }[] =
     role === "kitchen"
       ? [
           { page: "kds", title: "KDS", hint: "Pedidos da cozinha e do bar, por status", icon: "kds" },
           { page: "catalog", title: "Catálogo", hint: "Cardápio e praças (modo leitura)", icon: "catalog" },
           { page: "salon", title: "Salão", hint: "Mapa e status das mesas", icon: "salon" },
+          camerasShortcut,
         ]
       : [
           { page: "pdv", title: "PDV", hint: "Mesas, comandas e lançamento de pedidos", icon: "pdv" },
           { page: "salon", title: "Salão", hint: "Mapa e status das mesas", icon: "salon" },
           { page: "kds", title: "KDS", hint: "Acompanhe o que está saindo da cozinha", icon: "kds" },
+          camerasShortcut,
           { page: "catalog", title: "Catálogo", hint: "Cardápio e preços (modo leitura)", icon: "catalog" },
         ];
   return (
@@ -165,6 +180,7 @@ function Dashboard({
   const toast = useToast();
   const [range, setRange] = useState<DashboardRange>("hoje");
   const [data, setData] = useState<DashboardData | null>(null);
+  const [occupancy, setOccupancy] = useState<Occupancy[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const requestSeq = useRef(0);
@@ -174,9 +190,15 @@ function Dashboard({
       const seq = ++requestSeq.current;
       if (!silent) setRefreshing(true);
       try {
-        const next = await getDashboard(tenantId, range);
+        // Ocupação é complementar: se a API de câmeras falhar, o
+        // dashboard continua de pé e o card avisa.
+        const [next, nextOccupancy] = await Promise.all([
+          getDashboard(tenantId, range),
+          listOccupancy(tenantId).catch(() => null),
+        ]);
         if (seq !== requestSeq.current) return; // resposta velha (troca de range)
         setData(next);
+        setOccupancy(nextOccupancy);
         setError(null);
       } catch (err) {
         if (seq !== requestSeq.current) return;
@@ -258,7 +280,7 @@ function Dashboard({
               </button>
             </div>
           )}
-          <DashboardBody data={data} onNavigate={onNavigate} />
+          <DashboardBody data={data} occupancy={occupancy} onNavigate={onNavigate} />
         </>
       )}
     </>
@@ -267,12 +289,19 @@ function Dashboard({
 
 function DashboardBody({
   data,
+  occupancy,
   onNavigate,
 }: {
   data: DashboardData;
+  occupancy: Occupancy[] | null;
   onNavigate: (page: Page) => void;
 }) {
   const { sales } = data;
+  const { activeCount, acknowledgedCount, criticalCount } = useSalonAlerts();
+  const tablesWithPeople = new Set(
+    (occupancy ?? []).filter((o) => o.people > 0).map((o) => o.tableId),
+  ).size;
+  const totalPeople = (occupancy ?? []).reduce((sum, o) => sum + o.people, 0);
   // Rótulo pelo range dos dados carregados (não do seletor), para não
   // rotular números velhos durante a troca de período.
   const rangeLabel =
@@ -379,6 +408,31 @@ function DashboardBody({
             {data.tables.total === 0
               ? "nenhuma mesa cadastrada"
               : `${data.tables.total - data.tables.occupied} livres · ver o salão`}
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`kpi-card kpi-card-button${criticalCount > 0 ? " kpi-card-alert-critical" : activeCount > 0 ? " kpi-card-alert" : ""}`}
+          onClick={() => onNavigate("cameras")}
+          aria-label={`Câmeras e Alertas: ${activeCount} ${activeCount === 1 ? "alerta ativo" : "alertas ativos"}${occupancy ? `, ocupação ${tablesWithPeople} de ${data.tables.total} mesas com gente` : ""}`}
+        >
+          <span className="kpi-label">
+            <Icon name="camera" size={16} /> Alertas ativos
+          </span>
+          <strong className="kpi-value">
+            <AnimatedNumber value={activeCount} format={(v) => String(Math.round(v))} />
+          </strong>
+          <span className="kpi-hint">
+            {criticalCount > 0
+              ? `${criticalCount} crítico${criticalCount === 1 ? "" : "s"} · `
+              : acknowledgedCount > 0
+                ? `${acknowledgedCount} reconhecido${acknowledgedCount === 1 ? "" : "s"} · `
+                : ""}
+            {occupancy
+              ? `ocupação: ${tablesWithPeople}/${data.tables.total} mesas com gente (${totalPeople} ${totalPeople === 1 ? "pessoa" : "pessoas"})`
+              : "ocupação indisponível agora"}
+            {" · abrir Câmeras e Alertas"}
           </span>
         </button>
 

@@ -733,3 +733,158 @@ export interface PublicMenuSettings {
   serviceFeePercent: number;
   suggestedTipPercent: number;
 }
+
+// ---- Câmeras, zonas, ocupação, alertas e edge ----
+// Contrato da fase das câmeras: o agente edge (na rede do salão) lê as
+// câmeras RTSP e reporta ocupação/heartbeat; a API avalia as regras e
+// gera alertas. Credencial de câmera nunca trafega nem é guardada aqui:
+// a câmera guarda só host/caminho e uma referência de segredo
+// (secretRef) que o edge resolve localmente.
+
+export type CameraStatus = "online" | "offline" | "unknown";
+
+export interface Camera {
+  id: string;
+  tenantId: string;
+  name: string;
+  areaId: string | null;
+  rtspHost: string;
+  rtspPath: string;
+  /** Nome/referência do segredo no edge — nunca a senha em si. */
+  secretRef: string | null;
+  status: CameraStatus;
+  lastHeartbeatAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const CAMERA_STATUS_LABELS: Record<CameraStatus, string> = {
+  online: "Online",
+  offline: "Offline",
+  unknown: "Sem sinal ainda",
+};
+
+/** Ponto do polígono da zona, normalizado 0–1 sobre a imagem da câmera. */
+export interface ZonePoint {
+  x: number;
+  y: number;
+}
+
+export interface CameraZone {
+  id: string;
+  tenantId: string;
+  cameraId: string;
+  tableId: string;
+  polygon: ZonePoint[];
+}
+
+export type AlertType =
+  | "mesa_vaga"
+  | "esperando_atendimento"
+  | "esperando_pedido"
+  | "mesa_ociosa"
+  | "conta_pedida_sem_pagamento"
+  | "camera_offline"
+  | "salao_cheio";
+
+export const ALERT_TYPE_LABELS: Record<AlertType, string> = {
+  mesa_vaga: "Mesa vaga",
+  esperando_atendimento: "Esperando atendimento",
+  esperando_pedido: "Esperando pedido",
+  mesa_ociosa: "Mesa ociosa",
+  conta_pedida_sem_pagamento: "Conta pedida sem pagamento",
+  camera_offline: "Câmera offline",
+  salao_cheio: "Salão cheio",
+};
+
+export const ALERT_TYPE_DESCRIPTIONS: Record<AlertType, string> = {
+  mesa_vaga: "Mesa com gente detectada e nenhuma comanda aberta.",
+  esperando_atendimento: "Mesa ocupada há tempo demais sem atendimento.",
+  esperando_pedido: "Comanda aberta há tempo demais sem pedido lançado.",
+  mesa_ociosa: "Mesa ocupada sem consumo novo há tempo demais.",
+  conta_pedida_sem_pagamento: "Conta pedida e pagamento não concluído.",
+  camera_offline: "Câmera sem heartbeat do agente edge.",
+  salao_cheio: "Percentual de mesas com gente acima do limiar.",
+};
+
+/** Ordem canônica de exibição das regras. */
+export const ALERT_TYPE_ORDER: AlertType[] = [
+  "mesa_vaga",
+  "esperando_atendimento",
+  "esperando_pedido",
+  "mesa_ociosa",
+  "conta_pedida_sem_pagamento",
+  "camera_offline",
+  "salao_cheio",
+];
+
+export type AlertSeverity = "info" | "warning" | "critical";
+
+export const ALERT_SEVERITY_LABELS: Record<AlertSeverity, string> = {
+  info: "Informativo",
+  warning: "Atenção",
+  critical: "Crítico",
+};
+
+/** Peso para ordenar: crítico primeiro. */
+export const ALERT_SEVERITY_WEIGHT: Record<AlertSeverity, number> = {
+  critical: 3,
+  warning: 2,
+  info: 1,
+};
+
+export interface AlertRule {
+  type: AlertType;
+  enabled: boolean;
+  /** Minutos — exceto em salao_cheio, onde é o percentual de mesas. */
+  thresholdMinutes: number;
+  severity: AlertSeverity;
+}
+
+export type AlertStatus = "active" | "acknowledged" | "resolved";
+
+export const ALERT_STATUS_LABELS: Record<AlertStatus, string> = {
+  active: "Ativo",
+  acknowledged: "Reconhecido",
+  resolved: "Resolvido",
+};
+
+export interface SalonAlert {
+  id: string;
+  type: AlertType;
+  tableId: string | null;
+  cameraId: string | null;
+  status: AlertStatus;
+  severity: AlertSeverity;
+  message: string;
+  createdAt: string;
+  resolvedAt: string | null;
+  acknowledgedBy: string | null;
+  silencedUntil: string | null;
+}
+
+export type OccupancySource = "edge" | "simulated";
+
+export const OCCUPANCY_SOURCE_LABELS: Record<OccupancySource, string> = {
+  edge: "Câmera (edge)",
+  simulated: "Simulado",
+};
+
+export interface Occupancy {
+  tableId: string;
+  zoneId: string | null;
+  people: number;
+  /** Confiança da detecção (0–1; a tela também aceita 0–100). */
+  confidence: number;
+  source: OccupancySource;
+  updatedAt: string;
+}
+
+/** Agente edge pareado (computador na rede do salão). */
+export interface EdgeDevice {
+  id: string;
+  name: string;
+  lastSeenAt: string | null;
+  version: string | null;
+  createdAt: string | null;
+}

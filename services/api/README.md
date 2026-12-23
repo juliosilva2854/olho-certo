@@ -546,6 +546,98 @@ curl -s -X PUT localhost:3333/me/preferences \
   -d '{ "theme": "dark", "sidebarCollapsed": true }'
 ```
 
+## Endpoints (câmeras, edge e alertas — migration 0008)
+
+O edge local (`services/camera-edge`, mini-PC da loja) conta pessoas
+por **zona** (polígono normalizado 0–1 sobre o frame, vinculado a uma
+mesa) e publica só **eventos** de ocupação/heartbeat — nunca vídeo,
+sem reconhecimento facial. O **motor de alertas** no servidor
+(`src/alerts.ts`) cruza ocupação + PDV/KDS reais e mantém os alertas:
+avalia por evento (ingestão do edge/simulador, mudanças de
+comanda/item/mesa/câmera/zona/regras) e numa varredura periódica
+(env `ALERT_SCAN_SECONDS`, padrão 60 no server; `0` desliga — nos
+testes fica desligada e usa-se `app.evaluateAlerts(tenantId, now)`
+com relógio injetado). Dedupe: um alerta aberto por tipo+mesa (ou
+tipo+câmera; `salao_cheio` por tenant); resolve sozinho quando a
+condição some, inclusive acknowledged/silenciado. Ack sem silêncio
+segura `acknowledged` enquanto a condição persistir; ack com
+`silenceMinutes`, expirado o prazo e persistindo a condição, o
+**mesmo** alerta volta para `active`. Resolve manual com a condição
+presente recria alerta novo na próxima avaliação.
+
+Papéis: leitura de qualquer membro; escrita owner/manager (outros
+`403`); não-membro `404`; tenant suspenso `403 TENANT_SUSPENDED`.
+Ack/resolve de alerta é operacional: qualquer membro. Escritas
+sensíveis auditam (`edge_device.pair/revoke`, `alert_rules.update`,
+além de câmera/zona/simulador/ack/resolve).
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET/POST | `/tenants/:tenantId/cameras` | lista `{cameras}` / cria `201 {camera}` |
+| PATCH/DELETE | `/tenants/:tenantId/cameras/:cameraId` | atualiza `{camera}` / `204` (zonas somem junto) |
+| GET/POST | `/tenants/:tenantId/camera-zones` | lista `{zones}` / cria `201 {zone}` |
+| PATCH/DELETE | `/tenants/:tenantId/camera-zones/:zoneId` | atualiza `{zone}` / `204` |
+| GET | `/tenants/:tenantId/alert-rules` | lista completa dos 7 tipos (defaults se não configurado) |
+| PUT | `/tenants/:tenantId/alert-rules` | owner/manager; `{rules:[...]}` parcial por tipo → lista completa |
+| GET | `/tenants/:tenantId/alerts?status=` | `active`/`acknowledged`/`resolved`/`all` (padrão: active+acknowledged) |
+| POST | `/tenants/:tenantId/alerts/:alertId/ack` | `{silenceMinutes?}` → `{alert}`; resolvido `409` |
+| POST | `/tenants/:tenantId/alerts/:alertId/resolve` | resolve manual (idempotente) → `{alert}` |
+| GET | `/tenants/:tenantId/occupancy` | último evento por mesa |
+| GET/POST | `/tenants/:tenantId/edge-devices` | lista `{devices}` / pareia `201 {device, token}` (token só aqui) |
+| DELETE | `/tenants/:tenantId/edge-devices/:deviceId` | revoga o token → `204` (idempotente) |
+| POST | `/tenants/:tenantId/simulator/occupancy` | sandbox owner/manager `{tableId, people, confidence?}` → `201 {occupancy}` origem `simulated` |
+| POST | `/tenants/:tenantId/simulator/camera` | sandbox `{cameraId, status: online\|offline}` → `{camera}` |
+| POST | `/edge/heartbeat` | edge (`x-edge-token`): `{version?, cameras?:[{cameraId,status}]}` |
+| POST | `/edge/occupancy` | edge: `{zoneId? \| tableId?, people, confidence?}` (zona resolve a mesa) → `201` |
+| POST | `/edge/camera-status` | edge: `{cameraId, status: online\|offline}` |
+
+Câmera = `{id, tenantId, name, areaId|null, rtspHost, rtspPath,
+secretRef (mascarado "***" ou null), status:
+online|offline|unknown, lastHeartbeatAt|null, createdAt, updatedAt}`.
+POST/PATCH aceitam `{name, areaId?, rtspUrl? OU rtspHost/rtspPath,
+secretRef?}`; **`rtspUrl` com credencial embutida (`user:pass@`) é
+rejeitada com `400`** orientando `secretRef` — a API nunca guarda
+senha de câmera em texto claro (fica no cofre local do edge).
+Zona = `{id, tenantId, cameraId, tableId, polygon:[{x,y}] 0–1, ≥3
+pontos, createdAt, updatedAt}`. Ocupação = `[{tableId, zoneId|null,
+people, confidence, source: edge|simulated, updatedAt}]` (só mesas
+com algum evento). Alerta = `{id, tenantId, type, tableId|null,
+cameraId|null, status, severity, message, createdAt, updatedAt,
+resolvedAt|null, acknowledgedBy|null, acknowledgedAt|null,
+silencedUntil|null}`. Dispositivo = `{id, tenantId, name,
+lastSeenAt|null, version|null, createdAt, revokedAt|null}` (token
+guardado só como hash; inválido/revogado na ingestão → `401`;
+rate-limit por IP/token; tudo validado contra o tenant do token —
+zona/mesa/câmera de outro tenant → `404`).
+
+Regras (defaults): `esperando_atendimento` 5min warning (gente sem
+comanda aberta), `esperando_pedido` 15min warning (item
+pending/preparing além do limiar), `mesa_vaga` 10min info (zona livre
+há limiar mas mesa consta ocupada/comanda aberta sem ninguém),
+`mesa_ociosa` 30min info (comanda aberta, gente presente, sem item
+novo), `conta_pedida_sem_pagamento` 5min warning, `camera_offline`
+3min critical (status offline ou sem heartbeat além do limiar;
+câmera que nunca conectou conta desde a criação) e `salao_cheio`
+90 info. **Atenção:** em `salao_cheio`, `thresholdMinutes` **não é
+tempo — é o percentual (1–100) de mesas ativas com gente** que
+dispara o alerta (o nome do campo segue o contrato). SSE ganha
+`alert.created`, `alert.updated`, `occupancy.updated` e
+`camera.updated` (com `alertId`/`cameraId`/`zoneId`/`tableId`).
+
+```bash
+# Parear o mini-PC (token aparece só nesta resposta)
+curl -s -X POST localhost:3333/tenants/$TENANT_ID/edge-devices \
+  -H "Authorization: Bearer $ACCESS_TOKEN" -H 'content-type: application/json' \
+  -d '{ "name": "Mini-PC salão" }'
+# Ingestão do edge (heartbeat + ocupação por zona)
+curl -s -X POST localhost:3333/edge/heartbeat \
+  -H "x-edge-token: $EDGE_TOKEN" -H 'content-type: application/json' \
+  -d '{ "version": "0.1.0" }'
+curl -s -X POST localhost:3333/edge/occupancy \
+  -H "x-edge-token: $EDGE_TOKEN" -H 'content-type: application/json' \
+  -d '{ "zoneId": "'"$ZONE_ID"'", "people": 2, "confidence": 0.9 }'
+```
+
 ## Exemplos
 
 ```bash
@@ -602,7 +694,8 @@ migrations/        SQL versionado (0001 fundação, 0002 catálogo+salão,
                    0004 comandas/itens/pagamentos/caixa/token QR,
                    0005 integrações/intents/fiscal/print + NCM/CFOP/CSOSN,
                    0006 platform_role/status/plano/convites/reset,
-                   0007 tenant_settings/user_preferences)
+                   0007 tenant_settings/user_preferences,
+                   0008 câmeras/zonas/edge/ocupação/alertas)
 src/app.ts         rotas Fastify + autorização por papel + CORS
 src/store.ts       interface de persistência
 src/pg-store.ts    PostgreSQL (produção, DATABASE_URL)
@@ -615,6 +708,9 @@ src/analytics.ts   fase 5: períodos por fuso + agregação compartilhada
                    do dashboard/admin (MemoryStore e PgStore)
 src/email.ts       fase 5: EmailAdapter + implementação log/dev
                    (link de recuperação só fora de produção)
+src/alerts.ts      motor de alertas: 7 regras cruzando ocupação
+                   (edge/simulador) + PDV/KDS, dedupe/ack/silêncio,
+                   evaluateAlerts(tenantId, now) injetável
 src/migrate.ts     runner de migrations
 test/api.test.ts   testes de auth, isolamento e papéis
 test/catalog-salon.test.ts  testes de catálogo/salão, isolamento e CORS
@@ -625,4 +721,7 @@ test/platform-dashboard.test.ts fase 5: dashboard, admin/suspensão,
                    convites, recuperação de senha (store em memória)
 test/tenant-settings.test.ts customização: settings do tenant,
                    preferências, papéis/isolamento, menu público QR
+test/camera-alerts.test.ts câmeras/zonas, pareamento/ingestão do
+                   edge, 7 regras com relógio injetado, dedupe,
+                   ack/silêncio, simulador, SSE (store em memória)
 ```

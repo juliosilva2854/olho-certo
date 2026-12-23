@@ -10,7 +10,12 @@ import {
   toAdminTenantSummary, type AdminTenantRaw,
 } from "./analytics.js";
 import type {
-  AdminTenantFilters, AdminTenantPatch, Area, AreaInput, AreaPatch,
+  AdminTenantFilters, AdminTenantPatch, AlertRuleSetting, AlertStatus,
+  Area, AreaInput, AreaPatch,
+  Camera, CameraInput, CameraPatch, CameraStatus, CameraZone,
+  CameraZoneInput, CameraZonePatch, EdgeDevice, OccupancyEvent,
+  OccupancySource, OccupancyState, TenantAlert, TenantAlertInput,
+  TenantAlertPatch,
   CashMovement, CashMovementKind, CashSession, DashboardRange,
   CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
   FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
@@ -171,6 +176,42 @@ const toCashMovement = (r: Row): CashMovement => ({
   amountCents: r.amount_cents, note: r.note, createdBy: r.created_by,
   createdAt: r.created_at,
 });
+const toCamera = (r: Row): Camera => ({
+  id: r.id, tenantId: r.tenant_id, name: r.name, areaId: r.area_id,
+  rtspHost: r.rtsp_host, rtspPath: r.rtsp_path, secretRef: r.secret_ref,
+  status: r.status, lastHeartbeatAt: r.last_heartbeat_at,
+  statusChangedAt: r.status_changed_at,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toCameraZone = (r: Row): CameraZone => ({
+  id: r.id, tenantId: r.tenant_id, cameraId: r.camera_id,
+  tableId: r.table_id, polygon: r.polygon ?? [],
+  createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toEdgeDevice = (r: Row): EdgeDevice => ({
+  id: r.id, tenantId: r.tenant_id, name: r.name,
+  tokenHash: r.token_hash, lastSeenAt: r.last_seen_at,
+  version: r.version, createdAt: r.created_at, revokedAt: r.revoked_at,
+});
+const toAlertRule = (r: Row): AlertRuleSetting => ({
+  type: r.type, enabled: r.enabled,
+  thresholdMinutes: Number(r.threshold_minutes), severity: r.severity,
+});
+const toOccupancyEvent = (r: Row): OccupancyEvent => ({
+  id: r.id, tenantId: r.tenant_id, tableId: r.table_id,
+  zoneId: r.zone_id, cameraId: r.camera_id, people: r.people,
+  confidence: Number(r.confidence), source: r.source,
+  createdAt: r.created_at,
+  seq: r.seq === undefined ? undefined : Number(r.seq),
+});
+const toTenantAlert = (r: Row): TenantAlert => ({
+  id: r.id, tenantId: r.tenant_id, type: r.type,
+  tableId: r.table_id, cameraId: r.camera_id, status: r.status,
+  severity: r.severity, message: r.message,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+  resolvedAt: r.resolved_at, acknowledgedBy: r.acknowledged_by,
+  acknowledgedAt: r.acknowledged_at, silencedUntil: r.silenced_until,
+});
 
 function mapUniqueViolation(err: unknown): never {
   const e = err as { code?: string; constraint?: string };
@@ -194,6 +235,14 @@ function mapUniqueViolation(err: unknown): never {
       throw notFound("Categoria não encontrada");
     if (e.constraint?.includes("area"))
       throw notFound("Área não encontrada");
+    if (e.constraint?.includes("camera_zone") ||
+        e.constraint?.includes("zone_id"))
+      throw notFound("Zona não encontrada");
+    if (e.constraint?.includes("camera"))
+      throw notFound("Câmera não encontrada");
+    if (e.constraint?.includes("dining_tables") ||
+        e.constraint?.includes("table_id"))
+      throw notFound("Mesa não encontrada");
   }
   throw err;
 }
@@ -2039,6 +2088,325 @@ export class PgStore implements Store {
        has(patch.density), patch.density ?? null,
        has(patch.sidebarCollapsed), patch.sidebarCollapsed ?? null]);
     return toUserPreferences(rows[0]);
+  }
+
+  // ---- Câmeras/zonas/edge/ocupação/alertas (migration 0008) ----
+
+  async listCameras(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM cameras WHERE tenant_id = $1
+       ORDER BY lower(name), created_at`, [tenantId]);
+    return rows.map(toCamera);
+  }
+  async getCamera(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM cameras WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return rows[0] ? toCamera(rows[0]) : null;
+  }
+  async createCamera(tenantId: string, input: CameraInput) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO cameras
+           (tenant_id, name, area_id, rtsp_host, rtsp_path, secret_ref)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [tenantId, input.name, input.areaId, input.rtspHost,
+         input.rtspPath, input.secretRef]);
+      return toCamera(rows[0]);
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async updateCamera(tenantId: string, id: string, patch: CameraPatch) {
+    const update = buildUpdate(
+      patch as Record<string, unknown>,
+      { name: "name", areaId: "area_id", rtspHost: "rtsp_host",
+        rtspPath: "rtsp_path", secretRef: "secret_ref" },
+      3,
+    );
+    if (!update) return this.getCamera(tenantId, id);
+    try {
+      const { rows } = await this.pool.query(
+        `UPDATE cameras SET ${update.set}, updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+        [tenantId, id, ...update.values]);
+      return rows[0] ? toCamera(rows[0]) : null;
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async deleteCamera(tenantId: string, id: string) {
+    // Zonas somem por CASCADE; ocupação/alertas perdem o vínculo.
+    const { rowCount } = await this.pool.query(
+      "DELETE FROM cameras WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return (rowCount ?? 0) > 0;
+  }
+  async setCameraStatus(
+    tenantId: string, id: string, status: CameraStatus, at: Date,
+  ) {
+    const { rows } = await this.pool.query(
+      `UPDATE cameras SET
+         status_changed_at = CASE WHEN status <> $3 THEN $4
+           ELSE status_changed_at END,
+         status = $3,
+         last_heartbeat_at = CASE WHEN $3 = 'online' THEN $4
+           ELSE last_heartbeat_at END,
+         updated_at = GREATEST($4, updated_at + interval '1 millisecond')
+       WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+      [tenantId, id, status, at]);
+    return rows[0] ? toCamera(rows[0]) : null;
+  }
+
+  async listCameraZones(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM camera_zones WHERE tenant_id = $1
+       ORDER BY created_at`, [tenantId]);
+    return rows.map(toCameraZone);
+  }
+  async getCameraZone(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM camera_zones WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return rows[0] ? toCameraZone(rows[0]) : null;
+  }
+  async createCameraZone(tenantId: string, input: CameraZoneInput) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO camera_zones (tenant_id, camera_id, table_id, polygon)
+         VALUES ($1,$2,$3,$4::jsonb) RETURNING *`,
+        [tenantId, input.cameraId, input.tableId,
+         JSON.stringify(input.polygon)]);
+      return toCameraZone(rows[0]);
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async updateCameraZone(
+    tenantId: string, id: string, patch: CameraZonePatch,
+  ) {
+    const sets: string[] = [];
+    const values: unknown[] = [tenantId, id];
+    const add = (column: string, value: unknown, cast = "") => {
+      values.push(value);
+      sets.push(`${column} = $${values.length}${cast}`);
+    };
+    if (patch.cameraId !== undefined) add("camera_id", patch.cameraId);
+    if (patch.tableId !== undefined) add("table_id", patch.tableId);
+    if (patch.polygon !== undefined)
+      add("polygon", JSON.stringify(patch.polygon), "::jsonb");
+    if (sets.length === 0) return this.getCameraZone(tenantId, id);
+    try {
+      const { rows } = await this.pool.query(
+        `UPDATE camera_zones SET ${sets.join(", ")}, updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING *`, values);
+      return rows[0] ? toCameraZone(rows[0]) : null;
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async deleteCameraZone(tenantId: string, id: string) {
+    const { rowCount } = await this.pool.query(
+      "DELETE FROM camera_zones WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async listEdgeDevices(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM edge_devices WHERE tenant_id = $1
+       ORDER BY created_at DESC`, [tenantId]);
+    return rows.map(toEdgeDevice);
+  }
+  async createEdgeDevice(tenantId: string, input: {
+    name: string; tokenHash: string;
+  }) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO edge_devices (tenant_id, name, token_hash)
+       VALUES ($1,$2,$3) RETURNING *`,
+      [tenantId, input.name, input.tokenHash]);
+    return toEdgeDevice(rows[0]);
+  }
+  async revokeEdgeDevice(tenantId: string, id: string, at: Date) {
+    const { rows } = await this.pool.query(
+      `UPDATE edge_devices
+       SET revoked_at = COALESCE(revoked_at, $3)
+       WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+      [tenantId, id, at]);
+    return rows[0] ? toEdgeDevice(rows[0]) : null;
+  }
+  async findEdgeDeviceByTokenHash(hash: string) {
+    const { rows } = await this.pool.query(
+      `SELECT d.*, t.name AS tenant_name, t.slug AS tenant_slug,
+              t.status AS tenant_status, t.plan AS tenant_plan,
+              t.trial_ends_at AS tenant_trial_ends_at,
+              t.created_at AS tenant_created_at,
+              t.updated_at AS tenant_updated_at
+       FROM edge_devices d JOIN tenants t ON t.id = d.tenant_id
+       WHERE d.token_hash = $1`, [hash]);
+    if (!rows[0]) return null;
+    const r = rows[0] as Row;
+    return {
+      device: toEdgeDevice(r),
+      tenant: {
+        id: r.tenant_id, name: r.tenant_name, slug: r.tenant_slug,
+        status: r.tenant_status, plan: r.tenant_plan,
+        trialEndsAt: r.tenant_trial_ends_at,
+        createdAt: r.tenant_created_at, updatedAt: r.tenant_updated_at,
+      } as Tenant,
+    };
+  }
+  async touchEdgeDevice(
+    id: string, input: { version?: string | null; at: Date },
+  ) {
+    const { rows } = await this.pool.query(
+      `UPDATE edge_devices SET last_seen_at = $2,
+         version = CASE WHEN $3::text IS NOT NULL THEN $3 ELSE version END
+       WHERE id = $1 RETURNING *`,
+      [id, input.at, input.version ?? null]);
+    return rows[0] ? toEdgeDevice(rows[0]) : null;
+  }
+
+  async listAlertRules(tenantId: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM alert_rules WHERE tenant_id = $1", [tenantId]);
+    return rows.map(toAlertRule);
+  }
+  async upsertAlertRules(tenantId: string, rules: AlertRuleSetting[]) {
+    await this.tx(async (c) => {
+      for (const rule of rules) {
+        await c.query(
+          `INSERT INTO alert_rules
+             (tenant_id, type, enabled, threshold_minutes, severity)
+           VALUES ($1,$2,$3,$4,$5)
+           ON CONFLICT (tenant_id, type) DO UPDATE SET
+             enabled = EXCLUDED.enabled,
+             threshold_minutes = EXCLUDED.threshold_minutes,
+             severity = EXCLUDED.severity, updated_at = now()`,
+          [tenantId, rule.type, rule.enabled, rule.thresholdMinutes,
+           rule.severity]);
+      }
+    });
+    return this.listAlertRules(tenantId);
+  }
+
+  async createOccupancyEvent(tenantId: string, input: {
+    tableId: string;
+    zoneId: string | null;
+    cameraId: string | null;
+    people: number;
+    confidence: number;
+    source: OccupancySource;
+    at: Date;
+  }) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO occupancy_events
+           (tenant_id, table_id, zone_id, camera_id, people, confidence,
+            source, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+        [tenantId, input.tableId, input.zoneId, input.cameraId,
+         input.people, input.confidence, input.source, input.at]);
+      return toOccupancyEvent(rows[0]);
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async listLatestOccupancy(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT DISTINCT ON (table_id) * FROM occupancy_events
+       WHERE tenant_id = $1
+       ORDER BY table_id, created_at DESC, seq DESC`, [tenantId]);
+    return rows.map(toOccupancyEvent);
+  }
+  async getOccupancyStates(tenantId: string): Promise<OccupancyState[]> {
+    // since = início da sequência atual (vaga/com gente): primeiro
+    // evento depois do último evento de categoria oposta à atual.
+    const { rows } = await this.pool.query(
+      `WITH latest AS (
+         SELECT DISTINCT ON (table_id) * FROM occupancy_events
+         WHERE tenant_id = $1
+         ORDER BY table_id, created_at DESC, seq DESC
+       ), bounds AS (
+         SELECT l.table_id,
+                COALESCE(MAX(e.seq) FILTER
+                  (WHERE (e.people = 0) <> (l.people = 0)), 0)
+                  AS boundary_seq
+         FROM latest l
+         LEFT JOIN occupancy_events e
+           ON e.tenant_id = l.tenant_id AND e.table_id = l.table_id
+         GROUP BY l.table_id
+       ), streak AS (
+         SELECT b.table_id, MIN(e.created_at) AS since
+         FROM bounds b
+         JOIN occupancy_events e
+           ON e.tenant_id = $1 AND e.table_id = b.table_id
+          AND e.seq > b.boundary_seq
+         GROUP BY b.table_id
+       )
+       SELECT l.*, s.since FROM latest l
+       JOIN streak s ON s.table_id = l.table_id`, [tenantId]);
+    return (rows as Row[]).map((r) => ({
+      tableId: r.table_id, zoneId: r.zone_id, cameraId: r.camera_id,
+      people: r.people, confidence: Number(r.confidence),
+      source: r.source, updatedAt: r.created_at, since: r.since,
+    }));
+  }
+
+  async listAlerts(tenantId: string, statuses: AlertStatus[]) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM alerts
+       WHERE tenant_id = $1 AND status = ANY($2::text[])
+       ORDER BY created_at DESC`, [tenantId, statuses]);
+    return rows.map(toTenantAlert);
+  }
+  async getAlert(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM alerts WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return rows[0] ? toTenantAlert(rows[0]) : null;
+  }
+  async createAlert(tenantId: string, input: TenantAlertInput) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO alerts
+           (tenant_id, type, table_id, camera_id, severity, message,
+            created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$7) RETURNING *`,
+        [tenantId, input.type, input.tableId, input.cameraId,
+         input.severity, input.message, input.at]);
+      return { alert: toTenantAlert(rows[0]), created: true };
+    } catch (err) {
+      const e = err as { code?: string; constraint?: string };
+      // Dedupe sob corrida: já existe alerta aberto p/ o alvo.
+      if (e.code === "23505" &&
+          e.constraint?.includes("alerts_one_open")) {
+        const { rows } = await this.pool.query(
+          `SELECT * FROM alerts
+           WHERE tenant_id = $1 AND type = $2
+             AND table_id IS NOT DISTINCT FROM $3
+             AND camera_id IS NOT DISTINCT FROM $4
+             AND status IN ('active','acknowledged')`,
+          [tenantId, input.type, input.tableId, input.cameraId]);
+        if (rows[0])
+          return { alert: toTenantAlert(rows[0]), created: false };
+      }
+      throw err;
+    }
+  }
+  async updateAlert(
+    tenantId: string, id: string, patch: TenantAlertPatch, at: Date,
+  ) {
+    const update = buildUpdate(
+      patch as Record<string, unknown>,
+      { status: "status", severity: "severity", message: "message",
+        resolvedAt: "resolved_at", acknowledgedBy: "acknowledged_by",
+        acknowledgedAt: "acknowledged_at",
+        silencedUntil: "silenced_until" },
+      4,
+    );
+    if (!update) return this.getAlert(tenantId, id);
+    const { rows } = await this.pool.query(
+      `UPDATE alerts SET ${update.set},
+         updated_at = GREATEST($3, updated_at + interval '1 millisecond')
+       WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+      [tenantId, id, at, ...update.values]);
+    return rows[0] ? toTenantAlert(rows[0]) : null;
+  }
+
+  async listTenantIds() {
+    const { rows } = await this.pool.query("SELECT id FROM tenants");
+    return (rows as Row[]).map((r) => r.id as string);
   }
 
   async audit(
