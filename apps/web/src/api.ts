@@ -1,0 +1,173 @@
+// Cliente da API do Olho Certo.
+//
+// - Base: VITE_API_URL (padrão http://localhost:3333).
+// - Tokens em localStorage; access token vai no header Authorization.
+// - Ao receber 401 numa rota autenticada, tenta UM refresh (rotativo) e
+//   repete a requisição uma vez. Requisições simultâneas compartilham o
+//   mesmo refresh em andamento (fila simples via promise compartilhada) —
+//   importante porque o refresh é rotativo e reusar um antigo revoga a
+//   sessão inteira no servidor.
+// - Erros da API vêm como { error: { code, message } } e viram ApiError
+//   com a mensagem já amigável para exibir na tela.
+
+const API_URL = (
+  (import.meta.env.VITE_API_URL as string | undefined) ??
+  "http://localhost:3333"
+).replace(/\/+$/, "");
+
+const ACCESS_KEY = "olho-certo.accessToken";
+const REFRESH_KEY = "olho-certo.refreshToken";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+/** Mensagem amigável de qualquer erro (API, rede ou inesperado). */
+export function errorMessage(err: unknown): string {
+  if (err instanceof ApiError) return err.message;
+  if (err instanceof TypeError) {
+    // fetch rejeita com TypeError quando não alcança o servidor.
+    return "Não foi possível falar com o servidor. Confira se a API está rodando e tente de novo.";
+  }
+  if (err instanceof Error && err.message) return err.message;
+  return "Algo deu errado. Tente novamente.";
+}
+
+export function getAccessToken(): string | null {
+  return localStorage.getItem(ACCESS_KEY);
+}
+
+export function getRefreshToken(): string | null {
+  return localStorage.getItem(REFRESH_KEY);
+}
+
+export function setTokens(accessToken: string, refreshToken: string): void {
+  localStorage.setItem(ACCESS_KEY, accessToken);
+  localStorage.setItem(REFRESH_KEY, refreshToken);
+}
+
+export function clearTokens(): void {
+  localStorage.removeItem(ACCESS_KEY);
+  localStorage.removeItem(REFRESH_KEY);
+}
+
+// O AuthProvider registra aqui o que fazer quando a sessão morre de vez
+// (refresh recusado), para voltar à tela de login sem recarregar a página.
+let onSessionExpired: (() => void) | null = null;
+export function setSessionExpiredHandler(handler: (() => void) | null): void {
+  onSessionExpired = handler;
+}
+
+interface RequestOptions {
+  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  body?: unknown;
+  /** false para rotas públicas (login/cadastro/refresh/logout). */
+  auth?: boolean;
+}
+
+async function rawRequest<T>(path: string, opts: RequestOptions): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (opts.body !== undefined) headers["content-type"] = "application/json";
+  if (opts.auth !== false) {
+    const token = getAccessToken();
+    if (token) headers["authorization"] = `Bearer ${token}`;
+  }
+
+  const res = await fetch(`${API_URL}${path}`, {
+    method: opts.method ?? "GET",
+    headers,
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
+
+  if (res.status === 204) return undefined as T;
+
+  const data: unknown = await res.json().catch(() => null);
+  if (!res.ok) {
+    const error =
+      data && typeof data === "object" && "error" in data
+        ? (data as { error?: { code?: string; message?: string } }).error
+        : undefined;
+    throw new ApiError(
+      res.status,
+      error?.code ?? "http_error",
+      error?.message ?? `Erro ${res.status}. Tente novamente.`,
+    );
+  }
+  return data as T;
+}
+
+let refreshInFlight: Promise<boolean> | null = null;
+
+/** Renova os tokens uma única vez, mesmo com várias requisições esperando. */
+function refreshTokens(): Promise<boolean> {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    const refreshToken = getRefreshToken();
+    if (!refreshToken) return false;
+    try {
+      const data = await rawRequest<{
+        accessToken: string;
+        refreshToken: string;
+      }>("/auth/refresh", {
+        method: "POST",
+        body: { refreshToken },
+        auth: false,
+      });
+      setTokens(data.accessToken, data.refreshToken);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      refreshInFlight = null;
+    }
+  })();
+  return refreshInFlight;
+}
+
+export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T> {
+  try {
+    return await rawRequest<T>(path, opts);
+  } catch (err) {
+    const is401 = err instanceof ApiError && err.status === 401;
+    if (!is401 || opts.auth === false) throw err;
+    // Access token vencido (15 min): renova e tenta de novo uma vez só.
+    const refreshed = await refreshTokens();
+    if (!refreshed) {
+      clearTokens();
+      onSessionExpired?.();
+      throw new ApiError(401, "session_expired", "Sua sessão expirou. Faça login novamente.");
+    }
+    return rawRequest<T>(path, opts);
+  }
+}
+
+/**
+ * Normaliza respostas de lista: aceita array direto ou objeto com a chave
+ * do recurso ({ categories: [...] }), { items: [...] } ou { data: [...] }.
+ */
+export function unwrapList<T>(data: unknown, key: string): T[] {
+  if (Array.isArray(data)) return data as T[];
+  if (data && typeof data === "object") {
+    const record = data as Record<string, unknown>;
+    for (const candidate of [key, "items", "data"]) {
+      if (Array.isArray(record[candidate])) return record[candidate] as T[];
+    }
+  }
+  return [];
+}
+
+/** Normaliza respostas de item único: { category: {...} } ou o item direto. */
+export function unwrapItem<T>(data: unknown, key: string): T {
+  if (data && typeof data === "object" && key in (data as object)) {
+    return (data as Record<string, unknown>)[key] as T;
+  }
+  return data as T;
+}

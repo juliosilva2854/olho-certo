@@ -1,0 +1,26 @@
+# Infra local de desenvolvimento. Os serviços de app entram aqui conforme
+# forem implementados (api, web, camera-edge).
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: pdv
+      POSTGRES_USER: pdv
+      POSTGRES_PASSWORD: pdv_dev_only
+    ports:
+      - "5432:5432"
+    volumes:
+      - pdv_db:/var/lib/postgresql/data
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+  mediamtx:
+    # Recebe RTSP das câmeras e redistribui (WebRTC/HLS) sem expor a câmera.
+    image: bluenviron/mediamtx:latest
+    ports:
+      - "8554:8554"   # RTSP
+      - "8889:8889"   # WebRTC
+      - "8888:8888"   # HLS
+volumes:
+  pdv_db:

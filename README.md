@@ -1,0 +1,148 @@
+# Olho Certo — PDV com visão do salão
+
+PDV altamente configurável para restaurantes, bares e lanchonetes, compatível
+com o padrão dos sistemas em alta no Brasil (Consumer, Saipos, Goomer, Anota AI,
+Takeat, Sischef, Colibri/TOTVS) e com um diferencial: **visão computacional no
+salão** para detectar mesa vaga, cliente esperando, mesa pedindo atenção e
+outros eventos, cruzando câmera + estado do pedido no PDV.
+
+> Status: **fase 2 (web + catálogo + salão) implementada** em 22/12/2026 —
+> API multi-tenant com login, estabelecimentos, papéis, catálogo e salão,
+> mais web React (login, troca de estabelecimento, catálogo, mapa do salão
+> arrastável, equipe), testada. Nome de trabalho: **Olho
+> Certo** ("Seu salão, no olho certo."). Nada aqui emite nota fiscal nem cobra
+> cartão ainda — fiscal e TEF entram como módulos/adaptadores em fase própria.
+> Arquitetura e roadmap: [`docs/arquitetura.md`](docs/arquitetura.md).
+
+## Princípios
+
+1. **Modular de verdade**: cada módulo liga/desliga por loja (feature flags).
+2. **Offline-first no salão**: caixa e garçom não param se a internet cair;
+   sincroniza quando volta (padrão Colibri/Consumer).
+3. **Um cadastro só**: produto vale para PDV, cardápio QR, delivery, ficha
+   técnica, fiscal e relatórios.
+4. **Adaptadores, não acoplamento**: iFood, TEF, Pix, NFC-e/SAT, impressora,
+   balança e câmera entram por interfaces plugáveis.
+5. **Câmera local primeiro**: vídeo fica na rede do cliente (RTSP/ONVIF);
+   para a nuvem sobem só eventos (“mesa 7 vaga há 3 min”), não o stream.
+   LGPD: sem reconhecimento facial por padrão.
+
+## Módulos
+
+### Núcleo (MVP)
+- **PDV / Caixa**: balcão, mesa, comanda, delivery e retirada na mesma tela;
+  abertura/sangria/fechamento, desconto %/R$, divisão de conta, taxa de
+  serviço, troco, múltiplas formas de pagamento.
+- **Salão configurável**: editor visual do mapa (arrastar mesas, balcão, bar,
+  áreas/setores, capacidade, formato), status por cor, tempo de ocupação,
+  valor aberto, garçom responsável, fila de espera.
+- **Comanda eletrônica / App Garçom**: lançamento pelo celular/tablet,
+  adicionais, observações, transferência/junção de mesas, chamada da mesa.
+- **Cardápio digital QR**: cliente pede, chama garçom e pede a conta pela mesa.
+- **KDS (cozinha/bar)**: fila por praça, tempos por status, repique, impressão
+  remota térmica (ESC/POS) como fallback.
+- **Catálogo**: categorias, produtos, adicionais, combos, pizza meio a meio,
+  ficha técnica/estoque/CMV (fase 2).
+- **Usuários e permissões**: dono, gerente, caixa, garçom, cozinha; PIN rápido.
+- **Configurações por loja**: módulos, impostos/taxas, horários, impressoras,
+  formas de pagamento, regras de alerta, tema/logo.
+
+### Integrações (adaptadores)
+- **Delivery**: iFood, 99Food/Keeta, delivery próprio, WhatsApp (Anota AI style).
+- **Pagamentos**: Pix (QR dinâmico + confirmação automática), TEF/Smart POS
+  (Stone, Cielo, Rede, PagBank…), link de pagamento.
+- **Fiscal**: NFC-e / NF-e / SAT / MFE por UF, contingência offline, XML p/ contador.
+- **Periféricos**: impressora térmica, balança (self-service por peso),
+  leitor de código de barras, gaveta, totem de autoatendimento.
+
+### Visão do salão (diferencial)
+- Cadastro de câmeras **RTSP/ONVIF** (Hikvision, Dahua/Intelbras, Reolink,
+  genéricas), teste de conexão, substream p/ análise e main p/ visualização.
+- **Editor de zonas**: desenhar polígono de cada mesa sobre a imagem da câmera
+  e vincular zona ↔ mesa do mapa do salão.
+- Detecção local (ex.: Frigate/go2rtc/MediaMTX + modelo tipo YOLO rodando no
+  mini-PC do cliente): pessoa presente/ausente por zona, contagem de pessoas.
+- **Motor de regras de alerta** (configurável por loja, com tempos e cooldown):
+  - `mesa_vaga`: zona vazia + comanda fechada → mesa livre p/ fila de espera.
+  - `mesa_ocupada_sem_pedido`: gente sentada há X min e nenhum item lançado
+    → “mesa 7 esperando atendimento”.
+  - `esperando_pedido`: pedido pronto no KDS / tempo de espera acima do SLA
+    → “mesa 7 esperando pedido há 18 min”.
+  - `mesa_ociosa`: ocupada, sem consumo novo há X min → sugestão de sobremesa/café.
+  - `conta_pedida_sem_pagamento`, `mesa_vaga_suja` (vaga mas comanda/louça —
+    heurística + confirmação do garçom), `fila_formando` (pessoas na entrada),
+    `camera_offline`, `salao_cheio` (ocupação % acima do limite).
+- Alertas em tempo real: painel do salão, push no app do garçom/gerente,
+  som configurável, histórico e métricas (tempo médio de mesa, giro, espera).
+
+## Arquitetura proposta
+
+```
+[Garçom/Caixa/KDS/QR] ── PWA offline-first ──┐
+                                             ├─ API (NestJS ou FastAPI) ─ PostgreSQL
+[Totem/Smart POS] ───────────────────────────┘        │  Redis (filas/eventos)
+                                                      │  WebSocket (tempo real)
+[Câmeras RTSP/ONVIF] ─ Edge local do cliente ─────────┘  só eventos, sem vídeo
+   (MediaMTX/go2rtc + detector YOLO/Frigate)             S3-compatível (fotos/XML)
+Adaptadores: iFood · Pix/TEF · NFC-e/SAT · impressora ESC/POS · WhatsApp
+```
+
+- **Front**: PWA (React/Next ou Vue) — roda em PC do caixa, tablet, celular
+  do garçom e totem; instalável e offline.
+- **Back**: API modular (monólito modular no MVP; separar só o que escalar).
+- **Edge de câmera**: serviço Python local (Docker) no mini-PC/servidor da
+  loja; descobre câmera ONVIF, lê RTSP, roda detecção, publica eventos.
+- **Multi-loja**: tenant por empresa/loja desde o dia 1 (redes e franquias).
+
+## Como rodar (fase 2)
+
+Dois processos em dev: **API na porta 3333** e **web na porta 5173**.
+
+```bash
+# terminal 1 — API (Node 24 + Fastify + PostgreSQL 16)
+cd services/api
+npm install
+npm test                                  # 15 testes, store em memória
+cp .env.example .env                      # ajuste DATABASE_URL/JWT_SECRET
+export $(grep -v '^#' .env | xargs)
+npm run migrate && npm run dev            # http://localhost:3333/health
+
+# terminal 2 — web (React + Vite)
+cd apps/web
+npm install
+cp .env.example .env                      # VITE_API_URL=http://localhost:3333
+npm run dev                               # http://localhost:5173
+```
+
+Sem PostgreSQL à mão, `ALLOW_MEMORY_STORE=1 npm run dev` sobe a API com dados
+em memória só para experimentar (some ao reiniciar). A API libera CORS para
+`http://localhost:5173` por padrão (`CORS_ORIGINS` no `.env` da API).
+Detalhes: [`services/api/README.md`](services/api/README.md) e
+[`apps/web/README.md`](apps/web/README.md).
+
+## Roadmap
+
+- **Fase 0 — Protótipo navegável** ✅: mapa do salão editável, PDV, KDS e
+  painel de alertas com câmera simulada (Space no Muse, identidade Olho Certo).
+- **Fase 1 — Fundação** ✅: API multi-tenant (estabelecimentos, usuários,
+  papéis owner/manager/cashier/waiter/kitchen), auth com refresh rotativo,
+  migrations PostgreSQL (incl. base de catálogo/salão), auditoria, testes.
+- **Fase 2 — Catálogo + salão** ✅: CRUD de categorias/produtos (preço em
+  centavos, praça cozinha/bar) e áreas/mesas com mapa visual arrastável,
+  web React com login/cadastro, troca de estabelecimento e equipe.
+  Cardápio QR ficou para a fase 3, junto com pedidos.
+- **Fase 3 — Pedidos/PDV/KDS**: comandas, garçom, KDS por praça, caixa,
+  WebSocket/Redis, offline-first no salão.
+- **Fase 4 — Pagamentos/fiscal**: adaptadores Pix, TEF/Smart POS, NFC-e/SAT,
+  impressora ESC/POS.
+- **Fase 5 — Câmera/alertas**: edge RTSP/ONVIF, zonas por mesa, regras de
+  alerta ligadas aos eventos reais.
+- **Fase 6 — Delivery/integrações**: iFood/99Food, WhatsApp, estoque/CMV,
+  financeiro/DRE, fidelidade, BI multi-loja.
+
+## Decisões em aberto
+
+1. Começar pelo protótipo visual aqui no Muse ou já pelo repositório de código?
+2. Segmento inicial: restaurante/bar com salão, pizzaria, hamburgueria ou todos?
+3. A câmera é de um cliente real (qual marca/modelo?) ou é conceito p/ vender?
+4. Fiscal/TEF já no MVP ou só depois de validar o salão + alertas?
