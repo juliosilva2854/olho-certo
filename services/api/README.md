@@ -558,7 +558,7 @@ comanda/item/mesa/câmera/zona/regras) e numa varredura periódica
 (env `ALERT_SCAN_SECONDS`, padrão 60 no server; `0` desliga — nos
 testes fica desligada e usa-se `app.evaluateAlerts(tenantId, now)`
 com relógio injetado). Dedupe: um alerta aberto por tipo+mesa (ou
-tipo+câmera; `salao_cheio` por tenant); resolve sozinho quando a
+tipo+câmera/insumo; `salao_cheio` por tenant); resolve sozinho quando a
 condição some, inclusive acknowledged/silenciado. Ack sem silêncio
 segura `acknowledged` enquanto a condição persistir; ack com
 `silenceMinutes`, expirado o prazo e persistindo a condição, o
@@ -577,7 +577,7 @@ além de câmera/zona/simulador/ack/resolve).
 | PATCH/DELETE | `/tenants/:tenantId/cameras/:cameraId` | atualiza `{camera}` / `204` (zonas somem junto) |
 | GET/POST | `/tenants/:tenantId/camera-zones` | lista `{zones}` / cria `201 {zone}` |
 | PATCH/DELETE | `/tenants/:tenantId/camera-zones/:zoneId` | atualiza `{zone}` / `204` |
-| GET | `/tenants/:tenantId/alert-rules` | lista completa dos 7 tipos (defaults se não configurado) |
+| GET | `/tenants/:tenantId/alert-rules` | lista completa dos 8 tipos (defaults se não configurado) |
 | PUT | `/tenants/:tenantId/alert-rules` | owner/manager; `{rules:[...]}` parcial por tipo → lista completa |
 | GET | `/tenants/:tenantId/alerts?status=` | `active`/`acknowledged`/`resolved`/`all` (padrão: active+acknowledged) |
 | POST | `/tenants/:tenantId/alerts/:alertId/ack` | `{silenceMinutes?}` → `{alert}`; resolvido `409` |
@@ -602,7 +602,8 @@ Zona = `{id, tenantId, cameraId, tableId, polygon:[{x,y}] 0–1, ≥3
 pontos, createdAt, updatedAt}`. Ocupação = `[{tableId, zoneId|null,
 people, confidence, source: edge|simulated, updatedAt}]` (só mesas
 com algum evento). Alerta = `{id, tenantId, type, tableId|null,
-cameraId|null, status, severity, message, createdAt, updatedAt,
+cameraId|null, ingredientId|null, status, severity, message,
+createdAt, updatedAt,
 resolvedAt|null, acknowledgedBy|null, acknowledgedAt|null,
 silencedUntil|null}`. Dispositivo = `{id, tenantId, name,
 lastSeenAt|null, version|null, createdAt, revokedAt|null}` (token
@@ -636,6 +637,238 @@ curl -s -X POST localhost:3333/edge/heartbeat \
 curl -s -X POST localhost:3333/edge/occupancy \
   -H "x-edge-token: $EDGE_TOKEN" -H 'content-type: application/json' \
   -d '{ "zoneId": "'"$ZONE_ID"'", "people": 2, "confidence": 0.9 }'
+```
+
+## Endpoints (fase 6 — delivery, estoque/CMV, financeiro; migration 0009)
+
+> ⚠️ **Canais externos são simulados (sandbox).** Nenhum iFood/99Food/
+> WhatsApp real está conectado: o webhook HMAC + o simulador exercitam
+> o fluxo inteiro (pedido → KDS → entrega → fechamento → financeiro)
+> antes de contratar os canais. O **delivery próprio** (link público
+> do tenant) é funcional de ponta a ponta, sem pagamento online
+> (pagar na entrega/retirada; o caixa fecha a comanda no PDV).
+
+Papéis: canais, escrita de estoque e financeiro só `owner`/`manager`;
+operação de delivery `owner`/`manager`/`cashier`/`waiter` (`kitchen`
+só KDS, `403` no delivery); leitura de estoque/ficha sem `waiter`;
+não-membro `404`; tenant suspenso `403 TENANT_SUSPENDED`. Escritas
+sensíveis auditam. SSE ganha `delivery.updated` e `stock.updated`
+(com `deliveryOrderId`/`ingredientId`).
+
+### Delivery — canais, clientes, entregadores, operação
+
+Um canal por tipo por tenant (`ifood`/`99food`/`whatsapp`/`proprio`).
+`config` é JSON **sem segredo** validado com zod estrito (chave
+desconhecida, ex. `apiKey` colada, = `400`); segredo só via
+`secretRef` (volta mascarado `"***"`). Config: `{autoAccept?,
+estimatedMinutes?, feePercent? (comissão do canal %), merchantId?
+(id da loja no canal, roteia o webhook), productMap? {idExterno:
+productId}, minOrderCents?, deliveryFees? [{neighborhood, feeCents}],
+defaultFeeCents?, openingHours? [{weekday 0=dom..6, open/close
+"HH:MM"}], timezone?, acceptsDelivery?, acceptsPickup?}`. PATCH de
+canal com `config` **substitui** a config inteira.
+
+Pedido de delivery nasce com uma comanda `type=delivery` (itens no
+KDS por praça, `source=delivery`). A taxa de entrega entra como item
+avulso "Taxa de entrega" (`station=none`), para total/fechamento/
+financeiro baterem. Máquina de estados:
+`received → accepted → preparing → ready → dispatched → delivered`
+(retirada: `ready → delivered`), `cancelled` de
+`received/accepted/preparing`; transição inválida = `409`. Recusar =
+cancelar de `received`. Cancelar cancela a comanda aberta. Entregar
+marca os itens entregues e, se `paymentChannel=online` (pago no
+canal), **fecha a comanda sozinho** com pagamento do canal (e baixa
+de estoque); `on_delivery` o caixa fecha na mão. `autoAccept` na
+config faz o pedido nascer `accepted`. Item de canal resolve por
+`productMap` → `productId` → nome igual no catálogo → **item avulso
+snapshot** (`productId=null`, praça `kitchen`, nome/preço como
+vieram). Preço do canal vence o do catálogo quando informado.
+Cliente é deduplicado por telefone (só dígitos, único por tenant);
+totais do cliente são derivados dos pedidos.
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET/POST | `/tenants/:tenantId/delivery/channels` | owner/manager; lista `{channels}` / cria `201 {channel}` (duplicado do tipo `409`) |
+| PATCH/DELETE | `/tenants/:tenantId/delivery/channels/:channelId` | owner/manager; `{enabled?, config?, secretRef?}` / `204` (com pedidos `409`: desative) |
+| GET | `/tenants/:tenantId/delivery/couriers` | operação (sem kitchen) `{couriers}` |
+| POST/PATCH/DELETE | `/tenants/:tenantId/delivery/couriers[/:courierId]` | owner/manager CRUD de entregador |
+| GET | `/tenants/:tenantId/customers?q=` | operação; busca por nome/telefone `{customers}` |
+| GET | `/tenants/:tenantId/customers/:id` | operação `{customer}` |
+| GET | `/tenants/:tenantId/delivery-orders?status=a,b` | operação; `{deliveryOrders}` (mais recentes primeiro) |
+| GET | `/tenants/:tenantId/delivery-orders/:id` | operação `{deliveryOrder}` |
+| POST | `/tenants/:tenantId/delivery-orders/:id/accept` | operação; `received → accepted` |
+| POST | `/tenants/:tenantId/delivery-orders/:id/reject` | operação; `{reason?}` só de `received` |
+| POST | `/tenants/:tenantId/delivery-orders/:id/advance` | operação; `{to?}` próximo estado ou destino válido |
+| POST | `/tenants/:tenantId/delivery-orders/:id/cancel` | operação; `{reason?}` |
+| POST | `/tenants/:tenantId/delivery-orders/:id/assign-courier` | operação; `{courierId\|null}` (inativo `409`) |
+| POST | `/tenants/:tenantId/simulator/delivery` | sandbox owner/manager `{channelType, customerName?, phone?, neighborhood?, deliveryFeeCents?, paymentChannel?, items?}` → `201 {deliveryOrder, trackingToken}` marcado `sandbox` (cria o canal se não existir) |
+| POST | `/webhooks/delivery/:channelType` | webhook do canal (HMAC, ver abaixo) |
+
+Canal = `{id, tenantId, type, enabled, config, secretRef (mascarado),
+hasPublicToken, createdAt, updatedAt}`. Entregador = `{id, tenantId,
+name, phone|null, active, createdAt, updatedAt}`. Cliente = `{id,
+tenantId, name, phone, address, ordersCount, totalSpentCents,
+lastOrderAt|null, createdAt, updatedAt}` (totais derivados).
+DeliveryOrder = `{id, tenantId, orderId, channelId, channelType,
+externalId|null, customerId|null, fulfillment: delivery|pickup,
+address (snapshot), neighborhood|null, deliveryFeeCents,
+channelFeePercent (snapshot da comissão), paymentChannel:
+online|on_delivery, paymentMethod|null, status, courierId|null,
+estimatedMinutes|null, code (ex. OC-7K2P9Q), sandbox, note,
+cancelReason|null, receivedAt, acceptedAt|null, preparingAt|null,
+readyAt|null, dispatchedAt|null, deliveredAt|null, cancelledAt|null,
+createdAt, updatedAt, customer|null, courier|null, order (comanda
+detalhada), totalCents}`.
+
+**Webhook** `POST /webhooks/delivery/:channelType`
+(`ifood`/`99food`/`whatsapp`): assinatura HMAC-SHA256 hex do corpo
+cru no header `x-signature` (aceita prefixo `sha256=`). Segredo:
+env `DELIVERY_WEBHOOK_SECRET`; **sem a env, vale o segredo sandbox
+documentado `olho-certo-delivery-sandbox-secret`** e o pedido nasce
+`sandbox=true`. Assinatura inválida = `401`. Canal resolvido por
+`merchantId` (config) ou `tenantId`+tipo; inexistente/desabilitado/
+suspenso = `404` genérico. Corpo: `{tenantId?, merchantId?,
+externalId, customer:{name, phone, address?}, fulfillment?,
+address?, neighborhood?, deliveryFeeCents?, paymentChannel?
+(padrão online), paymentMethod?, estimatedMinutes?, note?,
+items:[{externalId?, productId?, name?, quantity, unitPriceCents?,
+note?}]}`. **Idempotente** por (canal, `externalId`): repetido
+devolve `200 {ok, duplicate:true, deliveryOrderId, orderId, code,
+status}` sem duplicar; novo = `201` com `duplicate:false`.
+
+### Delivery próprio (link público)
+
+Token público do tenant guardado só como hash (como o QR da mesa);
+o token em claro só aparece na geração/rotação, rotacionar invalida
+o link antigo. Token inválido = `404` genérico; POSTs e leitura têm
+rate-limit por IP+token. Aberto/fechado: canal `enabled` + 
+`openingHours` no `timezone` da config (padrão `America/Sao_Paulo`;
+sem `openingHours` = sem restrição; janela com `close <= open` vira
+a madrugada).
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET | `/tenants/:tenantId/delivery/public-token` | owner/manager `{token:null, path:null, exists}` |
+| POST | `/tenants/:tenantId/delivery/public-token` | owner/manager gera/rotaciona → `{token, path:/delivery/<token>, exists:true}` (cria canal `proprio` se não existir) |
+| GET | `/public/delivery/:token` | cardápio ativo + `{tenant, settings, config:{open, enabled, minOrderCents, deliveryFees, defaultFeeCents, openingHours, timezone, acceptsDelivery, acceptsPickup, estimatedMinutes}, categories, products}` |
+| POST | `/public/delivery/:token/orders` | pedido do cliente (ver abaixo) → `201 {deliveryOrder:{id, code, status, fulfillment, estimatedMinutes, subtotalCents, deliveryFeeCents, totalCents}, trackingToken, trackingPath}` |
+| GET | `/public/delivery/:token/orders/:trackingToken` | acompanhamento `{code, status, fulfillment, estimatedMinutes, timestamps, items, deliveryFeeCents, totalCents, courier:{name}\|null}` |
+
+POST do pedido: `{name, phone, fulfillment?: delivery|pickup,
+address?: {street, number, complement, neighborhood, city,
+reference}, paymentMethod?, note?, items:[{productId, quantity,
+note?}]}`. Valida: aberto (`409` fechado), aceita entrega/retirada,
+pedido mínimo sobre o subtotal dos itens (`400` com
+`details {minOrderCents, subtotalCents}`), taxa pelo bairro
+(`deliveryFees`, sem acento/caixa; fora da lista vale
+`defaultFeeCents`; sem default = `400` bairro não atendido).
+Retirada não paga taxa nem exige endereço. Nasce comanda delivery +
+`delivery_order` canal `proprio`, `paymentChannel=on_delivery`.
+O `trackingToken` (só nesta resposta; hash no banco) é a credencial
+do acompanhamento; o `code` é a referência curta p/ falar com a loja.
+
+### Estoque / CMV
+
+Insumo com unidade `g|ml|un`, estoque atual/mínimo (quantidades com
+até 3 casas) e **custo médio ponderado em milésimos de centavo por
+unidade** (`costMillicentsPerUnit`: farinha a R$ 3,00/kg = 300
+centavos/1000 g = `300`). Entrada de mercadoria informa quantidade +
+custo total e recalcula o médio ponderado (saldo ≤ 0 não pondera: o
+custo novo vale). Ficha técnica por produto define o consumo por
+unidade vendida; **ao fechar a comanda**, itens com ficha dão baixa
+automática (movimento `saida` valorizado ao custo médio, ligado à
+comanda). **Estoque pode ficar negativo** (decisão: a venda nunca
+trava; o alerta `estoque_baixo` avisa e a entrada regulariza).
+CMV do produto = custo da ficha; CMV do período = soma das baixas
+valorizadas (perda é linha à parte). Alerta `estoque_baixo` entra na
+central existente: um por insumo ativo no/abaixo do mínimo (ou
+negativo), dedupe/auto-resolve como os outros; na regra,
+`thresholdMinutes` não se aplica (o limiar é o mínimo do insumo),
+`enabled`/`severity` configuráveis.
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET | `/tenants/:tenantId/ingredients` | leitura (sem waiter) `{ingredients}` |
+| POST | `/tenants/:tenantId/ingredients` | owner/manager `{name, unit, costMillicentsPerUnit?, minStockQuantity?, active?, initialQuantity?, initialTotalCostCents?}` → `201 {ingredient}` (nome duplicado `409`) |
+| PATCH/DELETE | `/tenants/:tenantId/ingredients/:id` | owner/manager; excluir em ficha/com movimentos `409` (desative) |
+| GET | `/tenants/:tenantId/products/:productId/recipe` | leitura (sem waiter) `{recipe}` com CMV do produto |
+| PUT | `/tenants/:tenantId/products/:productId/recipe` | owner/manager `{items:[{ingredientId, quantity}]}` substitui a ficha inteira |
+| POST | `/tenants/:tenantId/ingredients/:id/entries` | owner/manager `{quantity, totalCostCents, reason?}` entrada + custo médio → `201 {ingredient, movement}` |
+| POST | `/tenants/:tenantId/ingredients/:id/movements` | owner/manager `{type: ajuste\|perda, quantity, reason}` (ajuste = delta com sinal; perda positiva) |
+| GET | `/tenants/:tenantId/stock/movements?ingredientId=&type=&from=&to=` | owner/manager `{movements}` |
+| GET | `/tenants/:tenantId/stock/cmv?from=&to=&tz=` | owner/manager CMV do período (ver financeiro p/ período) |
+
+Insumo = `{id, tenantId, name, unit, costMillicentsPerUnit,
+costCentsPerUnit, stockQuantity, minStockQuantity, stockValueCents,
+lowStock, active, createdAt, updatedAt}`. Receita = `{productId,
+productName, priceCents, items:[{ingredientId, ingredientName, unit,
+quantity, costMillicentsPerUnit, costMillicents, costCents}],
+cmvMillicents, cmvCents, cmvPercent|null}`. Movimento = `{id,
+tenantId, ingredientId, type: entrada|saida|ajuste|perda, quantity,
+unitCostMillicents, totalCostCents, reason, orderId|null, createdBy,
+createdAt}`.
+
+### Financeiro / DRE (owner/manager)
+
+**Decisão: receita de venda é derivada das comandas fechadas**
+(`closedAt` no período, total cobrado) — não é duplicada em
+lançamento. Lançamento financeiro é o manual (contas a
+pagar/receber, outras receitas/despesas). Lançamento com
+`origin=venda|canal` é informativo/conciliação e fica **fora** das
+somas de DRE/fluxo/CSV (contar os dois lados duplicaria). A comissão
+estimada do canal (snapshot `channelFeePercent` do pedido sobre o
+total) entra no DRE como custo de canal. DRE usa competência
+(venda no fechamento, lançamento no `dueDate`); fluxo usa caixa
+(lançamento no `paidAt`). Período `?from=YYYY-MM-DD&to=YYYY-MM-DD&
+tz=` (padrão: últimos 30 dias até hoje em `America/Sao_Paulo`;
+máximo 366 dias). Vendas por canal: `salao` (mesa), `balcao`,
+`retirada` (takeout ou pickup do próprio), `ifood`/`99food`/
+`whatsapp`/`proprio`, `delivery` (comanda delivery aberta na mão,
+sem canal).
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET | `/tenants/:tenantId/finance/entries?type=&status=open\|paid&from=&to=&category=` | lista `{entries}` por vencimento |
+| POST | `/tenants/:tenantId/finance/entries` | cria `201 {entry}` |
+| PATCH/DELETE | `/tenants/:tenantId/finance/entries/:id` | atualiza (ex. baixar: `{paidAt, paymentMethod}`) / `204` |
+| GET | `/tenants/:tenantId/finance/accounts?tz=` | contas em aberto `{today, payable, receivable}` cada lado `{entries (com overdue), count, totalCents, overdueCount, overdueCents, dueNext7DaysCents}` |
+| GET | `/tenants/:tenantId/finance/dre?from=&to=&tz=` | DRE simplificado do período |
+| GET | `/tenants/:tenantId/finance/cash-flow?from=&to=&tz=` | fluxo por dia `{days:[{date, inflowCents, outflowCents, balanceCents, accumulatedCents}], totalInflowCents, totalOutflowCents, balanceCents}` |
+| GET | `/tenants/:tenantId/finance/sales-by-channel?from=&to=&tz=` | `{channels:[{channel, orders, grossCents, avgTicketCents, feePercent, estimatedFeeCents, netCents}], totalGrossCents, totalEstimatedFeeCents, totalNetCents}` |
+| GET | `/tenants/:tenantId/finance/export.csv?from=&to=&tz=` | CSV `text/csv` (separador `;`, vendas + lançamentos manuais por competência) |
+
+Lançamento = `{id, tenantId, type: receita|despesa, category,
+description, amountCents, dueDate, paidAt|null, paymentMethod|null,
+origin: manual|venda|canal, orderId|null, createdBy, status:
+open|paid, createdAt, updatedAt}`. DRE = `{period, ordersClosed,
+grossRevenueCents, subtotalCents, discountsCents, serviceFeesCents,
+deliveryFeesCents, otherRevenueCents, totalRevenueCents, cmvCents,
+lossCents, grossProfitCents, channelFeesCents,
+expensesByCategory:[{category, totalCents}], totalExpensesCents,
+resultCents}`. CMV do período (`/stock/cmv`) = `{period, cmvCents,
+lossCents, grossRevenueCents, cmvPercentOfSales|null,
+byIngredient:[{ingredientId, ingredientName, unit, quantity,
+cmvCents, lossCents}]}`.
+
+```bash
+# Canal iFood simulado + pedido pelo webhook (assinado com o sandbox)
+curl -s -X POST localhost:3333/tenants/$TENANT_ID/delivery/channels \
+  -H "Authorization: Bearer $ACCESS_TOKEN" -H 'content-type: application/json' \
+  -d '{ "type": "ifood", "config": { "feePercent": 12, "merchantId": "loja-123" } }'
+# (assine o corpo cru com HMAC-SHA256 e o segredo sandbox do README)
+curl -s -X POST localhost:3333/webhooks/delivery/ifood \
+  -H 'content-type: application/json' -H "x-signature: <hmac-hex>" \
+  -d '{ "merchantId": "loja-123", "externalId": "ifood-1001",
+        "customer": { "name": "Maria", "phone": "11977776666" },
+        "deliveryFeeCents": 500,
+        "items": [{ "name": "Pizza", "quantity": 1, "unitPriceCents": 5000 }] }'
+# Ou sem assinar nada: simulador sandbox (owner/manager)
+curl -s -X POST localhost:3333/tenants/$TENANT_ID/simulator/delivery \
+  -H "Authorization: Bearer $ACCESS_TOKEN" -H 'content-type: application/json' \
+  -d '{ "channelType": "ifood" }'
+# Link do delivery próprio
+curl -s -X POST localhost:3333/tenants/$TENANT_ID/delivery/public-token \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
 ```
 
 ## Exemplos
@@ -695,7 +928,8 @@ migrations/        SQL versionado (0001 fundação, 0002 catálogo+salão,
                    0005 integrações/intents/fiscal/print + NCM/CFOP/CSOSN,
                    0006 platform_role/status/plano/convites/reset,
                    0007 tenant_settings/user_preferences,
-                   0008 câmeras/zonas/edge/ocupação/alertas)
+                   0008 câmeras/zonas/edge/ocupação/alertas,
+                   0009 delivery/estoque-CMV/financeiro)
 src/app.ts         rotas Fastify + autorização por papel + CORS
 src/store.ts       interface de persistência
 src/pg-store.ts    PostgreSQL (produção, DATABASE_URL)
@@ -708,7 +942,11 @@ src/analytics.ts   fase 5: períodos por fuso + agregação compartilhada
                    do dashboard/admin (MemoryStore e PgStore)
 src/email.ts       fase 5: EmailAdapter + implementação log/dev
                    (link de recuperação só fora de produção)
-src/alerts.ts      motor de alertas: 7 regras cruzando ocupação
+src/delivery.ts    fase 6: máquina de estados do delivery, horário
+                   do link público, taxa por bairro, telefone/código
+src/finance.ts     fase 6: DRE/fluxo/contas/vendas por canal/CSV
+                   (receita derivada das comandas fechadas)
+src/alerts.ts      motor de alertas: 8 regras cruzando ocupação
                    (edge/simulador) + PDV/KDS, dedupe/ack/silêncio,
                    evaluateAlerts(tenantId, now) injetável
 src/migrate.ts     runner de migrations
@@ -722,6 +960,9 @@ test/platform-dashboard.test.ts fase 5: dashboard, admin/suspensão,
 test/tenant-settings.test.ts customização: settings do tenant,
                    preferências, papéis/isolamento, menu público QR
 test/camera-alerts.test.ts câmeras/zonas, pareamento/ingestão do
-                   edge, 7 regras com relógio injetado, dedupe,
+                   edge, 8 regras com relógio injetado, dedupe,
                    ack/silêncio, simulador, SSE (store em memória)
+test/delivery-stock-finance.test.ts fase 6: webhook idempotente,
+                   fluxo delivery, link público, CMV/alerta de
+                   estoque, DRE/fluxo/canal/CSV, papéis/isolamento
 ```

@@ -6,10 +6,17 @@ Takeat, Sischef, Colibri/TOTVS) e com um diferencial: **visão computacional no
 salão** para detectar mesa vaga, cliente esperando, mesa pedindo atenção e
 outros eventos, cruzando câmera + estado do pedido no PDV.
 
-> Status: **Fase 5 — câmera e alertas** implementada em 22/12/2026
-> (câmeras/zonas por mesa, edge local em Python com pareamento por
-> token, motor de 7 regras cruzando ocupação + PDV/KDS, central de
-> alertas ao vivo, simulador sandbox; ver `docs/camera-e-alertas.md`),
+> Status: **Fase 6 — delivery, estoque/CMV e financeiro** implementada
+> em 23/12/2026 (canais iFood/99Food/WhatsApp simulados via webhook
+> HMAC + simulador, delivery próprio funcional pelo link público com
+> taxa por bairro e acompanhamento, entregadores/clientes, estoque com
+> ficha técnica, custo médio ponderado e baixa no fechamento,
+> financeiro com DRE/fluxo/contas/vendas por canal/CSV; ver
+> `docs/delivery-estoque-financeiro.md`), sobre a **Fase 5 — câmera e
+> alertas** (câmeras/zonas por mesa, edge local em Python com
+> pareamento por token, motor de 7 regras cruzando ocupação + PDV/KDS,
+> central de alertas ao vivo, simulador sandbox; ver
+> `docs/camera-e-alertas.md`),
 > sobre a refatoração visual/UX completa + customização do tenant
 > (visual acolhedor e suave, design system novo, tema claro/escuro, 8
 > cores de acento por estabelecimento, densidade, sidebar agrupada
@@ -20,12 +27,13 @@ outros eventos, cruzando câmera + estado do pedido no PDV.
 > (sandbox)**: nenhum provedor real conectado, nenhuma nota com valor
 > fiscal). Dashboard interativo do estabelecimento, admin do SaaS
 > (planos/status, suspender/reativar), convite de membro por link e
-> recuperação de senha. 54 testes de API + 27 do camera-edge passando.
+> recuperação de senha. 62 testes de API + 27 do camera-edge passando.
 Nome de trabalho:
 > **Olho Certo** ("Seu salão, no olho certo."). Arquitetura e roadmap:
 > [`docs/arquitetura.md`](docs/arquitetura.md); adaptadores:
-> [`docs/integracoes.md`](docs/integracoes.md); gestão:
-> [`docs/admin-e-dashboard.md`](docs/admin-e-dashboard.md).
+> [`docs/integracoes.md`](docs/integracoes.md); delivery/estoque/
+> financeiro: [`docs/delivery-estoque-financeiro.md`](docs/delivery-estoque-financeiro.md);
+> gestão: [`docs/admin-e-dashboard.md`](docs/admin-e-dashboard.md).
 
 ## Princípios
 
@@ -115,7 +123,7 @@ Dois processos em dev: **API na porta 3333** e **web na porta 5173**.
 # terminal 1 — API (Node 24 + Fastify + PostgreSQL 16)
 cd services/api
 npm install
-npm test                                  # 44 testes, store em memória
+npm test                                  # 62 testes, store em memória
 cp .env.example .env                      # ajuste DATABASE_URL/JWT_SECRET
 export $(grep -v '^#' .env | xargs)
 npm run migrate && npm run dev            # http://localhost:3333/health
@@ -178,8 +186,20 @@ Detalhes: [`services/api/README.md`](services/api/README.md) e
   de alertas ao vivo, simulador sandbox (ver `docs/camera-e-alertas.md`).
   Hardware real (câmera RTSP, modelo de detecção calibrado) é o próximo
   passo de validação.
-- **Fase 6 — Delivery/integrações**: iFood/99Food, WhatsApp, estoque/CMV,
-  financeiro/DRE, fidelidade, BI multi-loja.
+- **Fase 6 — Delivery/estoque/financeiro** ✅: canais iFood/99Food/
+  WhatsApp como adaptadores simulados (webhook HMAC idempotente +
+  simulador sandbox) e delivery próprio funcional (link público com
+  token, taxa por bairro, pedido mínimo, horário, acompanhamento),
+  kanban de pedidos integrado ao KDS com entregadores e clientes,
+  estoque com insumos (g/ml/un, custo médio ponderado em milésimos de
+  centavo), ficha técnica com baixa no fechamento, CMV do período e
+  alerta de estoque baixo, financeiro com lançamentos, contas a
+  pagar/receber, DRE, fluxo de caixa, vendas por canal e CSV
+  (ver `docs/delivery-estoque-financeiro.md`). Roadmap de fases
+  completo; próximos passos são validações e integrações reais:
+  PostgreSQL de verdade, hardware de câmera, credenciamento
+  iFood/99Food/WhatsApp Business, provedores Pix/TEF/fiscal reais,
+  fidelidade e BI multi-loja.
 
 ## Decisões em aberto
 

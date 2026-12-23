@@ -2,9 +2,14 @@ import pg from "pg";
 import { conflict, notFound } from "./errors.js";
 import {
   AREA_HAS_TABLES_MSG, CASH_ALREADY_OPEN_MSG, CASH_NOT_OPEN_MSG,
-  CATEGORY_HAS_PRODUCTS_MSG, DUPLICATE_AREA_MSG, DUPLICATE_CATEGORY_MSG,
-  DUPLICATE_TABLE_MSG, OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG,
+  CATEGORY_HAS_PRODUCTS_MSG, CHANNEL_IN_USE_MSG, DUPLICATE_AREA_MSG,
+  DUPLICATE_CATEGORY_MSG, DUPLICATE_CHANNEL_MSG,
+  DUPLICATE_INGREDIENT_MSG, DUPLICATE_TABLE_MSG, INGREDIENT_IN_USE_MSG,
+  OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG,
 } from "./store.js";
+import {
+  isValidDeliveryTransition, newDeliveryCode, roundQty,
+} from "./delivery.js";
 import {
   adminWindows, computeAdminOverview, computeDashboard, dashboardPeriod,
   toAdminTenantSummary, type AdminTenantRaw,
@@ -29,6 +34,13 @@ import type {
   TableInput, TablePatch, TableStatus, Tenant, TenantIntegration,
   TenantSettings, TenantSettingsPatch, User, UserPreferences,
   UserPreferencesPatch,
+  Courier, CourierInput, CourierPatch, CreateDeliveryOrderInput,
+  Customer, DeliveryChannel, DeliveryChannelInput,
+  DeliveryChannelPatch, DeliveryChannelType, DeliveryOrder,
+  DeliveryOrderView, DeliveryStatus, FinancialEntry,
+  FinancialEntryFilters, FinancialEntryInput, FinancialEntryPatch,
+  Ingredient, IngredientInput, IngredientPatch, RecipeItemView,
+  StockMovement, StockMovementType,
 } from "./store.js";
 
 type Row = Record<string, any>;
@@ -206,11 +218,89 @@ const toOccupancyEvent = (r: Row): OccupancyEvent => ({
 });
 const toTenantAlert = (r: Row): TenantAlert => ({
   id: r.id, tenantId: r.tenant_id, type: r.type,
-  tableId: r.table_id, cameraId: r.camera_id, status: r.status,
+  tableId: r.table_id, cameraId: r.camera_id,
+  ingredientId: r.ingredient_id ?? null, status: r.status,
   severity: r.severity, message: r.message,
   createdAt: r.created_at, updatedAt: r.updated_at,
   resolvedAt: r.resolved_at, acknowledgedBy: r.acknowledged_by,
   acknowledgedAt: r.acknowledged_at, silencedUntil: r.silenced_until,
+});
+
+
+const toDeliveryChannel = (r: Row): DeliveryChannel => ({
+  id: r.id, tenantId: r.tenant_id, type: r.type, enabled: r.enabled,
+  config: r.config ?? {}, secretRef: r.secret_ref,
+  publicTokenHash: r.public_token_hash ?? null,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toCustomer = (r: Row): Customer => ({
+  id: r.id, tenantId: r.tenant_id, name: r.name, phone: r.phone,
+  address: r.address ?? {},
+  ordersCount: r.orders_count ?? 0,
+  totalSpentCents: r.total_spent_cents ?? 0,
+  lastOrderAt: r.last_order_at ?? null,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toCourier = (r: Row): Courier => ({
+  id: r.id, tenantId: r.tenant_id, name: r.name, phone: r.phone,
+  active: r.active, createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toDeliveryOrder = (r: Row): DeliveryOrder => ({
+  id: r.id, tenantId: r.tenant_id, orderId: r.order_id,
+  channelId: r.channel_id, channelType: r.channel_type,
+  externalId: r.external_id, customerId: r.customer_id,
+  fulfillment: r.fulfillment, address: r.address ?? {},
+  neighborhood: r.neighborhood,
+  deliveryFeeCents: r.delivery_fee_cents,
+  channelFeePercent: Number(r.channel_fee_percent),
+  paymentChannel: r.payment_channel, paymentMethod: r.payment_method,
+  status: r.status, courierId: r.courier_id,
+  estimatedMinutes: r.estimated_minutes, code: r.code,
+  trackingTokenHash: r.tracking_token_hash ?? null,
+  sandbox: r.sandbox, note: r.note, cancelReason: r.cancel_reason,
+  receivedAt: r.received_at, acceptedAt: r.accepted_at,
+  preparingAt: r.preparing_at, readyAt: r.ready_at,
+  dispatchedAt: r.dispatched_at, deliveredAt: r.delivered_at,
+  cancelledAt: r.cancelled_at,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toIngredient = (r: Row): Ingredient => ({
+  id: r.id, tenantId: r.tenant_id, name: r.name, unit: r.unit,
+  // bigint/numeric voltam como string do pg; contrato é número.
+  costMillicentsPerUnit: Number(r.cost_millicents_per_unit),
+  stockQuantity: Number(r.stock_quantity),
+  minStockQuantity: Number(r.min_stock_quantity),
+  active: r.active, createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toRecipeItemView = (r: Row): RecipeItemView => ({
+  tenantId: r.tenant_id, productId: r.product_id,
+  ingredientId: r.ingredient_id, quantity: Number(r.quantity),
+  ingredientName: r.ingredient_name, unit: r.ingredient_unit,
+  costMillicentsPerUnit: Number(r.cost_millicents_per_unit),
+  costMillicents: Math.round(
+    Number(r.quantity) * Number(r.cost_millicents_per_unit)),
+});
+const toStockMovement = (r: Row): StockMovement => ({
+  id: r.id, tenantId: r.tenant_id, ingredientId: r.ingredient_id,
+  type: r.type, quantity: Number(r.quantity),
+  unitCostMillicents: Number(r.unit_cost_millicents),
+  totalCostCents: r.total_cost_cents, reason: r.reason,
+  orderId: r.order_id, createdBy: r.created_by,
+  createdAt: r.created_at,
+});
+/** date do pg pode vir string "YYYY-MM-DD" ou Date; normaliza. */
+const toDateStr = (value: unknown): string | null => {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString().slice(0, 10);
+  return String(value).slice(0, 10);
+};
+const toFinancialEntry = (r: Row): FinancialEntry => ({
+  id: r.id, tenantId: r.tenant_id, type: r.type, category: r.category,
+  description: r.description, amountCents: r.amount_cents,
+  dueDate: toDateStr(r.due_date)!, paidAt: toDateStr(r.paid_at),
+  paymentMethod: r.payment_method, origin: r.origin,
+  orderId: r.order_id, createdBy: r.created_by,
+  createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
 function mapUniqueViolation(err: unknown): never {
@@ -222,6 +312,10 @@ function mapUniqueViolation(err: unknown): never {
       throw conflict(DUPLICATE_AREA_MSG);
     if (e.constraint?.includes("dining_tables"))
       throw conflict(DUPLICATE_TABLE_MSG);
+    if (e.constraint?.includes("delivery_channels"))
+      throw conflict(DUPLICATE_CHANNEL_MSG);
+    if (e.constraint?.includes("ingredients"))
+      throw conflict(DUPLICATE_INGREDIENT_MSG);
     if (e.constraint?.includes("email")) throw conflict("E-mail já cadastrado");
     if (e.constraint?.includes("slug"))
       throw conflict("Slug de estabelecimento já em uso");
@@ -243,6 +337,12 @@ function mapUniqueViolation(err: unknown): never {
     if (e.constraint?.includes("dining_tables") ||
         e.constraint?.includes("table_id"))
       throw notFound("Mesa não encontrada");
+    if (e.constraint?.includes("ingredient"))
+      throw notFound("Insumo não encontrado");
+    if (e.constraint?.includes("courier"))
+      throw notFound("Entregador não encontrado");
+    if (e.constraint?.includes("order_id"))
+      throw notFound("Comanda não encontrada");
   }
   throw err;
 }
@@ -1045,34 +1145,92 @@ export class PgStore implements Store {
         throw conflict(
           "Há itens não entregues; entregue ou cancele antes de fechar",
           { itemIds: pending.rows.map((r: Row) => r.id) });
-      for (const p of input.payments) {
-        await c.query(
-          `INSERT INTO payments
-             (tenant_id, order_id, method, amount_cents, provider,
-              external_id, nsu, auth_code)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-          [tenantId, orderId, p.method, p.amountCents,
-           p.provider ?? null, p.externalId ?? null,
-           p.nsu ?? null, p.authCode ?? null]);
-      }
-      const session = await c.query(
-        `SELECT id FROM cash_sessions
-         WHERE tenant_id = $1 AND status = 'open'`, [tenantId]);
-      await c.query(
-        `UPDATE orders SET
-           status = 'closed', closed_at = now(), discount_cents = $3,
-           discount_percent = $4, service_fee_percent = $5,
-           service_fee_cents = $6, subtotal_cents = $7, total_cents = $8,
-           split_count = $9, change_cents = $10, cash_session_id = $11,
-           updated_at = now()
-         WHERE tenant_id = $1 AND id = $2`,
-        [tenantId, orderId, input.discountCents, input.discountPercent,
-         input.serviceFeePercent, input.serviceFeeCents,
-         input.subtotalCents, input.totalCents, input.splitCount,
-         input.changeCents, session.rows[0]?.id ?? null]);
-      await this.setTableStatusTx(c, tenantId, order.tableId, "free");
-      return this.orderDetail(c, tenantId, orderId);
+      return this.closeOrderTx(c, tenantId, order, input);
     });
+  }
+
+  /**
+   * Fecha a comanda na transação e dá BAIXA DE ESTOQUE da ficha
+   * técnica (movimento 'saida' valorizado ao custo médio, ligado à
+   * comanda). Estoque pode ficar negativo: a venda nunca trava; o
+   * alerta estoque_baixo avisa. Usado pelo fechamento do PDV e pelo
+   * delivery pago no canal ao entregar.
+   */
+  private async closeOrderTx(
+    c: pg.PoolClient, tenantId: string, order: Order, input: {
+      discountCents: number; discountPercent: number | null;
+      serviceFeePercent: number; serviceFeeCents: number;
+      subtotalCents: number; totalCents: number; splitCount: number;
+      changeCents: number;
+      payments: PaymentInput[];
+    },
+  ): Promise<OrderDetailView> {
+    const orderId = order.id;
+    for (const p of input.payments) {
+      await c.query(
+        `INSERT INTO payments
+           (tenant_id, order_id, method, amount_cents, provider,
+            external_id, nsu, auth_code)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [tenantId, orderId, p.method, p.amountCents,
+         p.provider ?? null, p.externalId ?? null,
+         p.nsu ?? null, p.authCode ?? null]);
+    }
+    const session = await c.query(
+      `SELECT id FROM cash_sessions
+       WHERE tenant_id = $1 AND status = 'open'`, [tenantId]);
+    await c.query(
+      `UPDATE orders SET
+         status = 'closed', closed_at = now(), discount_cents = $3,
+         discount_percent = $4, service_fee_percent = $5,
+         service_fee_cents = $6, subtotal_cents = $7, total_cents = $8,
+         split_count = $9, change_cents = $10, cash_session_id = $11,
+         updated_at = now()
+       WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, orderId, input.discountCents, input.discountPercent,
+       input.serviceFeePercent, input.serviceFeeCents,
+       input.subtotalCents, input.totalCents, input.splitCount,
+       input.changeCents, session.rows[0]?.id ?? null]);
+    await this.setTableStatusTx(c, tenantId, order.tableId, "free");
+    await this.consumeStockTx(c, tenantId, orderId);
+    return (await this.orderDetail(c, tenantId, orderId))!;
+  }
+
+  /** Baixa automática da ficha técnica no fechamento (ver acima). */
+  private async consumeStockTx(
+    c: pg.PoolClient, tenantId: string, orderId: string,
+  ) {
+    const { rows } = await c.query(
+      `SELECT r.ingredient_id,
+              sum(r.quantity * i.quantity) AS quantity
+       FROM order_items i
+       JOIN recipe_items r
+         ON r.tenant_id = i.tenant_id AND r.product_id = i.product_id
+       WHERE i.tenant_id = $1 AND i.order_id = $2
+         AND i.status <> 'cancelled' AND i.product_id IS NOT NULL
+       GROUP BY r.ingredient_id
+       ORDER BY r.ingredient_id`, [tenantId, orderId]);
+    for (const row of rows as Row[]) {
+      const quantity = roundQty(Number(row.quantity));
+      if (quantity <= 0) continue;
+      const ingredient = await c.query(
+        `UPDATE ingredients
+         SET stock_quantity = stock_quantity - $3, updated_at = now()
+         WHERE tenant_id = $1 AND id = $2
+         RETURNING cost_millicents_per_unit`,
+        [tenantId, row.ingredient_id, quantity]);
+      if (!ingredient.rows[0]) continue;
+      const unitCost = Number(
+        ingredient.rows[0].cost_millicents_per_unit);
+      await c.query(
+        `INSERT INTO stock_movements
+           (tenant_id, ingredient_id, type, quantity,
+            unit_cost_millicents, total_cost_cents, reason, order_id)
+         VALUES ($1,$2,'saida',$3,$4,$5,$6,$7)`,
+        [tenantId, row.ingredient_id, quantity, unitCost,
+         Math.round(quantity * unitCost / 1000),
+         "Baixa automática no fechamento da comanda", orderId]);
+    }
   }
 
   async cancelOrder(tenantId: string, orderId: string, reason: string | null) {
@@ -1080,20 +1238,27 @@ export class PgStore implements Store {
       const order = await this.lockOrder(c, tenantId, orderId);
       if (!order) return null;
       if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
-      await c.query(
-        `UPDATE order_items
-         SET status = 'cancelled', cancelled_at = now(), updated_at = now()
-         WHERE tenant_id = $1 AND order_id = $2
-           AND status NOT IN ('delivered','cancelled')`,
-        [tenantId, orderId]);
-      await c.query(
-        `UPDATE orders
-         SET status = 'cancelled', cancelled_at = now(),
-             cancel_reason = $3, updated_at = now()
-         WHERE tenant_id = $1 AND id = $2`, [tenantId, orderId, reason]);
-      await this.setTableStatusTx(c, tenantId, order.tableId, "free");
-      return this.orderDetail(c, tenantId, orderId);
+      return this.cancelOrderTx(c, tenantId, order, reason);
     });
+  }
+
+  private async cancelOrderTx(
+    c: pg.PoolClient, tenantId: string, order: Order,
+    reason: string | null,
+  ): Promise<OrderDetailView> {
+    await c.query(
+      `UPDATE order_items
+       SET status = 'cancelled', cancelled_at = now(), updated_at = now()
+       WHERE tenant_id = $1 AND order_id = $2
+         AND status NOT IN ('delivered','cancelled')`,
+      [tenantId, order.id]);
+    await c.query(
+      `UPDATE orders
+       SET status = 'cancelled', cancelled_at = now(),
+           cancel_reason = $3, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2`, [tenantId, order.id, reason]);
+    await this.setTableStatusTx(c, tenantId, order.tableId, "free");
+    return (await this.orderDetail(c, tenantId, order.id))!;
   }
 
   async listKdsItems(tenantId: string, filters: {
@@ -2360,10 +2525,11 @@ export class PgStore implements Store {
     try {
       const { rows } = await this.pool.query(
         `INSERT INTO alerts
-           (tenant_id, type, table_id, camera_id, severity, message,
-            created_at, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$7) RETURNING *`,
+           (tenant_id, type, table_id, camera_id, ingredient_id,
+            severity, message, created_at, updated_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$8) RETURNING *`,
         [tenantId, input.type, input.tableId, input.cameraId,
+         input.ingredientId ?? null,
          input.severity, input.message, input.at]);
       return { alert: toTenantAlert(rows[0]), created: true };
     } catch (err) {
@@ -2376,8 +2542,10 @@ export class PgStore implements Store {
            WHERE tenant_id = $1 AND type = $2
              AND table_id IS NOT DISTINCT FROM $3
              AND camera_id IS NOT DISTINCT FROM $4
+             AND ingredient_id IS NOT DISTINCT FROM $5
              AND status IN ('active','acknowledged')`,
-          [tenantId, input.type, input.tableId, input.cameraId]);
+          [tenantId, input.type, input.tableId, input.cameraId,
+           input.ingredientId ?? null]);
         if (rows[0])
           return { alert: toTenantAlert(rows[0]), created: false };
       }
@@ -2402,6 +2570,715 @@ export class PgStore implements Store {
        WHERE tenant_id = $1 AND id = $2 RETURNING *`,
       [tenantId, id, at, ...update.values]);
     return rows[0] ? toTenantAlert(rows[0]) : null;
+  }
+
+
+  // ---- Delivery/estoque/financeiro (migration 0009) ----
+
+  async listDeliveryChannels(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM delivery_channels WHERE tenant_id = $1 ORDER BY type`,
+      [tenantId]);
+    return rows.map(toDeliveryChannel);
+  }
+  async getDeliveryChannel(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM delivery_channels WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return rows[0] ? toDeliveryChannel(rows[0]) : null;
+  }
+  async getDeliveryChannelByType(
+    tenantId: string, type: DeliveryChannelType,
+  ) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM delivery_channels
+       WHERE tenant_id = $1 AND type = $2`, [tenantId, type]);
+    return rows[0] ? toDeliveryChannel(rows[0]) : null;
+  }
+  async createDeliveryChannel(
+    tenantId: string, input: DeliveryChannelInput,
+  ) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO delivery_channels
+           (tenant_id, type, enabled, config, secret_ref)
+         VALUES ($1,$2,$3,$4::jsonb,$5) RETURNING *`,
+        [tenantId, input.type, input.enabled,
+         JSON.stringify(input.config), input.secretRef]);
+      return toDeliveryChannel(rows[0]);
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async updateDeliveryChannel(
+    tenantId: string, id: string, patch: DeliveryChannelPatch,
+  ) {
+    const sets: string[] = [];
+    const values: unknown[] = [tenantId, id];
+    const add = (column: string, value: unknown, cast = "") => {
+      values.push(value);
+      sets.push(`${column} = $${values.length}${cast}`);
+    };
+    if (patch.enabled !== undefined) add("enabled", patch.enabled);
+    if (patch.config !== undefined)
+      add("config", JSON.stringify(patch.config), "::jsonb");
+    if (patch.secretRef !== undefined) add("secret_ref", patch.secretRef);
+    if (sets.length === 0) return this.getDeliveryChannel(tenantId, id);
+    const { rows } = await this.pool.query(
+      `UPDATE delivery_channels SET ${sets.join(", ")}, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2 RETURNING *`, values);
+    return rows[0] ? toDeliveryChannel(rows[0]) : null;
+  }
+  async deleteDeliveryChannel(tenantId: string, id: string) {
+    const { rowCount } = await this.pool.query(
+      `DELETE FROM delivery_channels c
+       WHERE c.tenant_id = $1 AND c.id = $2
+         AND NOT EXISTS (
+           SELECT 1 FROM delivery_orders d
+           WHERE d.tenant_id = c.tenant_id AND d.channel_id = c.id)`,
+      [tenantId, id]);
+    if ((rowCount ?? 0) > 0) return true;
+    if (await this.getDeliveryChannel(tenantId, id))
+      throw conflict(CHANNEL_IN_USE_MSG);
+    return false;
+  }
+  async findDeliveryChannelByMerchant(
+    type: DeliveryChannelType, merchantId: string,
+  ) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM delivery_channels
+       WHERE type = $1 AND enabled AND config->>'merchantId' = $2
+       ORDER BY created_at LIMIT 1`, [type, merchantId]);
+    return rows[0] ? toDeliveryChannel(rows[0]) : null;
+  }
+  async findProprioChannelByPublicTokenHash(hash: string) {
+    const { rows } = await this.pool.query(
+      `SELECT c.*, t.name AS tenant_name, t.slug AS tenant_slug,
+              t.status AS tenant_status, t.plan AS tenant_plan,
+              t.trial_ends_at AS tenant_trial_ends_at,
+              t.created_at AS tenant_created_at,
+              t.updated_at AS tenant_updated_at
+       FROM delivery_channels c JOIN tenants t ON t.id = c.tenant_id
+       WHERE c.type = 'proprio' AND c.public_token_hash = $1`, [hash]);
+    if (!rows[0]) return null;
+    const r = rows[0] as Row;
+    return {
+      channel: toDeliveryChannel(r),
+      tenant: {
+        id: r.tenant_id, name: r.tenant_name, slug: r.tenant_slug,
+        status: r.tenant_status, plan: r.tenant_plan,
+        trialEndsAt: r.tenant_trial_ends_at,
+        createdAt: r.tenant_created_at, updatedAt: r.tenant_updated_at,
+      } as Tenant,
+    };
+  }
+  async setDeliveryPublicTokenHash(tenantId: string, hash: string) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO delivery_channels
+         (tenant_id, type, enabled, config, public_token_hash)
+       VALUES ($1,'proprio',true,'{}'::jsonb,$2)
+       ON CONFLICT (tenant_id, type) DO UPDATE SET
+         public_token_hash = EXCLUDED.public_token_hash,
+         updated_at = now()
+       RETURNING *`, [tenantId, hash]);
+    return toDeliveryChannel(rows[0]);
+  }
+
+  private static CUSTOMER_SQL = `
+    SELECT c.*,
+      count(d.id) FILTER (WHERE d.status <> 'cancelled')::int
+        AS orders_count,
+      COALESCE(sum(o.total_cents) FILTER (
+        WHERE d.status <> 'cancelled' AND o.status = 'closed'), 0)::int
+        AS total_spent_cents,
+      max(d.received_at) FILTER (WHERE d.status <> 'cancelled')
+        AS last_order_at
+    FROM customers c
+    LEFT JOIN delivery_orders d
+      ON d.tenant_id = c.tenant_id AND d.customer_id = c.id
+    LEFT JOIN orders o
+      ON o.tenant_id = d.tenant_id AND o.id = d.order_id`;
+  async listCustomers(tenantId: string, q?: string) {
+    const values: unknown[] = [tenantId];
+    let filter = "";
+    if (q && q.trim()) {
+      values.push(`%${q.trim().toLowerCase()}%`);
+      values.push(`%${q.replace(/\D/g, "")}%`);
+      filter = `AND (lower(c.name) LIKE $2 OR c.phone LIKE $3)`;
+    }
+    const { rows } = await this.pool.query(
+      `${PgStore.CUSTOMER_SQL}
+       WHERE c.tenant_id = $1 ${filter}
+       GROUP BY c.id ORDER BY lower(c.name)`, values);
+    return rows.map(toCustomer);
+  }
+  async getCustomer(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      `${PgStore.CUSTOMER_SQL}
+       WHERE c.tenant_id = $1 AND c.id = $2 GROUP BY c.id`,
+      [tenantId, id]);
+    return rows[0] ? toCustomer(rows[0]) : null;
+  }
+
+  async listCouriers(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM couriers WHERE tenant_id = $1
+       ORDER BY active DESC, lower(name)`, [tenantId]);
+    return rows.map(toCourier);
+  }
+  async getCourier(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM couriers WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return rows[0] ? toCourier(rows[0]) : null;
+  }
+  async createCourier(tenantId: string, input: CourierInput) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO couriers (tenant_id, name, phone, active)
+       VALUES ($1,$2,$3,$4) RETURNING *`,
+      [tenantId, input.name, input.phone, input.active]);
+    return toCourier(rows[0]);
+  }
+  async updateCourier(tenantId: string, id: string, patch: CourierPatch) {
+    const update = buildUpdate(
+      patch as Record<string, unknown>,
+      { name: "name", phone: "phone", active: "active" }, 3);
+    if (!update) return this.getCourier(tenantId, id);
+    const { rows } = await this.pool.query(
+      `UPDATE couriers SET ${update.set}, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+      [tenantId, id, ...update.values]);
+    return rows[0] ? toCourier(rows[0]) : null;
+  }
+  async deleteCourier(tenantId: string, id: string) {
+    const { rowCount } = await this.pool.query(
+      "DELETE FROM couriers WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  private async deliveryView(
+    q: pg.Pool | pg.PoolClient, tenantId: string, id: string,
+  ): Promise<DeliveryOrderView | null> {
+    const { rows } = await q.query(
+      "SELECT * FROM delivery_orders WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    if (!rows[0]) return null;
+    const deliveryOrder = toDeliveryOrder(rows[0]);
+    const order = await this.orderDetail(q, tenantId, deliveryOrder.orderId);
+    if (!order) return null;
+    let customer: Customer | null = null;
+    if (deliveryOrder.customerId) {
+      const found = await q.query(
+        `${PgStore.CUSTOMER_SQL}
+         WHERE c.tenant_id = $1 AND c.id = $2 GROUP BY c.id`,
+        [tenantId, deliveryOrder.customerId]);
+      customer = found.rows[0] ? toCustomer(found.rows[0]) : null;
+    }
+    let courier: Courier | null = null;
+    if (deliveryOrder.courierId) {
+      const found = await q.query(
+        "SELECT * FROM couriers WHERE tenant_id = $1 AND id = $2",
+        [tenantId, deliveryOrder.courierId]);
+      courier = found.rows[0] ? toCourier(found.rows[0]) : null;
+    }
+    return { deliveryOrder, order, customer, courier };
+  }
+  async createDeliveryOrder(
+    tenantId: string, input: CreateDeliveryOrderInput,
+  ) {
+    try {
+      return await this.tx(async (c) => {
+        // Idempotência do webhook: (canal, externalId) já existe.
+        if (input.externalId) {
+          const existing = await c.query(
+            `SELECT id FROM delivery_orders
+             WHERE tenant_id = $1 AND channel_id = $2 AND external_id = $3`,
+            [tenantId, input.channel.id, input.externalId]);
+          if (existing.rows[0]) {
+            const view = await this.deliveryView(
+              c, tenantId, existing.rows[0].id);
+            return { view: view!, created: false };
+          }
+        }
+        let customerId: string | null = null;
+        if (input.customer) {
+          const { rows } = await c.query(
+            `INSERT INTO customers (tenant_id, name, phone, address)
+             VALUES ($1,$2,$3,$4::jsonb)
+             ON CONFLICT (tenant_id, phone) DO UPDATE SET
+               name = EXCLUDED.name,
+               address = CASE WHEN EXCLUDED.address <> '{}'::jsonb
+                 THEN EXCLUDED.address ELSE customers.address END,
+               updated_at = now()
+             RETURNING id`,
+            [tenantId, input.customer.name, input.customer.phone,
+             JSON.stringify(input.customer.address)]);
+          customerId = rows[0].id;
+        }
+        const orderRows = await c.query(
+          `INSERT INTO orders (tenant_id, type, customer_name)
+           VALUES ($1,'delivery',$2) RETURNING *`,
+          [tenantId, input.customer?.name ?? null]);
+        const order = toOrder(orderRows.rows[0]);
+        for (const item of input.items)
+          await this.insertItemTx(c, tenantId, order.id, item);
+        const autoAccept = input.channel.config.autoAccept === true;
+        // Código curto único por tenant: tenta até não colidir.
+        let deliveryId: string | null = null;
+        for (let attempt = 0; attempt < 10 && !deliveryId; attempt++) {
+          // SAVEPOINT: colisão do código não aborta a transação toda.
+          await c.query("SAVEPOINT delivery_code");
+          try {
+            const { rows } = await c.query(
+              `INSERT INTO delivery_orders
+                 (tenant_id, order_id, channel_id, channel_type,
+                  external_id, customer_id, fulfillment, address,
+                  neighborhood, delivery_fee_cents, channel_fee_percent,
+                  payment_channel, payment_method, status,
+                  estimated_minutes, code, tracking_token_hash, sandbox,
+                  note, received_at, accepted_at, created_at, updated_at)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,
+                       $14,$15,$16,$17,$18,$19,$20,
+                       CASE WHEN $14 = 'accepted' THEN $20 END,$20,$20)
+               RETURNING id`,
+              [tenantId, order.id, input.channel.id, input.channel.type,
+               input.externalId, customerId, input.fulfillment,
+               JSON.stringify(input.address), input.neighborhood,
+               input.deliveryFeeCents,
+               input.channel.config.feePercent ?? 0,
+               input.paymentChannel, input.paymentMethod,
+               autoAccept ? "accepted" : "received",
+               input.estimatedMinutes, newDeliveryCode(),
+               input.trackingTokenHash, input.sandbox, input.note,
+               input.at]);
+            deliveryId = rows[0].id;
+          } catch (err) {
+            const e = err as { code?: string; constraint?: string };
+            // Colisão só do código curto: tenta outro. External_id
+            // repetido sob corrida cai no catch externo (idempotente).
+            if (e.code === "23505" &&
+                e.constraint?.includes("code") &&
+                !e.constraint?.includes("external")) {
+              await c.query("ROLLBACK TO SAVEPOINT delivery_code");
+              continue;
+            }
+            throw err;
+          }
+        }
+        if (!deliveryId) throw conflict("Não foi possível gerar o código");
+        const view = await this.deliveryView(c, tenantId, deliveryId);
+        return { view: view!, created: true };
+      });
+    } catch (err) {
+      // Corrida do webhook: outro processo criou o mesmo external_id.
+      const e = err as { code?: string; constraint?: string };
+      if (e.code === "23505" && input.externalId &&
+          e.constraint?.includes("external")) {
+        const { rows } = await this.pool.query(
+          `SELECT id FROM delivery_orders
+           WHERE tenant_id = $1 AND channel_id = $2 AND external_id = $3`,
+          [tenantId, input.channel.id, input.externalId]);
+        if (rows[0]) {
+          const view = await this.deliveryView(
+            this.pool, tenantId, rows[0].id);
+          if (view) return { view, created: false };
+        }
+      }
+      throw err;
+    }
+  }
+  async listDeliveryOrders(
+    tenantId: string, statuses?: DeliveryStatus[],
+  ) {
+    const values: unknown[] = [tenantId];
+    let filter = "";
+    if (statuses && statuses.length > 0) {
+      values.push(statuses);
+      filter = "AND status = ANY($2::text[])";
+    }
+    const { rows } = await this.pool.query(
+      `SELECT id FROM delivery_orders
+       WHERE tenant_id = $1 ${filter}
+       ORDER BY received_at DESC`, values);
+    const views: DeliveryOrderView[] = [];
+    for (const row of rows as Row[]) {
+      const view = await this.deliveryView(this.pool, tenantId, row.id);
+      if (view) views.push(view);
+    }
+    return views;
+  }
+  async getDeliveryOrder(tenantId: string, id: string) {
+    return this.deliveryView(this.pool, tenantId, id);
+  }
+  async findDeliveryOrderByTrackingHash(tenantId: string, hash: string) {
+    const { rows } = await this.pool.query(
+      `SELECT id FROM delivery_orders
+       WHERE tenant_id = $1 AND tracking_token_hash = $2`,
+      [tenantId, hash]);
+    return rows[0]
+      ? this.deliveryView(this.pool, tenantId, rows[0].id) : null;
+  }
+  async transitionDeliveryOrder(
+    tenantId: string, id: string,
+    input: { to: DeliveryStatus; reason?: string | null; at: Date },
+  ) {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `SELECT * FROM delivery_orders
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, id]);
+      if (!rows[0]) return null;
+      const current = toDeliveryOrder(rows[0]);
+      if (!isValidDeliveryTransition(
+          current.status, input.to, current.fulfillment))
+        throw conflict(
+          `Transição inválida: pedido ${current.status} não pode ir ` +
+          `para ${input.to}`,
+          { from: current.status, to: input.to });
+      const stampColumn: Partial<Record<DeliveryStatus, string>> = {
+        accepted: "accepted_at", preparing: "preparing_at",
+        ready: "ready_at", dispatched: "dispatched_at",
+        delivered: "delivered_at", cancelled: "cancelled_at",
+      };
+      const column = stampColumn[input.to];
+      await c.query(
+        `UPDATE delivery_orders SET status = $3,
+           ${column ? `${column} = $4,` : ""}
+           cancel_reason = CASE WHEN $3 = 'cancelled' THEN $5
+             ELSE cancel_reason END,
+           updated_at = GREATEST($4, updated_at + interval '1 millisecond')
+         WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, id, input.to, input.at, input.reason ?? null]);
+
+      const order = await this.lockOrder(c, tenantId, current.orderId);
+      if (order && order.status === "open") {
+        if (input.to === "cancelled") {
+          await this.cancelOrderTx(c, tenantId, order, input.reason ?? null);
+        } else if (input.to === "delivered") {
+          await c.query(
+            `UPDATE order_items
+             SET status = 'delivered', delivered_at = $3,
+                 updated_at = now()
+             WHERE tenant_id = $1 AND order_id = $2
+               AND status NOT IN ('delivered','cancelled')`,
+            [tenantId, order.id, input.at]);
+          if (current.paymentChannel === "online") {
+            const detail = await this.orderDetail(c, tenantId, order.id);
+            const subtotal = detail!.itemsSubtotalCents;
+            await this.closeOrderTx(c, tenantId, order, {
+              discountCents: 0, discountPercent: null,
+              serviceFeePercent: 0, serviceFeeCents: 0,
+              subtotalCents: subtotal, totalCents: subtotal,
+              splitCount: 1, changeCents: 0,
+              payments: subtotal > 0 ? [{
+                method: current.paymentMethod ?? "other",
+                amountCents: subtotal, provider: current.channelType,
+                externalId: current.externalId,
+              }] : [],
+            });
+          }
+        }
+      }
+      return this.deliveryView(c, tenantId, id);
+    });
+  }
+  async assignDeliveryCourier(
+    tenantId: string, id: string, courierId: string | null,
+  ) {
+    if (courierId !== null && !(await this.getCourier(tenantId, courierId)))
+      throw notFound("Entregador não encontrado");
+    const { rows } = await this.pool.query(
+      `UPDATE delivery_orders SET courier_id = $3, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2 RETURNING id`,
+      [tenantId, id, courierId]);
+    return rows[0]
+      ? this.deliveryView(this.pool, tenantId, id) : null;
+  }
+
+  async listIngredients(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM ingredients WHERE tenant_id = $1
+       ORDER BY lower(name)`, [tenantId]);
+    return rows.map(toIngredient);
+  }
+  async getIngredient(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM ingredients WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return rows[0] ? toIngredient(rows[0]) : null;
+  }
+  async createIngredient(tenantId: string, input: IngredientInput) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO ingredients
+           (tenant_id, name, unit, cost_millicents_per_unit,
+            min_stock_quantity, active)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [tenantId, input.name, input.unit,
+         input.costMillicentsPerUnit, input.minStockQuantity,
+         input.active]);
+      return toIngredient(rows[0]);
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async updateIngredient(
+    tenantId: string, id: string, patch: IngredientPatch,
+  ) {
+    const update = buildUpdate(
+      patch as Record<string, unknown>,
+      { name: "name", unit: "unit",
+        costMillicentsPerUnit: "cost_millicents_per_unit",
+        minStockQuantity: "min_stock_quantity", active: "active" }, 3);
+    if (!update) return this.getIngredient(tenantId, id);
+    try {
+      const { rows } = await this.pool.query(
+        `UPDATE ingredients SET ${update.set}, updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+        [tenantId, id, ...update.values]);
+      return rows[0] ? toIngredient(rows[0]) : null;
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async deleteIngredient(tenantId: string, id: string) {
+    const { rowCount } = await this.pool.query(
+      `DELETE FROM ingredients i
+       WHERE i.tenant_id = $1 AND i.id = $2
+         AND NOT EXISTS (
+           SELECT 1 FROM recipe_items r
+           WHERE r.tenant_id = i.tenant_id AND r.ingredient_id = i.id)
+         AND NOT EXISTS (
+           SELECT 1 FROM stock_movements m
+           WHERE m.tenant_id = i.tenant_id AND m.ingredient_id = i.id)`,
+      [tenantId, id]);
+    if ((rowCount ?? 0) > 0) return true;
+    if (await this.getIngredient(tenantId, id))
+      throw conflict(INGREDIENT_IN_USE_MSG);
+    return false;
+  }
+
+  async getRecipe(tenantId: string, productId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT r.*, i.name AS ingredient_name, i.unit AS ingredient_unit,
+              i.cost_millicents_per_unit
+       FROM recipe_items r
+       JOIN ingredients i
+         ON i.tenant_id = r.tenant_id AND i.id = r.ingredient_id
+       WHERE r.tenant_id = $1 AND r.product_id = $2
+       ORDER BY lower(i.name)`, [tenantId, productId]);
+    return rows.map(toRecipeItemView);
+  }
+  async replaceRecipe(
+    tenantId: string, productId: string,
+    items: Array<{ ingredientId: string; quantity: number }>,
+  ) {
+    return this.tx(async (c) => {
+      const product = await c.query(
+        `SELECT id FROM products
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, productId]);
+      if (!product.rows[0]) return null;
+      for (const item of items) {
+        const found = await c.query(
+          "SELECT id FROM ingredients WHERE tenant_id = $1 AND id = $2",
+          [tenantId, item.ingredientId]);
+        if (!found.rows[0]) throw notFound("Insumo não encontrado");
+      }
+      await c.query(
+        `DELETE FROM recipe_items
+         WHERE tenant_id = $1 AND product_id = $2`,
+        [tenantId, productId]);
+      for (const item of items) {
+        await c.query(
+          `INSERT INTO recipe_items
+             (tenant_id, product_id, ingredient_id, quantity)
+           VALUES ($1,$2,$3,$4)`,
+          [tenantId, productId, item.ingredientId,
+           roundQty(item.quantity)]);
+      }
+      const { rows } = await c.query(
+        `SELECT r.*, i.name AS ingredient_name,
+                i.unit AS ingredient_unit, i.cost_millicents_per_unit
+         FROM recipe_items r
+         JOIN ingredients i
+           ON i.tenant_id = r.tenant_id AND i.id = r.ingredient_id
+         WHERE r.tenant_id = $1 AND r.product_id = $2
+         ORDER BY lower(i.name)`, [tenantId, productId]);
+      return rows.map(toRecipeItemView);
+    });
+  }
+
+  async createStockMovement(tenantId: string, input: {
+    ingredientId: string;
+    type: "entrada" | "ajuste" | "perda";
+    quantity: number;
+    totalCostCents?: number;
+    reason: string;
+    createdBy: string | null;
+    at: Date;
+  }) {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `SELECT * FROM ingredients
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, input.ingredientId]);
+      if (!rows[0]) return null;
+      const ingredient = toIngredient(rows[0]);
+      const quantity = roundQty(input.quantity);
+      let unitCostMillicents = ingredient.costMillicentsPerUnit;
+      let totalCostCents: number;
+      let newCost = ingredient.costMillicentsPerUnit;
+      let newStock: number;
+      if (input.type === "entrada") {
+        totalCostCents = input.totalCostCents ?? 0;
+        unitCostMillicents = quantity > 0
+          ? Math.round(totalCostCents * 1000 / quantity) : 0;
+        // Custo médio ponderado; saldo <= 0 não pondera.
+        newCost = ingredient.stockQuantity > 0
+          ? Math.round(
+              (ingredient.stockQuantity *
+                 ingredient.costMillicentsPerUnit +
+               quantity * unitCostMillicents) /
+              (ingredient.stockQuantity + quantity))
+          : unitCostMillicents;
+        newStock = roundQty(ingredient.stockQuantity + quantity);
+      } else if (input.type === "ajuste") {
+        totalCostCents = Math.round(quantity * unitCostMillicents / 1000);
+        newStock = roundQty(ingredient.stockQuantity + quantity);
+      } else {
+        totalCostCents = Math.round(quantity * unitCostMillicents / 1000);
+        newStock = roundQty(ingredient.stockQuantity - quantity);
+      }
+      const updated = await c.query(
+        `UPDATE ingredients
+         SET stock_quantity = $3, cost_millicents_per_unit = $4,
+             updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+        [tenantId, ingredient.id, newStock, newCost]);
+      const movement = await c.query(
+        `INSERT INTO stock_movements
+           (tenant_id, ingredient_id, type, quantity,
+            unit_cost_millicents, total_cost_cents, reason, created_by,
+            created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+        [tenantId, ingredient.id, input.type, quantity,
+         unitCostMillicents, totalCostCents, input.reason,
+         input.createdBy, input.at]);
+      return {
+        ingredient: toIngredient(updated.rows[0]),
+        movement: toStockMovement(movement.rows[0]),
+      };
+    });
+  }
+  async listStockMovements(tenantId: string, filters: {
+    ingredientId?: string;
+    type?: StockMovementType;
+    from?: Date;
+    to?: Date;
+  }) {
+    const where = ["tenant_id = $1"];
+    const values: unknown[] = [tenantId];
+    const add = (clause: string, value: unknown) => {
+      values.push(value);
+      where.push(clause.replace("?", `$${values.length}`));
+    };
+    if (filters.ingredientId !== undefined)
+      add("ingredient_id = ?", filters.ingredientId);
+    if (filters.type !== undefined) add("type = ?", filters.type);
+    if (filters.from !== undefined) add("created_at >= ?", filters.from);
+    if (filters.to !== undefined) add("created_at < ?", filters.to);
+    const { rows } = await this.pool.query(
+      `SELECT * FROM stock_movements WHERE ${where.join(" AND ")}
+       ORDER BY created_at DESC, id DESC`, values);
+    return rows.map(toStockMovement);
+  }
+
+  async listFinancialEntries(
+    tenantId: string, filters: FinancialEntryFilters,
+  ) {
+    const where = ["tenant_id = $1"];
+    const values: unknown[] = [tenantId];
+    const add = (clause: string, value: unknown) => {
+      values.push(value);
+      where.push(clause.replace("?", `$${values.length}`));
+    };
+    if (filters.type !== undefined) add("type = ?", filters.type);
+    if (filters.status === "open") where.push("paid_at IS NULL");
+    if (filters.status === "paid") where.push("paid_at IS NOT NULL");
+    if (filters.from !== undefined) add("due_date >= ?", filters.from);
+    if (filters.to !== undefined) add("due_date <= ?", filters.to);
+    if (filters.category !== undefined)
+      add("lower(category) = lower(?)", filters.category);
+    const { rows } = await this.pool.query(
+      `SELECT * FROM financial_entries WHERE ${where.join(" AND ")}
+       ORDER BY due_date, created_at DESC`, values);
+    return rows.map(toFinancialEntry);
+  }
+  async getFinancialEntry(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM financial_entries
+       WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+    return rows[0] ? toFinancialEntry(rows[0]) : null;
+  }
+  async createFinancialEntry(
+    tenantId: string, input: FinancialEntryInput,
+  ) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO financial_entries
+           (tenant_id, type, category, description, amount_cents,
+            due_date, paid_at, payment_method, origin, order_id,
+            created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+        [tenantId, input.type, input.category, input.description,
+         input.amountCents, input.dueDate, input.paidAt,
+         input.paymentMethod, input.origin, input.orderId,
+         input.createdBy]);
+      return toFinancialEntry(rows[0]);
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async updateFinancialEntry(
+    tenantId: string, id: string, patch: FinancialEntryPatch,
+  ) {
+    const update = buildUpdate(
+      patch as Record<string, unknown>,
+      { type: "type", category: "category",
+        description: "description", amountCents: "amount_cents",
+        dueDate: "due_date", paidAt: "paid_at",
+        paymentMethod: "payment_method", origin: "origin",
+        orderId: "order_id" }, 3);
+    if (!update) return this.getFinancialEntry(tenantId, id);
+    try {
+      const { rows } = await this.pool.query(
+        `UPDATE financial_entries SET ${update.set}, updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+        [tenantId, id, ...update.values]);
+      return rows[0] ? toFinancialEntry(rows[0]) : null;
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async deleteFinancialEntry(tenantId: string, id: string) {
+    const { rowCount } = await this.pool.query(
+      `DELETE FROM financial_entries
+       WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async listClosedOrderSales(tenantId: string, from: Date, to: Date) {
+    const { rows } = await this.pool.query(
+      `SELECT o.*, d.channel_type AS d_channel_type,
+              d.fulfillment AS d_fulfillment,
+              d.channel_fee_percent AS d_channel_fee_percent,
+              d.delivery_fee_cents AS d_delivery_fee_cents
+       FROM orders o
+       LEFT JOIN delivery_orders d
+         ON d.tenant_id = o.tenant_id AND d.order_id = o.id
+       WHERE o.tenant_id = $1 AND o.status = 'closed'
+         AND o.closed_at >= $2 AND o.closed_at < $3
+       ORDER BY o.closed_at`, [tenantId, from, to]);
+    return (rows as Row[]).map((r) => ({
+      order: toOrder(r),
+      delivery: r.d_channel_type ? {
+        channelType: r.d_channel_type,
+        fulfillment: r.d_fulfillment,
+        channelFeePercent: Number(r.d_channel_fee_percent),
+        deliveryFeeCents: r.d_delivery_fee_cents,
+      } : null,
+    }));
   }
 
   async listTenantIds() {

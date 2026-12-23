@@ -13,6 +13,7 @@ import {
   type ReactNode,
 } from "react";
 import { useSalonAlerts } from "./alerts-context";
+import { useDeliveryBadge } from "./delivery-context";
 import { errorMessage } from "./api";
 import { useAuth } from "./auth";
 import {
@@ -28,18 +29,22 @@ import { AuthPage } from "./pages/AuthPage";
 import { CamerasPage } from "./pages/CamerasPage";
 import { CashPage } from "./pages/CashPage";
 import { CatalogPage } from "./pages/CatalogPage";
+import { DeliveryPage } from "./pages/DeliveryPage";
+import { FinancialPage } from "./pages/FinancialPage";
 import { HomePage } from "./pages/HomePage";
 import { IntegrationsPage } from "./pages/IntegrationsPage";
 import { KdsPage } from "./pages/KdsPage";
 import { PdvPage } from "./pages/PdvPage";
 import { SalonPage } from "./pages/SalonPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { StockPage } from "./pages/StockPage";
 import { TeamPage } from "./pages/TeamPage";
 import { useAppearance } from "./theme";
 import {
   ROLE_LABELS,
   TENANT_PLAN_LABELS,
   canOperateCash,
+  canWrite,
   type ThemeMode,
 } from "./types";
 
@@ -47,8 +52,11 @@ export type Page =
   | "home"
   | "pdv"
   | "kds"
+  | "delivery"
   | "cameras"
   | "catalog"
+  | "stock"
+  | "financial"
   | "salon"
   | "cash"
   | "team"
@@ -75,6 +83,7 @@ const NAV_GROUPS: NavGroup[] = [
       { page: "home", label: "Início", icon: "home", keywords: "dashboard vendas resumo" },
       { page: "pdv", label: "PDV", icon: "pdv", keywords: "mesas comandas pedidos balcão" },
       { page: "kds", label: "KDS", icon: "kds", keywords: "cozinha bar produção pedidos" },
+      { page: "delivery", label: "Delivery", icon: "delivery", keywords: "ifood 99food whatsapp entregas motoboy canais pedidos online" },
       { page: "cameras", label: "Câmeras e Alertas", icon: "camera", keywords: "câmeras alertas ocupação zonas edge mesa vaga salão cheio simulador" },
       { page: "cash", label: "Caixa", icon: "cash", keywords: "turno sangria suprimento fechar" },
     ],
@@ -83,6 +92,8 @@ const NAV_GROUPS: NavGroup[] = [
     label: "Gestão",
     items: [
       { page: "catalog", label: "Catálogo", icon: "catalog", keywords: "produtos categorias cardápio preços" },
+      { page: "stock", label: "Estoque", icon: "box", keywords: "insumos ficha técnica cmv inventário perdas entrada mercadoria" },
+      { page: "financial", label: "Financeiro", icon: "wallet", keywords: "dre fluxo de caixa contas pagar receber despesas receita resultado csv" },
       { page: "salon", label: "Salão", icon: "salon", keywords: "mesas áreas mapa qr" },
       { page: "team", label: "Equipe", icon: "team", keywords: "membros papéis convites" },
       { page: "integrations", label: "Integrações", icon: "integrations", keywords: "pix tef fiscal impressora" },
@@ -98,7 +109,7 @@ const ADMIN_ITEM: NavItem = {
   keywords: "plataforma estabelecimentos planos suspender",
 };
 
-const MOBILE_PRIMARY: Page[] = ["home", "pdv", "kds", "cash"];
+const MOBILE_PRIMARY: Page[] = ["home", "pdv", "delivery", "kds", "cash"];
 
 export function App() {
   const { status, user, activeTenant, activeTenantSuspended, selectTenant, logout } =
@@ -108,6 +119,8 @@ export function App() {
   const toast = useToast();
   const { activeCount: activeAlerts, criticalCount: criticalAlerts } =
     useSalonAlerts();
+  const { activeCount: activeDelivery, receivedCount: receivedDelivery } =
+    useDeliveryBadge();
   const isPlatformAdmin = user?.platformRole === "admin";
   const [page, setPage] = useState<Page>("home");
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -180,6 +193,7 @@ export function App() {
   }
 
   const cashLocked = !canOperateCash(activeTenant.role);
+  const managementLocked = !canWrite(activeTenant.role);
   const displayName = settings?.displayName ?? activeTenant.name;
 
   function navBadge(item: NavItem): ReactNode {
@@ -188,6 +202,29 @@ export function App() {
     }
     if (item.page === "cash" && cashLocked) {
       return <span className="nav-badge nav-badge-locked">restrito</span>;
+    }
+    if (
+      (item.page === "stock" || item.page === "financial") &&
+      managementLocked
+    ) {
+      return <span className="nav-badge nav-badge-locked">restrito</span>;
+    }
+    if (item.page === "delivery" && activeDelivery > 0) {
+      return (
+        <span
+          className={`nav-badge nav-badge-alert${receivedDelivery > 0 ? " nav-badge-alert-critical" : ""}`}
+          title={`${activeDelivery} ${activeDelivery === 1 ? "pedido ativo" : "pedidos ativos"}${receivedDelivery > 0 ? ` (${receivedDelivery} esperando aceite)` : ""}`}
+        >
+          {activeDelivery}
+          <span className="sr-only">
+            {" "}
+            {activeDelivery === 1 ? "pedido ativo" : "pedidos ativos"}
+            {receivedDelivery > 0
+              ? `, ${receivedDelivery} esperando aceite`
+              : ""}
+          </span>
+        </span>
+      );
     }
     if (item.page === "admin") {
       return <span className="nav-badge">plataforma</span>;
@@ -211,6 +248,11 @@ export function App() {
 
   function navTitle(item: NavItem): string | undefined {
     if (item.page === "cash" && cashLocked) return "Caixa é para dono, gerente e caixa";
+    if (
+      (item.page === "stock" || item.page === "financial") &&
+      managementLocked
+    )
+      return "Estoque e financeiro são para dono e gerente";
     if (item.page === "kds" && activeTenant!.role === "kitchen") return "Sua tela principal";
     return sidebarCollapsed ? item.label : undefined;
   }
@@ -227,8 +269,12 @@ export function App() {
         group: group.label,
         label: `Ir para ${item.label}`,
         hint:
-          item.page === "cash" && cashLocked
+          (item.page === "cash" && cashLocked) ||
+            ((item.page === "stock" || item.page === "financial") &&
+              managementLocked)
             ? "Restrito ao seu papel"
+            : item.page === "delivery" && activeDelivery > 0
+              ? `${activeDelivery} ${activeDelivery === 1 ? "pedido ativo" : "pedidos ativos"}${receivedDelivery > 0 ? ` · ${receivedDelivery} esperando aceite` : ""}`
             : item.page === "kds" && activeTenant.role === "kitchen"
               ? "Sua tela principal"
               : item.page === "cameras" && activeAlerts > 0
@@ -343,7 +389,11 @@ export function App() {
                     item.page === "kds" && activeTenant.role === "kitchen"
                       ? "nav-highlight"
                       : "",
-                    item.page === "cash" && cashLocked ? "nav-locked" : "",
+                    (item.page === "cash" && cashLocked) ||
+                    ((item.page === "stock" || item.page === "financial") &&
+                      managementLocked)
+                      ? "nav-locked"
+                      : "",
                   ]
                     .filter(Boolean)
                     .join(" ")}
@@ -351,7 +401,9 @@ export function App() {
                   aria-label={
                     item.page === "cameras" && activeAlerts > 0
                       ? `${item.label} (${activeAlerts} ${activeAlerts === 1 ? "alerta ativo" : "alertas ativos"})`
-                      : item.label
+                      : item.page === "delivery" && activeDelivery > 0
+                        ? `${item.label} (${activeDelivery} ${activeDelivery === 1 ? "pedido ativo" : "pedidos ativos"}${receivedDelivery > 0 ? `, ${receivedDelivery} esperando aceite` : ""})`
+                        : item.label
                   }
                   title={navTitle(item)}
                   onClick={() => goTo(item.page)}
@@ -397,7 +449,7 @@ export function App() {
 
         {/* key por tenant: trocar de estabelecimento recarrega as telas. */}
         <main
-          className={`shell-content${page === "pdv" || page === "kds" || page === "cameras" || page === "admin" ? " shell-content-wide" : ""}`}
+          className={`shell-content${page === "pdv" || page === "kds" || page === "delivery" || page === "cameras" || page === "admin" ? " shell-content-wide" : ""}`}
           key={activeTenant.id}
         >
           {/* Tenant suspenso: aviso claro no lugar das telas (o Admin da
@@ -411,8 +463,11 @@ export function App() {
               {page === "home" && <HomePage onNavigate={setPage} />}
               {page === "pdv" && <PdvPage onNavigate={setPage} />}
               {page === "kds" && <KdsPage />}
+              {page === "delivery" && <DeliveryPage />}
               {page === "cameras" && <CamerasPage />}
               {page === "catalog" && <CatalogPage />}
+              {page === "stock" && <StockPage />}
+              {page === "financial" && <FinancialPage />}
               {page === "salon" && <SalonPage />}
               {page === "cash" && <CashPage />}
               {page === "team" && <TeamPage />}
@@ -438,9 +493,24 @@ export function App() {
                 type="button"
                 className={`mobile-nav-item${page === item.page ? " mobile-nav-item-active" : ""}`}
                 aria-current={page === item.page ? "page" : undefined}
+                aria-label={
+                  item.page === "delivery" && activeDelivery > 0
+                    ? `${item.label} (${activeDelivery} ${activeDelivery === 1 ? "pedido ativo" : "pedidos ativos"})`
+                    : item.label
+                }
                 onClick={() => goTo(item.page)}
               >
-                <Icon name={item.icon} size={23} />
+                <span className="mobile-nav-icon">
+                  <Icon name={item.icon} size={23} />
+                  {item.page === "delivery" && activeDelivery > 0 && (
+                    <span
+                      className={`mobile-nav-badge${receivedDelivery > 0 ? " mobile-nav-badge-critical" : ""}`}
+                      aria-hidden="true"
+                    >
+                      {activeDelivery}
+                    </span>
+                  )}
+                </span>
                 {item.label}
               </button>
             );

@@ -14,7 +14,9 @@ export type EventType =
   // Câmeras/edge/alertas (migration 0008): o web recarrega alertas,
   // ocupação e câmeras ao receber estes eventos.
   | "alert.created" | "alert.updated"
-  | "occupancy.updated" | "camera.updated";
+  | "occupancy.updated" | "camera.updated"
+  // Delivery/estoque (migration 0009).
+  | "delivery.updated" | "stock.updated";
 
 export interface TenantEvent {
   type: EventType;
@@ -28,6 +30,8 @@ export interface TenantEvent {
   alertId?: string;
   cameraId?: string;
   zoneId?: string;
+  deliveryOrderId?: string;
+  ingredientId?: string;
   at: string;
 }
 
@@ -35,6 +39,7 @@ export type TenantEventIds = {
   orderId?: string; tableId?: string; itemId?: string;
   paymentIntentId?: string; fiscalDocumentId?: string; printJobId?: string;
   alertId?: string; cameraId?: string; zoneId?: string;
+  deliveryOrderId?: string; ingredientId?: string;
 };
 
 type Listener = (event: TenantEvent) => void;

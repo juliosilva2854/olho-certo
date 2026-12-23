@@ -60,7 +60,15 @@ export type IconName =
   | "bell-off"
   | "polygon"
   | "flask"
-  | "cpu";
+  | "cpu"
+  | "delivery"
+  | "box"
+  | "wallet"
+  | "pin"
+  | "phone"
+  | "download"
+  | "trend"
+  | "calendar";
 
 const PATHS: Record<IconName, ReactNode> = {
   home: (
@@ -357,6 +365,61 @@ const PATHS: Record<IconName, ReactNode> = {
       <rect x="7" y="7" width="10" height="10" rx="2" />
       <rect x="10.2" y="10.2" width="3.6" height="3.6" rx="1" />
       <path d="M9.5 7V4M14.5 7V4M9.5 20v-3M14.5 20v-3M7 9.5H4M7 14.5H4M20 9.5h-3M20 14.5h-3" />
+    </>
+  ),
+  delivery: (
+    <>
+      <rect x="2.8" y="3.5" width="6.7" height="6.7" rx="1.6" />
+      <path d="M6.1 6.2v1.6M4.8 7h2.6" />
+      <path d="M9.5 12.8h3.8l1.9 4.7h.4" />
+      <path d="M16.8 4.8h2.1l1.1 7.4" />
+      <path d="M6.4 17.5H4.2" />
+      <circle cx="6.4" cy="17.8" r="2.7" />
+      <circle cx="17.8" cy="17.8" r="2.7" />
+    </>
+  ),
+  box: (
+    <>
+      <path d="M12 3.2 20 7v10l-8 3.8L4 17V7Z" />
+      <path d="M4 7l8 3.8L20 7M12 10.8V20.8" />
+      <path d="M8 5.1l8 3.8" />
+    </>
+  ),
+  wallet: (
+    <>
+      <path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A1.5 1.5 0 0 1 19 6.5v2" />
+      <rect x="3.5" y="7.5" width="17" height="11.5" rx="2.5" />
+      <path d="M15.5 13.2h5v3h-5a1.5 1.5 0 0 1 0-3Z" />
+      <path d="M17.2 14.7h.01" />
+    </>
+  ),
+  pin: (
+    <>
+      <path d="M12 21s-6.5-5.4-6.5-10.3A6.5 6.5 0 0 1 12 4a6.5 6.5 0 0 1 6.5 6.7C18.5 15.6 12 21 12 21Z" />
+      <circle cx="12" cy="10.6" r="2.3" />
+    </>
+  ),
+  phone: (
+    <path d="M6.6 3.8 9 3.5l1.4 4-1.8 1.6a12.5 12.5 0 0 0 6.3 6.3l1.6-1.8 4 1.4-.3 2.4a2 2 0 0 1-2.1 1.8C10.6 18.5 5.5 13.4 4.8 5.9a2 2 0 0 1 1.8-2.1Z" />
+  ),
+  download: (
+    <>
+      <path d="M12 4v11M7 10.5l5 5 5-5" />
+      <path d="M4.5 19.5h15" />
+    </>
+  ),
+  trend: (
+    <>
+      <path d="M4 19.5h16.5" />
+      <path d="m4.5 15 5-5.5 3.5 3L18.5 6" />
+      <path d="M14.5 5.8h4.2V10" />
+    </>
+  ),
+  calendar: (
+    <>
+      <rect x="3.5" y="5" width="17" height="15.5" rx="2.5" />
+      <path d="M3.5 9.8h17M8 3v4M16 3v4" />
+      <path d="M7.5 13.5h.01M12 13.5h.01M16.5 13.5h.01M7.5 17h.01M12 17h.01" />
     </>
   ),
 };

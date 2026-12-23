@@ -17,6 +17,12 @@ import type {
   OrderItem, PrintJobKind,
 } from "./store.js";
 
+/** Segredo sandbox do webhook de delivery simulado (fase 6). Sem
+ * DELIVERY_WEBHOOK_SECRET no ambiente, é ele que valida o webhook
+ * (pedido marcado sandbox). Com a env definida, só ela vale. */
+export const SANDBOX_DELIVERY_WEBHOOK_SECRET =
+  "olho-certo-delivery-sandbox-secret";
+
 /** Segredo sandbox do webhook Pix simulado (documentado, sem valor real). */
 export const SANDBOX_WEBHOOK_SECRET = "olho-certo-sandbox-webhook-secret";
 

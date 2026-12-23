@@ -327,7 +327,7 @@ test("edge: pareamento mostra token uma vez, ingestão isolada, revogação e to
   assert.ok(after[0].revokedAt);
 });
 
-test("regras: defaults dos 7 tipos, PUT parcial, validação do percentual e desligar resolve", async () => {
+test("regras: defaults dos 8 tipos, PUT parcial, validação do percentual e desligar resolve", async () => {
   const { app } = setup();
   const owner = await register(app);
   const waiterPerson = await register(app, "Bar do Garçom");
@@ -344,6 +344,7 @@ test("regras: defaults dos 7 tipos, PUT parcial, validação do percentual e des
     { type: "conta_pedida_sem_pagamento", enabled: true, thresholdMinutes: 5, severity: "warning" },
     { type: "camera_offline", enabled: true, thresholdMinutes: 3, severity: "critical" },
     { type: "salao_cheio", enabled: true, thresholdMinutes: 90, severity: "info" },
+    { type: "estoque_baixo", enabled: true, thresholdMinutes: 0, severity: "warning" },
   ]);
 
   // Waiter lê, não altera.
@@ -377,7 +378,7 @@ test("regras: defaults dos 7 tipos, PUT parcial, validação do percentual e des
     ] },
   });
   assert.equal(put.statusCode, 200, put.body);
-  assert.equal(put.json().length, 7);
+  assert.equal(put.json().length, 8);
   assert.equal(put.json().find(
     (r: any) => r.type === "esperando_atendimento").thresholdMinutes, 0);
   // Os demais defaults continuam.

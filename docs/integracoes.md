@@ -1,4 +1,4 @@
-# Olho Certo — integrações (pagamentos, fiscal, impressão)
+# Olho Certo — integrações (pagamentos, fiscal, impressão, delivery)
 
 > Fase 4: Pix, TEF/cartão, NFC-e/SAT/MFE e impressora ESC/POS como
 > **adaptadores plugáveis por estabelecimento**. O núcleo (comanda/caixa)
@@ -90,6 +90,14 @@
   rede da loja que busca jobs `queued`, manda os bytes para a impressora
   (rede/USB/serial) e marca `printed/failed` via API. Ele não existe
   ainda; no sandbox, "marcar impresso" simula esse agente.
+
+## Delivery (iFood / 99Food / WhatsApp / próprio)
+
+Fase 6: canais externos como adaptadores simulados (webhook HMAC
+idempotente + simulador sandbox) e delivery próprio funcional pelo
+link público. Contrato, fluxo e o passo a passo para plugar os reais
+(credenciamento, OAuth, webhook/polling, WhatsApp Business) estão em
+[`delivery-estoque-financeiro.md`](delivery-estoque-financeiro.md).
 
 ## O que continua pendente (honesto)
 

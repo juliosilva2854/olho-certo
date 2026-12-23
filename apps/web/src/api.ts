@@ -185,6 +185,47 @@ export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T
   }
 }
 
+/** GET de texto puro (ex.: exportação CSV do financeiro), com o mesmo
+ * refresh automático de 401 das rotas JSON. */
+async function rawRequestText(path: string): Promise<string> {
+  const headers: Record<string, string> = {};
+  const token = getAccessToken();
+  if (token) headers["authorization"] = `Bearer ${token}`;
+  const res = await fetch(`${API_URL}${path}`, { headers });
+  const text = await res.text();
+  if (!res.ok) {
+    let code = "http_error";
+    let message = `Erro ${res.status}. Tente novamente.`;
+    try {
+      const data = JSON.parse(text) as {
+        error?: { code?: string; message?: string };
+      };
+      code = data.error?.code ?? code;
+      message = data.error?.message ?? message;
+    } catch {
+      // corpo não-JSON: mantém a mensagem genérica
+    }
+    throw new ApiError(res.status, code, message);
+  }
+  return text;
+}
+
+export async function apiText(path: string): Promise<string> {
+  try {
+    return await rawRequestText(path);
+  } catch (err) {
+    if (isTenantSuspendedError(err)) onTenantSuspended?.();
+    if (!(err instanceof ApiError) || err.status !== 401) throw err;
+    const refreshed = await refreshTokens();
+    if (!refreshed) {
+      clearTokens();
+      onSessionExpired?.();
+      throw new ApiError(401, "session_expired", "Sua sessão expirou. Faça login novamente.");
+    }
+    return rawRequestText(path);
+  }
+}
+
 /**
  * Normaliza respostas de lista: aceita array direto ou objeto com a chave
  * do recurso ({ categories: [...] }), { items: [...] } ou { data: [...] }.

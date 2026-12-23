@@ -12,9 +12,19 @@ import {
 import { EventBus } from "./events.js";
 import { evaluateAlerts, mergeAlertRules } from "./alerts.js";
 import { isValidTimeZone } from "./analytics.js";
+import {
+  deliveryFeeForNeighborhood, isDeliveryOpen, nextDeliveryStatus,
+  normalizePhone,
+} from "./delivery.js";
+import {
+  addDaysToDateStr, buildFinanceCsv, computeAccounts, computeCashFlow,
+  computeDre, computeSalesByChannel, financePeriod, zonedDateStr,
+  type FinancePeriod,
+} from "./finance.js";
 import { LogEmailAdapter, type EmailAdapter } from "./email.js";
 import {
-  SANDBOX_WEBHOOK_SECRET, SimulatedFiscalProvider, SimulatedPixProvider,
+  SANDBOX_DELIVERY_WEBHOOK_SECRET, SANDBOX_WEBHOOK_SECRET,
+  SimulatedFiscalProvider, SimulatedPixProvider,
   SimulatedTefProvider, buildDanfeHtml, buildDanfeText,
   buildEscPosReceipt, buildFiscalSnapshot, buildStaticPixBrCode,
   formatBillText, formatStationTicketText, isSimulatedProvider,
@@ -22,7 +32,8 @@ import {
 } from "./integrations.js";
 import {
   ACCENT_COLORS, ALERT_SEVERITIES, ALERT_TYPES, CAMERA_STATUSES,
-  DASHBOARD_RANGES, DENSITIES, FISCAL_DOCUMENT_TYPES,
+  DASHBOARD_RANGES, DELIVERY_CHANNEL_TYPES, DELIVERY_STATUSES, DENSITIES,
+  FISCAL_DOCUMENT_TYPES, INGREDIENT_UNITS, STOCK_MOVEMENT_TYPES,
   INTEGRATION_TYPES, ITEM_STATUSES,
   ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, PRINT_JOB_KINDS,
   PRINT_JOB_STATUSES, ROLES, STATIONS, TABLE_SHAPES,
@@ -42,6 +53,11 @@ import {
   type AlertRuleSetting, type AlertSeverity, type AlertType,
   type Camera, type CameraPatch, type CameraZone, type EdgeDevice,
   type OccupancyEvent, type TenantAlert,
+  type Customer, type Courier, type DeliveryChannel,
+  type DeliveryChannelType, type DeliveryOrderView, type DeliveryStatus,
+  type FinancialEntry, type Ingredient, type IngredientUnit,
+  type OrderItemInput, type RecipeItemView, type StockMovement,
+  type StockMovementType,
 } from "./store.js";
 
 /**
@@ -64,6 +80,11 @@ export interface AppConfig {
   corsOrigins?: string[];         // padrão ["http://localhost:5173"]
   /** Segredo HMAC do webhook Pix (env PIX_WEBHOOK_SECRET no server). */
   pixWebhookSecret?: string;
+  /**
+   * Segredo HMAC do webhook de delivery (env DELIVERY_WEBHOOK_SECRET).
+   * Ausente = segredo sandbox documentado, pedido marcado sandbox.
+   */
+  deliveryWebhookSecret?: string;
   /**
    * Bootstrap do admin da plataforma (env PLATFORM_ADMIN_EMAILS):
    * e-mails promovidos a platform_role='admin' no cadastro e no
@@ -478,7 +499,7 @@ const putAlertRulesSchema = z.object({
     enabled: z.boolean().optional(),
     thresholdMinutes: z.number().finite().min(0).max(10_080).optional(),
     severity: alertSeveritySchema.optional(),
-  })).min(1).max(7),
+  })).min(1).max(8),
 });
 const listAlertsQuerySchema = z.object({
   status: z.enum(["active", "acknowledged", "resolved", "all"]).optional(),
@@ -703,7 +724,8 @@ const publicEdgeDevice = (d: EdgeDevice) => ({
 });
 const publicAlert = (a: TenantAlert) => ({
   id: a.id, tenantId: a.tenantId, type: a.type, tableId: a.tableId,
-  cameraId: a.cameraId, status: a.status, severity: a.severity,
+  cameraId: a.cameraId, ingredientId: a.ingredientId,
+  status: a.status, severity: a.severity,
   message: a.message,
   createdAt: a.createdAt.toISOString(), updatedAt: a.updatedAt.toISOString(),
   resolvedAt: iso(a.resolvedAt), acknowledgedBy: a.acknowledgedBy,
@@ -714,6 +736,318 @@ const publicOccupancy = (e: OccupancyEvent) => ({
   tableId: e.tableId, zoneId: e.zoneId, people: e.people,
   confidence: e.confidence, source: e.source,
   updatedAt: e.createdAt.toISOString(),
+});
+
+
+// ---- Delivery/estoque/financeiro (migration 0009, fase 6) ----
+// Config de canal é ESTRITA: chave desconhecida (segredo colado por
+// engano) = 400 — segredo só via secretRef, como nas fases 4/5.
+const deliveryChannelTypeSchema = z.enum(
+  DELIVERY_CHANNEL_TYPES as [DeliveryChannelType, ...DeliveryChannelType[]]);
+const deliveryStatusSchema = z.enum(
+  DELIVERY_STATUSES as [DeliveryStatus, ...DeliveryStatus[]]);
+const phoneSchema = z.string().trim().min(8).max(20);
+const addressSchema = z.object({
+  street: z.string().trim().max(200).optional(),
+  number: z.string().trim().max(30).optional(),
+  complement: z.string().trim().max(120).optional(),
+  neighborhood: z.string().trim().max(120).optional(),
+  city: z.string().trim().max(120).optional(),
+  reference: z.string().trim().max(200).optional(),
+}).strict();
+const hhmmSchema = z.string().regex(
+  /^([01]\d|2[0-3]):[0-5]\d$/, "Horário deve ser HH:MM");
+const deliveryChannelConfigSchema = z.object({
+  autoAccept: z.boolean().optional(),
+  estimatedMinutes: z.number().int().min(1).max(1440).optional(),
+  feePercent: z.number().finite().min(0).max(100).optional(),
+  merchantId: z.string().trim().min(1).max(200).optional(),
+  productMap: z.record(z.string().min(1).max(200), uuidSchema).optional(),
+  minOrderCents: moneyCentsSchema.optional(),
+  deliveryFees: z.array(z.object({
+    neighborhood: z.string().trim().min(1).max(120),
+    feeCents: moneyCentsSchema,
+  }).strict()).max(200).optional(),
+  defaultFeeCents: moneyCentsSchema.nullable().optional(),
+  openingHours: z.array(z.object({
+    weekday: z.number().int().min(0).max(6),
+    open: hhmmSchema, close: hhmmSchema,
+  }).strict()).max(50).optional(),
+  timezone: z.string().trim().min(1).max(64)
+    .refine(isValidTimeZone, "Fuso horário inválido").optional(),
+  acceptsDelivery: z.boolean().optional(),
+  acceptsPickup: z.boolean().optional(),
+}).strict();
+const createChannelSchema = z.object({
+  type: deliveryChannelTypeSchema,
+  enabled: z.boolean().optional(),
+  config: deliveryChannelConfigSchema.optional(),
+  secretRef: secretRefSchema,
+}).strict();
+const patchChannelSchema = z.object({
+  enabled: z.boolean().optional(),
+  config: deliveryChannelConfigSchema.optional(),
+  secretRef: secretRefSchema,
+}).strict().refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const courierNameSchema = z.string().trim().min(1).max(120);
+const createCourierSchema = z.object({
+  name: courierNameSchema,
+  phone: phoneSchema.nullable().optional(),
+  active: z.boolean().optional(),
+}).strict();
+const patchCourierSchema = z.object({
+  name: courierNameSchema.optional(),
+  phone: phoneSchema.nullable().optional(),
+  active: z.boolean().optional(),
+}).strict().refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const listCustomersQuerySchema = z.object({
+  q: z.string().trim().max(200).optional(),
+});
+const listDeliveryOrdersQuerySchema = z.object({
+  status: z.string().trim().max(200).optional(),
+});
+const assignCourierSchema = z.object({
+  courierId: uuidSchema.nullable(),
+}).strict();
+const advanceDeliverySchema = z.object({
+  to: deliveryStatusSchema.optional(),
+}).strict();
+const cancelDeliverySchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+}).strict();
+const channelItemSchema = z.object({
+  externalId: z.string().trim().min(1).max(200).optional(),
+  productId: uuidSchema.optional(),
+  name: z.string().trim().min(1).max(120).optional(),
+  quantity: quantitySchema,
+  unitPriceCents: moneyCentsSchema.optional(),
+  note: noteSchema,
+}).strict();
+const deliveryWebhookSchema = z.object({
+  tenantId: uuidSchema.optional(),
+  merchantId: z.string().trim().min(1).max(200).optional(),
+  externalId: z.string().trim().min(1).max(200),
+  customer: z.object({
+    name: nameSchema, phone: phoneSchema,
+    address: addressSchema.optional(),
+  }).strict(),
+  fulfillment: z.enum(["delivery", "pickup"]).optional(),
+  address: addressSchema.optional(),
+  neighborhood: z.string().trim().max(120).optional(),
+  deliveryFeeCents: moneyCentsSchema.optional(),
+  paymentChannel: z.enum(["online", "on_delivery"]).optional(),
+  paymentMethod: paymentMethodSchema.nullable().optional(),
+  estimatedMinutes: z.number().int().min(1).max(1440).optional(),
+  note: z.string().trim().max(500).optional(),
+  items: z.array(channelItemSchema).min(1).max(100),
+}).strict();
+const simulatorDeliverySchema = z.object({
+  channelType: deliveryChannelTypeSchema,
+  customerName: nameSchema.optional(),
+  phone: phoneSchema.optional(),
+  neighborhood: z.string().trim().max(120).optional(),
+  deliveryFeeCents: moneyCentsSchema.optional(),
+  paymentChannel: z.enum(["online", "on_delivery"]).optional(),
+  items: z.array(channelItemSchema).min(1).max(100).optional(),
+}).strict();
+const publicDeliveryOrderSchema = z.object({
+  name: nameSchema,
+  phone: phoneSchema,
+  fulfillment: z.enum(["delivery", "pickup"]).optional(),
+  address: addressSchema.optional(),
+  paymentMethod: paymentMethodSchema.optional(),
+  note: z.string().trim().max(500).optional(),
+  items: z.array(z.object({
+    productId: uuidSchema,
+    quantity: quantitySchema,
+    note: noteSchema,
+  }).strict()).min(1).max(50),
+}).strict();
+
+const ingredientUnitSchema = z.enum(
+  INGREDIENT_UNITS as [IngredientUnit, ...IngredientUnit[]]);
+const stockQuantitySchema = z.number().finite().min(0).max(1_000_000_000);
+const createIngredientSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  unit: ingredientUnitSchema,
+  // Custo médio inicial em milésimos de centavo por unidade
+  // (ex.: farinha R$ 3,00/kg = 300). Ver migration 0009.
+  costMillicentsPerUnit: z.number().int().min(0).max(1_000_000_000)
+    .optional(),
+  minStockQuantity: stockQuantitySchema.optional(),
+  active: z.boolean().optional(),
+  // Estoque inicial opcional: vira movimento de entrada.
+  initialQuantity: stockQuantitySchema.optional(),
+  initialTotalCostCents: moneyCentsSchema.optional(),
+}).strict();
+const patchIngredientSchema = z.object({
+  name: z.string().trim().min(1).max(120).optional(),
+  unit: ingredientUnitSchema.optional(),
+  costMillicentsPerUnit: z.number().int().min(0).max(1_000_000_000)
+    .optional(),
+  minStockQuantity: stockQuantitySchema.optional(),
+  active: z.boolean().optional(),
+}).strict().refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const stockEntrySchema = z.object({
+  quantity: z.number().finite().positive().max(1_000_000_000),
+  totalCostCents: moneyCentsSchema,
+  reason: z.string().trim().max(500).optional(),
+}).strict();
+const stockMovementSchema = z.object({
+  type: z.enum(["ajuste", "perda"]),
+  // ajuste: delta com sinal; perda: quantidade positiva baixada.
+  quantity: z.number().finite().max(1_000_000_000)
+    .refine((v) => v !== 0, "quantity não pode ser zero"),
+  reason: z.string().trim().min(1).max(500),
+}).strict();
+const putRecipeSchema = z.object({
+  items: z.array(z.object({
+    ingredientId: uuidSchema,
+    quantity: z.number().finite().positive().max(1_000_000_000),
+  }).strict()).max(100),
+}).strict();
+const listStockMovementsQuerySchema = z.object({
+  ingredientId: uuidSchema.optional(),
+  type: z.enum(STOCK_MOVEMENT_TYPES as
+    [StockMovementType, ...StockMovementType[]]).optional(),
+  from: z.string().trim().max(40).optional(),
+  to: z.string().trim().max(40).optional(),
+});
+
+const dateStrSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/,
+  "Data deve ser YYYY-MM-DD").refine((value) => {
+    const [y, m, d] = value.split("-").map(Number) as
+      [number, number, number];
+    const date = new Date(Date.UTC(y, m - 1, d));
+    return date.getUTCFullYear() === y &&
+      date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+  }, "Data inválida");
+const financialCategorySchema = z.string().trim().min(1).max(80);
+const createFinancialEntrySchema = z.object({
+  type: z.enum(["receita", "despesa"]),
+  category: financialCategorySchema,
+  description: z.string().trim().max(500).optional(),
+  amountCents: z.number().int().min(1).max(2_147_483_647),
+  dueDate: dateStrSchema,
+  paidAt: dateStrSchema.nullable().optional(),
+  paymentMethod: paymentMethodSchema.nullable().optional(),
+  origin: z.enum(["manual", "venda", "canal"]).optional(),
+  orderId: uuidSchema.nullable().optional(),
+}).strict();
+const patchFinancialEntrySchema = z.object({
+  type: z.enum(["receita", "despesa"]).optional(),
+  category: financialCategorySchema.optional(),
+  description: z.string().trim().max(500).optional(),
+  amountCents: z.number().int().min(1).max(2_147_483_647).optional(),
+  dueDate: dateStrSchema.optional(),
+  paidAt: dateStrSchema.nullable().optional(),
+  paymentMethod: paymentMethodSchema.nullable().optional(),
+  origin: z.enum(["manual", "venda", "canal"]).optional(),
+  orderId: uuidSchema.nullable().optional(),
+}).strict().refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const listFinancialEntriesQuerySchema = z.object({
+  type: z.enum(["receita", "despesa"]).optional(),
+  status: z.enum(["open", "paid"]).optional(),
+  from: dateStrSchema.optional(),
+  to: dateStrSchema.optional(),
+  category: financialCategorySchema.optional(),
+});
+const financePeriodQuerySchema = z.object({
+  from: dateStrSchema.optional(),
+  to: dateStrSchema.optional(),
+  tz: z.string().trim().min(1).max(64)
+    .refine(isValidTimeZone, "Fuso horário inválido").optional(),
+});
+
+/** secretRef nunca volta em claro: só "***" quando presente. */
+const publicDeliveryChannel = (c: DeliveryChannel) => ({
+  id: c.id, tenantId: c.tenantId, type: c.type, enabled: c.enabled,
+  config: c.config, secretRef: c.secretRef ? "***" : null,
+  hasPublicToken: Boolean(c.publicTokenHash),
+  createdAt: c.createdAt.toISOString(),
+  updatedAt: c.updatedAt.toISOString(),
+});
+const publicCustomer = (c: Customer) => ({
+  id: c.id, tenantId: c.tenantId, name: c.name, phone: c.phone,
+  address: c.address, ordersCount: c.ordersCount,
+  totalSpentCents: c.totalSpentCents, lastOrderAt: iso(c.lastOrderAt),
+  createdAt: c.createdAt.toISOString(),
+  updatedAt: c.updatedAt.toISOString(),
+});
+const publicCourier = (c: Courier) => ({
+  id: c.id, tenantId: c.tenantId, name: c.name, phone: c.phone,
+  active: c.active,
+  createdAt: c.createdAt.toISOString(),
+  updatedAt: c.updatedAt.toISOString(),
+});
+const publicDeliveryOrder = (v: DeliveryOrderView) => {
+  const d = v.deliveryOrder;
+  return {
+    id: d.id, tenantId: d.tenantId, orderId: d.orderId,
+    channelId: d.channelId, channelType: d.channelType,
+    externalId: d.externalId, customerId: d.customerId,
+    fulfillment: d.fulfillment, address: d.address,
+    neighborhood: d.neighborhood,
+    deliveryFeeCents: d.deliveryFeeCents,
+    channelFeePercent: d.channelFeePercent,
+    paymentChannel: d.paymentChannel, paymentMethod: d.paymentMethod,
+    status: d.status, courierId: d.courierId,
+    estimatedMinutes: d.estimatedMinutes, code: d.code,
+    sandbox: d.sandbox, note: d.note, cancelReason: d.cancelReason,
+    receivedAt: d.receivedAt.toISOString(),
+    acceptedAt: iso(d.acceptedAt), preparingAt: iso(d.preparingAt),
+    readyAt: iso(d.readyAt), dispatchedAt: iso(d.dispatchedAt),
+    deliveredAt: iso(d.deliveredAt), cancelledAt: iso(d.cancelledAt),
+    createdAt: d.createdAt.toISOString(),
+    updatedAt: d.updatedAt.toISOString(),
+    customer: v.customer ? publicCustomer(v.customer) : null,
+    courier: v.courier ? publicCourier(v.courier) : null,
+    order: publicOrderDetail(v.order),
+    // Total cobrado (inclui taxa de entrega como item): fechada usa o
+    // total gravado; aberta/cancelada, o subtotal dos itens ativos.
+    totalCents: v.order.order.status === "closed"
+      ? v.order.order.totalCents : v.order.itemsSubtotalCents,
+  };
+};
+const publicIngredient = (i: Ingredient) => ({
+  id: i.id, tenantId: i.tenantId, name: i.name, unit: i.unit,
+  costMillicentsPerUnit: i.costMillicentsPerUnit,
+  costCentsPerUnit: i.costMillicentsPerUnit / 1000,
+  stockQuantity: i.stockQuantity, minStockQuantity: i.minStockQuantity,
+  stockValueCents: Math.round(
+    i.stockQuantity * i.costMillicentsPerUnit / 1000),
+  lowStock: i.active && (i.stockQuantity < 0 ||
+    (i.minStockQuantity > 0 &&
+     i.stockQuantity <= i.minStockQuantity)),
+  active: i.active,
+  createdAt: i.createdAt.toISOString(),
+  updatedAt: i.updatedAt.toISOString(),
+});
+const publicStockMovement = (m: StockMovement) => ({
+  id: m.id, tenantId: m.tenantId, ingredientId: m.ingredientId,
+  type: m.type, quantity: m.quantity,
+  unitCostMillicents: m.unitCostMillicents,
+  totalCostCents: m.totalCostCents, reason: m.reason,
+  orderId: m.orderId, createdBy: m.createdBy,
+  createdAt: m.createdAt.toISOString(),
+});
+const publicFinancialEntry = (e: FinancialEntry) => ({
+  id: e.id, tenantId: e.tenantId, type: e.type, category: e.category,
+  description: e.description, amountCents: e.amountCents,
+  dueDate: e.dueDate, paidAt: e.paidAt,
+  paymentMethod: e.paymentMethod, origin: e.origin,
+  orderId: e.orderId, createdBy: e.createdBy,
+  status: e.paidAt ? "paid" : "open",
+  createdAt: e.createdAt.toISOString(),
+  updatedAt: e.updatedAt.toISOString(),
 });
 
 export function buildApp(store: Store, config: AppConfig): FastifyInstance {
@@ -749,7 +1083,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   }
   app.decorate("evaluateAlerts", evaluateBound);
   const ALERT_EVAL_PATH =
-    /^\/tenants\/[^/]+\/(orders|kds|tables|cameras|camera-zones|alert-rules|simulator)(\/|$)/;
+    /^\/tenants\/[^/]+\/(orders|kds|tables|cameras|camera-zones|alert-rules|simulator|ingredients|stock|delivery-orders)(\/|$)/;
   app.addHook("onSend", async (req, reply, payload) => {
     if (req.method !== "GET" && reply.statusCode < 300 &&
         ALERT_EVAL_PATH.test(req.url.split("?")[0] ?? "")) {
@@ -3068,9 +3402,10 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     },
   );
 
-  // Regras: GET devolve a lista completa dos 7 tipos (defaults se não
+  // Regras: GET devolve a lista completa dos 8 tipos (defaults se não
   // configurado). Para salao_cheio, thresholdMinutes é o percentual
-  // (1–100) de mesas com gente — ver src/alerts.ts.
+  // (1–100) de mesas com gente; em estoque_baixo não se aplica (o
+  // limiar é o estoque mínimo do insumo) — ver src/alerts.ts.
   app.get<{ Params: TenantParams }>(
     "/tenants/:tenantId/alert-rules", async (req) => {
       await requireMembership(req, req.params.tenantId);
@@ -3154,6 +3489,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         alertId: alert.id,
         tableId: alert.tableId ?? undefined,
         cameraId: alert.cameraId ?? undefined,
+        ingredientId: alert.ingredientId ?? undefined,
       });
       return { alert: publicAlert(alert) };
     },
@@ -3181,6 +3517,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         alertId: alert.id,
         tableId: alert.tableId ?? undefined,
         cameraId: alert.cameraId ?? undefined,
+        ingredientId: alert.ingredientId ?? undefined,
       });
       return { alert: publicAlert(alert) };
     },
@@ -3360,6 +3697,1134 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     await evaluateAlertsQuiet(tenant.id);
     return { ok: true, camera: publicCamera(camera) };
   });
+
+
+  // ---- Delivery, estoque/CMV e financeiro (migration 0009) ----
+  // Canais externos são SIMULADOS: webhook HMAC (segredo sandbox sem
+  // DELIVERY_WEBHOOK_SECRET) + simulador; nenhum iFood/99Food/
+  // WhatsApp real conectado. Papéis: canais/estoque-escrita/
+  // financeiro owner/manager; operação de delivery ORDER_STAFF
+  // (kitchen só KDS); leitura de estoque sem waiter.
+  const STOCK_READ: Role[] = ["owner", "manager", "cashier", "kitchen"];
+
+  function requireValidPhone(raw: string): string {
+    const phone = normalizePhone(raw);
+    if (!/^[0-9]{8,15}$/.test(phone))
+      throw badRequest("Telefone inválido (informe DDD + número)");
+    return phone;
+  }
+
+  /**
+   * Resolve itens vindos de canal: mapa externo da config ->
+   * productId informado -> nome igual (case-insensitive) no catálogo
+   * -> item avulso snapshot (productId null, praça kitchen, nome/preço
+   * como vieram; documentado no README). Preço do canal vence o do
+   * catálogo quando informado.
+   */
+  async function resolveChannelItems(
+    tenantId: string, channel: DeliveryChannel,
+    items: Array<{
+      externalId?: string; productId?: string; name?: string;
+      quantity: number; unitPriceCents?: number; note?: string | null;
+    }>,
+  ): Promise<OrderItemInput[]> {
+    const products = await store.listProducts(tenantId, {});
+    const inputs: OrderItemInput[] = [];
+    for (const line of items) {
+      const mappedId = line.externalId
+        ? channel.config.productMap?.[line.externalId] : undefined;
+      const product =
+        products.find((p) => p.id === (mappedId ?? line.productId)) ??
+        (line.name
+          ? products.find((p) =>
+              p.name.toLowerCase() === line.name!.trim().toLowerCase())
+          : undefined);
+      if (product) {
+        inputs.push({
+          productId: product.id, productName: product.name,
+          unitPriceCents: line.unitPriceCents ?? product.priceCents,
+          quantity: line.quantity, note: line.note ?? "",
+          station: product.station, source: "delivery",
+          ...(await resolveItemFiscal(tenantId, product)),
+        });
+      } else {
+        if (!line.name)
+          throw badRequest(
+            "Item de canal sem mapeamento precisa de name e " +
+            "unitPriceCents (item avulso)");
+        inputs.push({
+          productId: null, productName: line.name,
+          unitPriceCents: line.unitPriceCents ?? 0,
+          quantity: line.quantity, note: line.note ?? "",
+          station: "kitchen", source: "delivery",
+          ncm: null, cfop: null, csosn: null,
+        });
+      }
+    }
+    return inputs;
+  }
+
+  function withDeliveryFeeItem(
+    items: OrderItemInput[], deliveryFeeCents: number,
+  ): OrderItemInput[] {
+    if (deliveryFeeCents <= 0) return items;
+    return [...items, {
+      productId: null, productName: "Taxa de entrega",
+      unitPriceCents: deliveryFeeCents, quantity: 1, note: "",
+      station: "none" as const, source: "delivery" as const,
+      ncm: null, cfop: null, csosn: null,
+    }];
+  }
+
+  function emitDelivery(tenantId: string, view: DeliveryOrderView) {
+    events.emit("delivery.updated", tenantId, {
+      deliveryOrderId: view.deliveryOrder.id,
+      orderId: view.deliveryOrder.orderId,
+    });
+    events.emit("order.updated", tenantId, {
+      orderId: view.deliveryOrder.orderId,
+    });
+  }
+
+  // ---- Canais de delivery (owner/manager) ----
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/delivery/channels", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const channels = await store.listDeliveryChannels(
+        req.params.tenantId);
+      return { channels: channels.map(publicDeliveryChannel) };
+    },
+  );
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/delivery/channels", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = createChannelSchema.parse(req.body);
+      const channel = await store.createDeliveryChannel(
+        req.params.tenantId, {
+          type: body.type, enabled: body.enabled ?? true,
+          config: body.config ?? {}, secretRef: body.secretRef ?? null,
+        });
+      await store.audit(req.params.tenantId, user.id,
+        "delivery_channel.create",
+        { channelId: channel.id, type: channel.type });
+      return reply.status(201).send(
+        { channel: publicDeliveryChannel(channel) });
+    },
+  );
+  app.patch<{ Params: { tenantId: string; channelId: string } }>(
+    "/tenants/:tenantId/delivery/channels/:channelId", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.channelId, "Canal não encontrado");
+      const body = patchChannelSchema.parse(req.body);
+      // config informada SUBSTITUI a config inteira (não mescla).
+      const channel = await store.updateDeliveryChannel(
+        req.params.tenantId, req.params.channelId, body);
+      if (!channel) throw notFound("Canal não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "delivery_channel.update",
+        { channelId: channel.id, type: channel.type,
+          fields: Object.keys(body) });
+      return { channel: publicDeliveryChannel(channel) };
+    },
+  );
+  app.delete<{ Params: { tenantId: string; channelId: string } }>(
+    "/tenants/:tenantId/delivery/channels/:channelId",
+    async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.channelId, "Canal não encontrado");
+      const deleted = await store.deleteDeliveryChannel(
+        req.params.tenantId, req.params.channelId);
+      if (!deleted) throw notFound("Canal não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "delivery_channel.delete", { channelId: req.params.channelId });
+      return reply.status(204).send();
+    },
+  );
+
+  // ---- Entregadores e clientes ----
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/delivery/couriers", async (req) => {
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      const couriers = await store.listCouriers(req.params.tenantId);
+      return { couriers: couriers.map(publicCourier) };
+    },
+  );
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/delivery/couriers", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = createCourierSchema.parse(req.body);
+      const courier = await store.createCourier(req.params.tenantId, {
+        name: body.name,
+        phone: body.phone ? requireValidPhone(body.phone) : null,
+        active: body.active ?? true,
+      });
+      await store.audit(req.params.tenantId, user.id, "courier.create",
+        { courierId: courier.id, name: courier.name });
+      return reply.status(201).send({ courier: publicCourier(courier) });
+    },
+  );
+  app.patch<{ Params: { tenantId: string; courierId: string } }>(
+    "/tenants/:tenantId/delivery/couriers/:courierId", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.courierId, "Entregador não encontrado");
+      const body = patchCourierSchema.parse(req.body);
+      const courier = await store.updateCourier(
+        req.params.tenantId, req.params.courierId, {
+          ...body,
+          ...(body.phone !== undefined
+            ? { phone: body.phone ? requireValidPhone(body.phone) : null }
+            : {}),
+        });
+      if (!courier) throw notFound("Entregador não encontrado");
+      await store.audit(req.params.tenantId, user.id, "courier.update",
+        { courierId: courier.id, fields: Object.keys(body) });
+      return { courier: publicCourier(courier) };
+    },
+  );
+  app.delete<{ Params: { tenantId: string; courierId: string } }>(
+    "/tenants/:tenantId/delivery/couriers/:courierId",
+    async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.courierId, "Entregador não encontrado");
+      const deleted = await store.deleteCourier(
+        req.params.tenantId, req.params.courierId);
+      if (!deleted) throw notFound("Entregador não encontrado");
+      await store.audit(req.params.tenantId, user.id, "courier.delete",
+        { courierId: req.params.courierId });
+      return reply.status(204).send();
+    },
+  );
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/customers", async (req) => {
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      const query = listCustomersQuerySchema.parse(req.query);
+      const customers = await store.listCustomers(
+        req.params.tenantId, query.q);
+      return { customers: customers.map(publicCustomer) };
+    },
+  );
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/customers/:id", async (req) => {
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Cliente não encontrado");
+      const customer = await store.getCustomer(
+        req.params.tenantId, req.params.id);
+      if (!customer) throw notFound("Cliente não encontrado");
+      return { customer: publicCustomer(customer) };
+    },
+  );
+
+  // ---- Operação de pedidos de delivery ----
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/delivery-orders", async (req) => {
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      const query = listDeliveryOrdersQuerySchema.parse(req.query);
+      const statuses = query.status
+        ? query.status.split(",").map((s) => s.trim()).filter(Boolean)
+        : undefined;
+      if (statuses && statuses.some(
+          (s) => !DELIVERY_STATUSES.includes(s as DeliveryStatus)))
+        throw badRequest("status inválido para delivery-orders");
+      const views = await store.listDeliveryOrders(
+        req.params.tenantId, statuses as DeliveryStatus[] | undefined);
+      return { deliveryOrders: views.map(publicDeliveryOrder) };
+    },
+  );
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/delivery-orders/:id", async (req) => {
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Pedido de delivery não encontrado");
+      const view = await store.getDeliveryOrder(
+        req.params.tenantId, req.params.id);
+      if (!view) throw notFound("Pedido de delivery não encontrado");
+      return { deliveryOrder: publicDeliveryOrder(view) };
+    },
+  );
+
+  async function transitionDelivery(
+    req: FastifyRequest, tenantId: string, id: string,
+    to: DeliveryStatus, action: string, reason?: string | null,
+  ) {
+    const { user } = await requireRoles(req, tenantId, ORDER_STAFF);
+    requireUuidId(id, "Pedido de delivery não encontrado");
+    const view = await store.transitionDeliveryOrder(tenantId, id, {
+      to, reason: reason ?? null, at: nowFn(),
+    });
+    if (!view) throw notFound("Pedido de delivery não encontrado");
+    await store.audit(tenantId, user.id, action, {
+      deliveryOrderId: id, orderId: view.deliveryOrder.orderId,
+      status: view.deliveryOrder.status, reason: reason ?? null,
+    });
+    emitDelivery(tenantId, view);
+    if (view.order.order.status === "closed")
+      events.emit("order.closed", tenantId,
+        { orderId: view.deliveryOrder.orderId });
+    if (view.order.order.status === "cancelled")
+      events.emit("order.cancelled", tenantId,
+        { orderId: view.deliveryOrder.orderId });
+    return { deliveryOrder: publicDeliveryOrder(view) };
+  }
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/delivery-orders/:id/accept", async (req) =>
+      transitionDelivery(req, req.params.tenantId, req.params.id,
+        "accepted", "delivery.accept"),
+  );
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/delivery-orders/:id/reject", async (req) => {
+      const body = cancelDeliverySchema.parse(req.body ?? {});
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Pedido de delivery não encontrado");
+      const current = await store.getDeliveryOrder(
+        req.params.tenantId, req.params.id);
+      if (!current) throw notFound("Pedido de delivery não encontrado");
+      if (current.deliveryOrder.status !== "received")
+        throw conflict(
+          "Só pedido recebido pode ser recusado; use cancelar");
+      return transitionDelivery(req, req.params.tenantId, req.params.id,
+        "cancelled", "delivery.reject", body.reason ?? null);
+    },
+  );
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/delivery-orders/:id/advance", async (req) => {
+      const body = advanceDeliverySchema.parse(req.body ?? {});
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Pedido de delivery não encontrado");
+      const current = await store.getDeliveryOrder(
+        req.params.tenantId, req.params.id);
+      if (!current) throw notFound("Pedido de delivery não encontrado");
+      const to = body.to ?? nextDeliveryStatus(
+        current.deliveryOrder.status,
+        current.deliveryOrder.fulfillment);
+      if (!to)
+        throw conflict(
+          `Pedido ${current.deliveryOrder.status} não avança ` +
+          "(recebido exige aceitar; entregue/cancelado é terminal)",
+          { from: current.deliveryOrder.status });
+      return transitionDelivery(req, req.params.tenantId, req.params.id,
+        to, "delivery.advance");
+    },
+  );
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/delivery-orders/:id/cancel", async (req) => {
+      const body = cancelDeliverySchema.parse(req.body ?? {});
+      return transitionDelivery(req, req.params.tenantId, req.params.id,
+        "cancelled", "delivery.cancel", body.reason ?? null);
+    },
+  );
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/delivery-orders/:id/assign-courier",
+    async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Pedido de delivery não encontrado");
+      const body = assignCourierSchema.parse(req.body);
+      if (body.courierId) {
+        const courier = await store.getCourier(
+          req.params.tenantId, body.courierId);
+        if (!courier) throw notFound("Entregador não encontrado");
+        if (!courier.active) throw conflict("Entregador inativo");
+      }
+      const view = await store.assignDeliveryCourier(
+        req.params.tenantId, req.params.id, body.courierId);
+      if (!view) throw notFound("Pedido de delivery não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "delivery.assign_courier",
+        { deliveryOrderId: req.params.id, courierId: body.courierId });
+      emitDelivery(req.params.tenantId, view);
+      return { deliveryOrder: publicDeliveryOrder(view) };
+    },
+  );
+
+  // Simulador sandbox (owner/manager): injeta pedido de exemplo do
+  // canal, marcado sandbox, sem provedor real. Cria o canal se não
+  // existir (config padrão); canal desabilitado = 409.
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/simulator/delivery", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = simulatorDeliverySchema.parse(req.body);
+      let channel = await store.getDeliveryChannelByType(
+        req.params.tenantId, body.channelType);
+      if (!channel) {
+        channel = await store.createDeliveryChannel(req.params.tenantId, {
+          type: body.channelType, enabled: true,
+          config: {
+            autoAccept: false, estimatedMinutes: 45,
+            feePercent: body.channelType === "ifood" ? 12
+              : body.channelType === "99food" ? 10 : 0,
+          },
+          secretRef: null,
+        });
+      }
+      if (!channel.enabled)
+        throw conflict(
+          `Canal ${body.channelType} desabilitado; habilite em ` +
+          "delivery/channels para simular");
+      let itemLines = body.items;
+      if (!itemLines) {
+        const products = await store.listProducts(
+          req.params.tenantId, { active: true });
+        itemLines = products.length > 0
+          ? products.slice(0, 2).map((p, index) => ({
+              productId: p.id, quantity: index === 0 ? 1 : 2,
+            }))
+          : [
+              { name: "Pizza (simulado)", quantity: 1,
+                unitPriceCents: 4990 },
+              { name: "Refrigerante (simulado)", quantity: 2,
+                unitPriceCents: 800 },
+            ];
+      }
+      const deliveryFeeCents = body.deliveryFeeCents ?? 700;
+      const items = withDeliveryFeeItem(
+        await resolveChannelItems(req.params.tenantId, channel, itemLines),
+        deliveryFeeCents);
+      const trackingToken = newOpaqueToken(32);
+      const { view } = await store.createDeliveryOrder(
+        req.params.tenantId, {
+          channel,
+          externalId:
+            `sim-${body.channelType}-${randomBytes(6).toString("hex")}`,
+          customer: {
+            name: body.customerName ?? "Cliente Simulado",
+            phone: requireValidPhone(body.phone ?? "11999990000"),
+            address: {
+              street: "Rua Exemplo", number: "123",
+              neighborhood: body.neighborhood ?? "Centro",
+              city: "Cidade",
+            },
+          },
+          fulfillment: "delivery",
+          address: {
+            street: "Rua Exemplo", number: "123",
+            neighborhood: body.neighborhood ?? "Centro", city: "Cidade",
+          },
+          neighborhood: body.neighborhood ?? "Centro",
+          deliveryFeeCents,
+          paymentChannel: body.paymentChannel ?? "online",
+          paymentMethod: "card",
+          estimatedMinutes: channel.config.estimatedMinutes ?? 45,
+          sandbox: true, note: "Pedido simulado (sandbox)",
+          trackingTokenHash: hashOpaqueToken(trackingToken),
+          items, at: nowFn(),
+        });
+      await store.audit(req.params.tenantId, user.id,
+        "simulator.delivery",
+        { deliveryOrderId: view.deliveryOrder.id,
+          channelType: body.channelType });
+      emitDelivery(req.params.tenantId, view);
+      await evaluateAlertsQuiet(req.params.tenantId);
+      return reply.status(201).send({
+        deliveryOrder: publicDeliveryOrder(view), trackingToken,
+      });
+    },
+  );
+
+  // ---- Webhook de entrada dos canais (HMAC, idempotente) ----
+  // Sem DELIVERY_WEBHOOK_SECRET, vale o segredo sandbox documentado e
+  // o pedido nasce sandbox. Canal resolvido por merchantId da config
+  // ou tenantId+tipo; canal inexistente/desabilitado = 404 genérico.
+  app.post<{ Params: { channelType: string } }>(
+    "/webhooks/delivery/:channelType", async (req, reply) => {
+      const channelType = req.params.channelType;
+      if (!DELIVERY_CHANNEL_TYPES.includes(
+          channelType as DeliveryChannelType) ||
+          channelType === "proprio")
+        throw notFound();
+      const secret = config.deliveryWebhookSecret ??
+        SANDBOX_DELIVERY_WEBHOOK_SECRET;
+      const sandbox = !config.deliveryWebhookSecret;
+      const rawBody =
+        (req as FastifyRequest & { rawBody?: string }).rawBody ??
+        JSON.stringify(req.body ?? {});
+      const signature = req.headers["x-signature"];
+      if (!verifyWebhookSignature(
+          secret, rawBody,
+          Array.isArray(signature) ? signature[0] : signature))
+        throw unauthorized("Assinatura inválida");
+      const body = deliveryWebhookSchema.parse(req.body ?? {});
+      let channel: DeliveryChannel | null = null;
+      if (body.merchantId) {
+        channel = await store.findDeliveryChannelByMerchant(
+          channelType as DeliveryChannelType, body.merchantId);
+        if (channel && body.tenantId &&
+            channel.tenantId !== body.tenantId)
+          channel = null;
+      } else if (body.tenantId) {
+        channel = await store.getDeliveryChannelByType(
+          body.tenantId, channelType as DeliveryChannelType);
+        if (channel && !channel.enabled) channel = null;
+      }
+      if (!channel) throw notFound();
+      const tenant = await store.getTenant(channel.tenantId);
+      if (!tenant || tenant.status === "suspended") throw notFound();
+      const fulfillment = body.fulfillment ?? "delivery";
+      const address = body.address ?? body.customer.address ?? {};
+      const neighborhood = body.neighborhood ??
+        address.neighborhood ?? null;
+      const deliveryFeeCents = fulfillment === "pickup"
+        ? 0 : body.deliveryFeeCents ?? 0;
+      const items = withDeliveryFeeItem(
+        await resolveChannelItems(channel.tenantId, channel, body.items),
+        deliveryFeeCents);
+      const trackingToken = newOpaqueToken(32);
+      const { view, created } = await store.createDeliveryOrder(
+        channel.tenantId, {
+          channel, externalId: body.externalId,
+          customer: {
+            name: body.customer.name,
+            phone: requireValidPhone(body.customer.phone),
+            address: body.customer.address ?? address,
+          },
+          fulfillment, address, neighborhood, deliveryFeeCents,
+          paymentChannel: body.paymentChannel ?? "online",
+          paymentMethod: body.paymentMethod ?? null,
+          estimatedMinutes: body.estimatedMinutes ??
+            channel.config.estimatedMinutes ?? 45,
+          sandbox, note: body.note ?? "",
+          trackingTokenHash: hashOpaqueToken(trackingToken),
+          items, at: nowFn(),
+        });
+      await store.audit(channel.tenantId, null, "delivery.webhook", {
+        deliveryOrderId: view.deliveryOrder.id,
+        channelType, externalId: body.externalId, duplicate: !created,
+        sandbox,
+      });
+      if (created) {
+        emitDelivery(channel.tenantId, view);
+        await evaluateAlertsQuiet(channel.tenantId);
+      }
+      return reply.status(created ? 201 : 200).send({
+        ok: true, duplicate: !created,
+        deliveryOrderId: view.deliveryOrder.id,
+        orderId: view.deliveryOrder.orderId,
+        code: view.deliveryOrder.code,
+        status: view.deliveryOrder.status,
+      });
+    },
+  );
+
+  // ---- Delivery próprio: token público + link do cliente ----
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/delivery/public-token", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const channel = await store.getDeliveryChannelByType(
+        req.params.tenantId, "proprio");
+      return {
+        token: null, path: null,
+        exists: Boolean(channel?.publicTokenHash),
+      };
+    },
+  );
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/delivery/public-token", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const token = newOpaqueToken(32);
+      await store.setDeliveryPublicTokenHash(
+        req.params.tenantId, hashOpaqueToken(token));
+      await store.audit(req.params.tenantId, user.id,
+        "delivery.public_token_rotate");
+      return { token, path: `/delivery/${token}`, exists: true };
+    },
+  );
+
+  async function resolvePublicDelivery(token: string) {
+    if (token.length < 10 || token.length > 200) throw notFound();
+    const found = await store.findProprioChannelByPublicTokenHash(
+      hashOpaqueToken(token));
+    if (!found || found.tenant.status === "suspended") throw notFound();
+    return found;
+  }
+  const publicDeliveryConfig = (channel: DeliveryChannel) => ({
+    open: isDeliveryOpen(channel.config, channel.enabled, nowFn()),
+    enabled: channel.enabled,
+    minOrderCents: channel.config.minOrderCents ?? 0,
+    deliveryFees: channel.config.deliveryFees ?? [],
+    defaultFeeCents: channel.config.defaultFeeCents ?? null,
+    openingHours: channel.config.openingHours ?? [],
+    timezone: channel.config.timezone ?? "America/Sao_Paulo",
+    acceptsDelivery: channel.config.acceptsDelivery ?? true,
+    acceptsPickup: channel.config.acceptsPickup ?? true,
+    estimatedMinutes: channel.config.estimatedMinutes ?? 45,
+  });
+
+  app.get<{ Params: { token: string } }>(
+    "/public/delivery/:token", async (req) => {
+      checkPublicRate(req, req.params.token);
+      const { channel, tenant } = await resolvePublicDelivery(
+        req.params.token);
+      const [categories, products, storedSettings] = await Promise.all([
+        store.listCategories(tenant.id),
+        store.listProducts(tenant.id, { active: true }),
+        store.getTenantSettings(tenant.id),
+      ]);
+      const settings = storedSettings ??
+        tenantSettingsDefaults(tenant.id, tenant.name);
+      return {
+        tenant: { name: tenant.name },
+        settings: {
+          displayName: settings.displayName ?? tenant.name,
+          accentColor: settings.accentColor,
+          logoUrl: settings.logoUrl,
+        },
+        config: publicDeliveryConfig(channel),
+        categories: categories.filter((c) => c.active)
+          .map((c) => ({ id: c.id, name: c.name })),
+        products: products.map((p) => ({
+          id: p.id, categoryId: p.categoryId, name: p.name,
+          description: p.description, priceCents: p.priceCents,
+          station: p.station,
+        })),
+      };
+    },
+  );
+
+  app.post<{ Params: { token: string } }>(
+    "/public/delivery/:token/orders", async (req, reply) => {
+      checkPublicRate(req, req.params.token);
+      const { channel, tenant } = await resolvePublicDelivery(
+        req.params.token);
+      const body = publicDeliveryOrderSchema.parse(req.body);
+      const config = publicDeliveryConfig(channel);
+      if (!config.open)
+        throw conflict("Delivery fechado no momento");
+      const fulfillment = body.fulfillment ?? "delivery";
+      if (fulfillment === "delivery" && !config.acceptsDelivery)
+        throw conflict("Delivery não aceita entrega no momento");
+      if (fulfillment === "pickup" && !config.acceptsPickup)
+        throw conflict("Delivery não aceita retirada no momento");
+      const inputs: OrderItemInput[] = [];
+      for (const line of body.items) {
+        const product = await store.getProduct(tenant.id, line.productId);
+        if (!product || !product.active)
+          throw notFound("Produto não encontrado");
+        inputs.push({
+          productId: product.id, productName: product.name,
+          unitPriceCents: product.priceCents, quantity: line.quantity,
+          note: line.note ?? "", station: product.station,
+          source: "delivery",
+          ...(await resolveItemFiscal(tenant.id, product)),
+        });
+      }
+      const subtotalCents = inputs.reduce(
+        (sum, i) => sum + i.quantity * i.unitPriceCents, 0);
+      if (subtotalCents < config.minOrderCents)
+        throw badRequest("Pedido abaixo do valor mínimo", {
+          minOrderCents: config.minOrderCents, subtotalCents,
+        });
+      const address = body.address ?? {};
+      const neighborhood = address.neighborhood ?? null;
+      let deliveryFeeCents = 0;
+      if (fulfillment === "delivery") {
+        if (!neighborhood)
+          throw badRequest("Informe o bairro para entrega");
+        const fee = deliveryFeeForNeighborhood(channel.config, neighborhood);
+        if (fee === null)
+          throw badRequest("Bairro não atendido pelo delivery",
+            { neighborhood });
+        deliveryFeeCents = fee;
+      }
+      const trackingToken = newOpaqueToken(32);
+      const { view } = await store.createDeliveryOrder(tenant.id, {
+        channel, externalId: null,
+        customer: {
+          name: body.name, phone: requireValidPhone(body.phone), address,
+        },
+        fulfillment, address, neighborhood, deliveryFeeCents,
+        paymentChannel: "on_delivery",
+        paymentMethod: body.paymentMethod ?? "cash",
+        estimatedMinutes: config.estimatedMinutes,
+        sandbox: false, note: body.note ?? "",
+        trackingTokenHash: hashOpaqueToken(trackingToken),
+        items: withDeliveryFeeItem(inputs, deliveryFeeCents),
+        at: nowFn(),
+      });
+      await store.audit(tenant.id, null, "delivery.public_order", {
+        deliveryOrderId: view.deliveryOrder.id, fulfillment,
+        subtotalCents, deliveryFeeCents,
+      });
+      emitDelivery(tenant.id, view);
+      await evaluateAlertsQuiet(tenant.id);
+      return reply.status(201).send({
+        deliveryOrder: {
+          id: view.deliveryOrder.id, code: view.deliveryOrder.code,
+          status: view.deliveryOrder.status, fulfillment,
+          estimatedMinutes: view.deliveryOrder.estimatedMinutes,
+          subtotalCents, deliveryFeeCents,
+          totalCents: subtotalCents + deliveryFeeCents,
+        },
+        trackingToken,
+        trackingPath:
+          `/delivery/${req.params.token}/orders/${trackingToken}`,
+      });
+    },
+  );
+
+  app.get<{ Params: { token: string; trackingToken: string } }>(
+    "/public/delivery/:token/orders/:trackingToken", async (req) => {
+      checkPublicRate(req, req.params.token);
+      const { tenant } = await resolvePublicDelivery(req.params.token);
+      if (req.params.trackingToken.length < 10 ||
+          req.params.trackingToken.length > 200)
+        throw notFound();
+      const view = await store.findDeliveryOrderByTrackingHash(
+        tenant.id, hashOpaqueToken(req.params.trackingToken));
+      if (!view) throw notFound();
+      const d = view.deliveryOrder;
+      const items = view.order.items
+        .filter((i) => i.status !== "cancelled")
+        .map((i) => ({
+          name: i.productName, quantity: i.quantity,
+          unitPriceCents: i.unitPriceCents,
+        }));
+      return {
+        tenant: { name: tenant.name },
+        code: d.code, status: d.status, fulfillment: d.fulfillment,
+        channelType: d.channelType,
+        estimatedMinutes: d.estimatedMinutes,
+        receivedAt: d.receivedAt.toISOString(),
+        acceptedAt: iso(d.acceptedAt), preparingAt: iso(d.preparingAt),
+        readyAt: iso(d.readyAt), dispatchedAt: iso(d.dispatchedAt),
+        deliveredAt: iso(d.deliveredAt), cancelledAt: iso(d.cancelledAt),
+        items,
+        deliveryFeeCents: d.deliveryFeeCents,
+        totalCents: view.order.order.status === "closed"
+          ? view.order.order.totalCents
+          : view.order.itemsSubtotalCents,
+        courier: view.courier ? { name: view.courier.name } : null,
+      };
+    },
+  );
+
+  // ---- Estoque/CMV ----
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/ingredients", async (req) => {
+      await requireRoles(req, req.params.tenantId, STOCK_READ);
+      const ingredients = await store.listIngredients(req.params.tenantId);
+      return { ingredients: ingredients.map(publicIngredient) };
+    },
+  );
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/ingredients", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = createIngredientSchema.parse(req.body);
+      let ingredient = await store.createIngredient(req.params.tenantId, {
+        name: body.name, unit: body.unit,
+        costMillicentsPerUnit: body.costMillicentsPerUnit ?? 0,
+        minStockQuantity: body.minStockQuantity ?? 0,
+        active: body.active ?? true,
+      });
+      if (body.initialQuantity && body.initialQuantity > 0) {
+        const totalCostCents = body.initialTotalCostCents ?? Math.round(
+          body.initialQuantity *
+            (body.costMillicentsPerUnit ?? 0) / 1000);
+        const result = await store.createStockMovement(
+          req.params.tenantId, {
+            ingredientId: ingredient.id, type: "entrada",
+            quantity: body.initialQuantity, totalCostCents,
+            reason: "Estoque inicial", createdBy: user.id, at: nowFn(),
+          });
+        if (result) ingredient = result.ingredient;
+      }
+      await store.audit(req.params.tenantId, user.id, "ingredient.create",
+        { ingredientId: ingredient.id, name: ingredient.name });
+      return reply.status(201).send(
+        { ingredient: publicIngredient(ingredient) });
+    },
+  );
+  app.patch<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/ingredients/:id", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Insumo não encontrado");
+      const body = patchIngredientSchema.parse(req.body);
+      const ingredient = await store.updateIngredient(
+        req.params.tenantId, req.params.id, body);
+      if (!ingredient) throw notFound("Insumo não encontrado");
+      await store.audit(req.params.tenantId, user.id, "ingredient.update",
+        { ingredientId: ingredient.id, fields: Object.keys(body) });
+      return { ingredient: publicIngredient(ingredient) };
+    },
+  );
+  app.delete<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/ingredients/:id", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Insumo não encontrado");
+      const deleted = await store.deleteIngredient(
+        req.params.tenantId, req.params.id);
+      if (!deleted) throw notFound("Insumo não encontrado");
+      await store.audit(req.params.tenantId, user.id, "ingredient.delete",
+        { ingredientId: req.params.id });
+      return reply.status(204).send();
+    },
+  );
+
+  function recipeResponse(
+    product: Product, items: RecipeItemView[],
+  ) {
+    const cmvMillicents = items.reduce(
+      (sum, i) => sum + i.costMillicents, 0);
+    const cmvCents = Math.round(cmvMillicents / 1000);
+    return {
+      productId: product.id, productName: product.name,
+      priceCents: product.priceCents,
+      items: items.map((i) => ({
+        ingredientId: i.ingredientId,
+        ingredientName: i.ingredientName, unit: i.unit,
+        quantity: i.quantity,
+        costMillicentsPerUnit: i.costMillicentsPerUnit,
+        costMillicents: i.costMillicents,
+        costCents: Math.round(i.costMillicents / 1000),
+      })),
+      cmvMillicents, cmvCents,
+      cmvPercent: product.priceCents > 0
+        ? Math.round(cmvCents / product.priceCents * 10000) / 100
+        : null,
+    };
+  }
+  app.get<{ Params: { tenantId: string; productId: string } }>(
+    "/tenants/:tenantId/products/:productId/recipe", async (req) => {
+      await requireRoles(req, req.params.tenantId, STOCK_READ);
+      requireUuidId(req.params.productId, "Produto não encontrado");
+      const product = await store.getProduct(
+        req.params.tenantId, req.params.productId);
+      if (!product) throw notFound("Produto não encontrado");
+      const items = await store.getRecipe(
+        req.params.tenantId, req.params.productId);
+      return { recipe: recipeResponse(product, items) };
+    },
+  );
+  app.put<{ Params: { tenantId: string; productId: string } }>(
+    "/tenants/:tenantId/products/:productId/recipe", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.productId, "Produto não encontrado");
+      const body = putRecipeSchema.parse(req.body);
+      const seen = new Set<string>();
+      for (const item of body.items) {
+        if (seen.has(item.ingredientId))
+          throw badRequest("Insumo duplicado na ficha técnica");
+        seen.add(item.ingredientId);
+      }
+      const product = await store.getProduct(
+        req.params.tenantId, req.params.productId);
+      if (!product) throw notFound("Produto não encontrado");
+      const items = await store.replaceRecipe(
+        req.params.tenantId, req.params.productId, body.items);
+      if (!items) throw notFound("Produto não encontrado");
+      await store.audit(req.params.tenantId, user.id, "recipe.update",
+        { productId: product.id, itemCount: items.length });
+      return { recipe: recipeResponse(product, items) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/ingredients/:id/entries", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Insumo não encontrado");
+      const body = stockEntrySchema.parse(req.body);
+      const result = await store.createStockMovement(
+        req.params.tenantId, {
+          ingredientId: req.params.id, type: "entrada",
+          quantity: body.quantity, totalCostCents: body.totalCostCents,
+          reason: body.reason ?? "Entrada de mercadoria",
+          createdBy: user.id, at: nowFn(),
+        });
+      if (!result) throw notFound("Insumo não encontrado");
+      await store.audit(req.params.tenantId, user.id, "stock.entry", {
+        ingredientId: req.params.id, quantity: body.quantity,
+        totalCostCents: body.totalCostCents,
+        costMillicentsPerUnit: result.ingredient.costMillicentsPerUnit,
+      });
+      events.emit("stock.updated", req.params.tenantId,
+        { ingredientId: req.params.id });
+      return reply.status(201).send({
+        ingredient: publicIngredient(result.ingredient),
+        movement: publicStockMovement(result.movement),
+      });
+    },
+  );
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/ingredients/:id/movements", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Insumo não encontrado");
+      const body = stockMovementSchema.parse(req.body);
+      if (body.type === "perda" && body.quantity < 0)
+        throw badRequest("Perda exige quantity positiva");
+      const result = await store.createStockMovement(
+        req.params.tenantId, {
+          ingredientId: req.params.id, type: body.type,
+          quantity: body.quantity, reason: body.reason,
+          createdBy: user.id, at: nowFn(),
+        });
+      if (!result) throw notFound("Insumo não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        body.type === "perda" ? "stock.loss" : "stock.adjust", {
+          ingredientId: req.params.id, quantity: body.quantity,
+          reason: body.reason,
+        });
+      events.emit("stock.updated", req.params.tenantId,
+        { ingredientId: req.params.id });
+      return reply.status(201).send({
+        ingredient: publicIngredient(result.ingredient),
+        movement: publicStockMovement(result.movement),
+      });
+    },
+  );
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/stock/movements", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const query = listStockMovementsQuerySchema.parse(req.query);
+      const parseInstant = (value?: string) => {
+        if (!value) return undefined;
+        const date = new Date(value);
+        if (Number.isNaN(date.getTime()))
+          throw badRequest("Data inválida em from/to");
+        return date;
+      };
+      const movements = await store.listStockMovements(
+        req.params.tenantId, {
+          ingredientId: query.ingredientId, type: query.type,
+          from: parseInstant(query.from), to: parseInstant(query.to),
+        });
+      return { movements: movements.map(publicStockMovement) };
+    },
+  );
+
+  // ---- Financeiro (owner/manager) ----
+  function parseFinancePeriod(query: {
+    from?: string; to?: string; tz?: string;
+  }): FinancePeriod {
+    const tz = query.tz ?? "America/Sao_Paulo";
+    const to = query.to ?? zonedDateStr(nowFn(), tz);
+    const from = query.from ?? addDaysToDateStr(to, -29);
+    if (from > to)
+      throw badRequest("Período inválido: from depois de to");
+    const days = (Date.parse(to) - Date.parse(from)) / 86_400_000 + 1;
+    if (days > 366)
+      throw badRequest("Período máximo de 366 dias");
+    return financePeriod(from, to, tz);
+  }
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/finance/entries", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const query = listFinancialEntriesQuerySchema.parse(req.query);
+      const entries = await store.listFinancialEntries(
+        req.params.tenantId, query);
+      return { entries: entries.map(publicFinancialEntry) };
+    },
+  );
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/finance/entries", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = createFinancialEntrySchema.parse(req.body);
+      if (body.orderId)
+        await requireOrderInTenant(req.params.tenantId, body.orderId);
+      const entry = await store.createFinancialEntry(req.params.tenantId, {
+        type: body.type, category: body.category,
+        description: body.description ?? "",
+        amountCents: body.amountCents, dueDate: body.dueDate,
+        paidAt: body.paidAt ?? null,
+        paymentMethod: body.paymentMethod ?? null,
+        origin: body.origin ?? "manual",
+        orderId: body.orderId ?? null, createdBy: user.id,
+      });
+      await store.audit(req.params.tenantId, user.id,
+        "financial_entry.create",
+        { entryId: entry.id, type: entry.type,
+          amountCents: entry.amountCents, origin: entry.origin });
+      return reply.status(201).send(
+        { entry: publicFinancialEntry(entry) });
+    },
+  );
+  app.patch<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/finance/entries/:id", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Lançamento não encontrado");
+      const body = patchFinancialEntrySchema.parse(req.body);
+      if (body.orderId)
+        await requireOrderInTenant(req.params.tenantId, body.orderId);
+      const entry = await store.updateFinancialEntry(
+        req.params.tenantId, req.params.id, body);
+      if (!entry) throw notFound("Lançamento não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "financial_entry.update",
+        { entryId: entry.id, fields: Object.keys(body) });
+      return { entry: publicFinancialEntry(entry) };
+    },
+  );
+  app.delete<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/finance/entries/:id", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Lançamento não encontrado");
+      const deleted = await store.deleteFinancialEntry(
+        req.params.tenantId, req.params.id);
+      if (!deleted) throw notFound("Lançamento não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "financial_entry.delete", { entryId: req.params.id });
+      return reply.status(204).send();
+    },
+  );
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/finance/accounts", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const query = financePeriodQuerySchema.parse(req.query);
+      const tz = query.tz ?? "America/Sao_Paulo";
+      const today = zonedDateStr(nowFn(), tz);
+      const open = await store.listFinancialEntries(
+        req.params.tenantId, { status: "open" });
+      const accounts = computeAccounts(open, today);
+      const serialize = (side: typeof accounts.payable) => ({
+        ...side,
+        entries: side.entries.map((e) => ({
+          ...publicFinancialEntry(e), overdue: e.dueDate < today,
+        })),
+      });
+      return {
+        today,
+        payable: serialize(accounts.payable),
+        receivable: serialize(accounts.receivable),
+      };
+    },
+  );
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/finance/dre", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const period = parseFinancePeriod(
+        financePeriodQuerySchema.parse(req.query));
+      const [sales, entries, movements] = await Promise.all([
+        store.listClosedOrderSales(
+          req.params.tenantId, period.fromUtc, period.toUtc),
+        store.listFinancialEntries(req.params.tenantId,
+          { from: period.from, to: period.to }),
+        store.listStockMovements(req.params.tenantId,
+          { from: period.fromUtc, to: period.toUtc }),
+      ]);
+      return computeDre(sales, entries, movements, period);
+    },
+  );
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/finance/cash-flow", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const period = parseFinancePeriod(
+        financePeriodQuerySchema.parse(req.query));
+      const [sales, entries] = await Promise.all([
+        store.listClosedOrderSales(
+          req.params.tenantId, period.fromUtc, period.toUtc),
+        store.listFinancialEntries(req.params.tenantId,
+          { status: "paid" }),
+      ]);
+      return computeCashFlow(sales, entries, period);
+    },
+  );
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/finance/sales-by-channel", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const period = parseFinancePeriod(
+        financePeriodQuerySchema.parse(req.query));
+      const sales = await store.listClosedOrderSales(
+        req.params.tenantId, period.fromUtc, period.toUtc);
+      const channels = computeSalesByChannel(sales);
+      return {
+        period: { from: period.from, to: period.to, tz: period.tz },
+        channels,
+        totalGrossCents: channels.reduce(
+          (sum, c) => sum + c.grossCents, 0),
+        totalEstimatedFeeCents: channels.reduce(
+          (sum, c) => sum + c.estimatedFeeCents, 0),
+        totalNetCents: channels.reduce((sum, c) => sum + c.netCents, 0),
+      };
+    },
+  );
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/finance/export.csv", async (req, reply) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const period = parseFinancePeriod(
+        financePeriodQuerySchema.parse(req.query));
+      const [sales, entries] = await Promise.all([
+        store.listClosedOrderSales(
+          req.params.tenantId, period.fromUtc, period.toUtc),
+        store.listFinancialEntries(req.params.tenantId,
+          { from: period.from, to: period.to }),
+      ]);
+      const csv = "\uFEFF" + buildFinanceCsv(sales, entries, period);
+      return reply
+        .header("content-type", "text/csv; charset=utf-8")
+        .header("content-disposition",
+          `attachment; filename="financeiro-${period.from}-a-` +
+          `${period.to}.csv"`)
+        .send(csv);
+    },
+  );
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/stock/cmv", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const period = parseFinancePeriod(
+        financePeriodQuerySchema.parse(req.query));
+      const [movements, ingredients, sales] = await Promise.all([
+        store.listStockMovements(req.params.tenantId,
+          { from: period.fromUtc, to: period.toUtc }),
+        store.listIngredients(req.params.tenantId),
+        store.listClosedOrderSales(
+          req.params.tenantId, period.fromUtc, period.toUtc),
+      ]);
+      const nameById = new Map(ingredients.map((i) => [i.id, i]));
+      const byIngredientMap = new Map<string, {
+        ingredientId: string; ingredientName: string; unit: string;
+        quantity: number; cmvCents: number; lossCents: number;
+      }>();
+      let cmvCents = 0;
+      let lossCents = 0;
+      for (const movement of movements) {
+        if (movement.type !== "saida" && movement.type !== "perda")
+          continue;
+        const ingredient = nameById.get(movement.ingredientId);
+        const row = byIngredientMap.get(movement.ingredientId) ?? {
+          ingredientId: movement.ingredientId,
+          ingredientName: ingredient?.name ?? "(excluído)",
+          unit: ingredient?.unit ?? "",
+          quantity: 0, cmvCents: 0, lossCents: 0,
+        };
+        if (movement.type === "saida") {
+          row.quantity += movement.quantity;
+          row.cmvCents += movement.totalCostCents;
+          cmvCents += movement.totalCostCents;
+        } else {
+          row.lossCents += movement.totalCostCents;
+          lossCents += movement.totalCostCents;
+        }
+        byIngredientMap.set(movement.ingredientId, row);
+      }
+      const grossRevenueCents = sales.reduce(
+        (sum, s) => sum + s.order.totalCents, 0);
+      return {
+        period: { from: period.from, to: period.to, tz: period.tz },
+        cmvCents, lossCents, grossRevenueCents,
+        cmvPercentOfSales: grossRevenueCents > 0
+          ? Math.round(cmvCents / grossRevenueCents * 10000) / 100
+          : null,
+        byIngredient: [...byIngredientMap.values()]
+          .sort((a, b) => b.cmvCents - a.cmvCents),
+      };
+    },
+  );
+
 
   return app;
 }

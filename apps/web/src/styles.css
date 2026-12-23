@@ -6034,3 +6034,688 @@ fieldset {
     box-shadow: 0 0 0 3px var(--danger-soft), var(--shadow-sm);
   }
 }
+
+/* ---------- Fase 6: delivery, estoque e financeiro ---------- */
+
+/* Alvos de toque das telas novas sempre ≥44px. */
+.tabs {
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.tabs::-webkit-scrollbar {
+  display: none;
+}
+
+.tab {
+  min-height: 44px;
+}
+
+.segmented button {
+  min-height: 44px;
+}
+
+.chip {
+  min-height: 44px;
+}
+
+/* Selos de canal: cor própria por canal, legível nos dois temas. */
+.badge-channel {
+  font-weight: 850;
+  border: 1.5px solid transparent;
+}
+
+.badge-channel-ifood {
+  background: #fbe4e4;
+  color: #b01e24;
+  border-color: #f0b9bb;
+}
+
+.badge-channel-99food {
+  background: #fdf3d7;
+  color: #8a6200;
+  border-color: #ecd28a;
+}
+
+.badge-channel-whatsapp {
+  background: #dcf2e3;
+  color: #116b3a;
+  border-color: #a9dcbc;
+}
+
+.badge-channel-proprio {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-color: var(--accent-ring);
+}
+
+[data-theme="dark"] .badge-channel-ifood {
+  background: #3d1d1f;
+  color: #f5a3a8;
+  border-color: #6e3438;
+}
+
+[data-theme="dark"] .badge-channel-99food {
+  background: #38300f;
+  color: #f0d27a;
+  border-color: #665a24;
+}
+
+[data-theme="dark"] .badge-channel-whatsapp {
+  background: #173324;
+  color: #7fd6a4;
+  border-color: #2c5c40;
+}
+
+/* Kanban de delivery: 6 colunas com rolagem horizontal no desktop
+   estreito e empilhadas no mobile (como o KDS). */
+.delivery-board {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(248px, 1fr));
+  gap: 14px;
+  align-items: start;
+  overflow-x: auto;
+  padding-bottom: 10px;
+  scrollbar-width: thin;
+}
+
+.delivery-column {
+  min-height: 220px;
+}
+
+.delivery-column-received .kds-column-title::before {
+  background: var(--status-waiting);
+}
+
+.delivery-column-accepted .kds-column-title::before {
+  background: var(--status-reserved);
+}
+
+.delivery-column-preparing .kds-column-title::before {
+  background: var(--info);
+}
+
+.delivery-column-ready .kds-column-title::before {
+  background: var(--success);
+}
+
+.delivery-column-dispatched .kds-column-title::before {
+  background: var(--status-cleaning);
+}
+
+.delivery-column-delivered .kds-column-title::before {
+  background: var(--faint);
+}
+
+.delivery-column-received .delivery-card {
+  border-left-color: var(--status-waiting);
+}
+
+.delivery-column-accepted .delivery-card {
+  border-left-color: var(--status-reserved);
+}
+
+.delivery-column-preparing .delivery-card {
+  border-left-color: var(--info);
+}
+
+.delivery-column-ready .delivery-card {
+  border-left-color: var(--success);
+}
+
+.delivery-column-dispatched .delivery-card {
+  border-left-color: var(--status-cleaning);
+}
+
+.delivery-column-delivered .delivery-card {
+  border-left-color: var(--border-strong);
+  opacity: 0.82;
+}
+
+.delivery-card-warn {
+  border-color: var(--warning);
+  background: linear-gradient(160deg, var(--warning-soft), var(--surface) 75%);
+}
+
+.delivery-card-warn .kds-elapsed {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.delivery-card-late {
+  border-color: var(--danger);
+  background: linear-gradient(160deg, var(--danger-soft), var(--surface) 75%);
+  animation: bill-pulse 1.9s ease-in-out infinite;
+}
+
+.delivery-card-late .kds-elapsed {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.delivery-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.delivery-card-head .kds-elapsed {
+  margin-left: auto;
+}
+
+.delivery-customer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 1.05rem;
+}
+
+.delivery-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.delivery-line .icon {
+  flex: none;
+  margin-top: 2px;
+}
+
+.delivery-items {
+  list-style: none;
+  margin: 0;
+  padding: 9px 0;
+  border-top: 1.5px dashed var(--border);
+  border-bottom: 1.5px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 0.95rem;
+}
+
+.delivery-items li {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.delivery-item-note {
+  color: var(--warning);
+  font-weight: 650;
+}
+
+.delivery-totals {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.92rem;
+}
+
+.delivery-totals > div {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--muted);
+}
+
+.delivery-totals dt,
+.delivery-totals dd {
+  margin: 0;
+}
+
+.delivery-totals .delivery-total-strong {
+  color: var(--text);
+  font-weight: 850;
+  font-size: 1.02rem;
+}
+
+.delivery-courier-field select {
+  min-height: 48px;
+}
+
+.delivery-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.delivery-main-action {
+  flex: 1;
+  min-height: 52px;
+  font-size: 1rem;
+  padding: 0 14px;
+}
+
+.delivery-icon-action {
+  width: 48px;
+  height: 48px;
+  flex: none;
+}
+
+.delivery-icon-action:hover {
+  transform: none;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.delivery-cancel {
+  min-height: 44px;
+  color: var(--danger);
+}
+
+.delivery-cancel:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger-strong);
+}
+
+.delivery-channels {
+  display: flex;
+  flex-direction: column;
+  gap: var(--gap);
+}
+
+.delivery-subhead {
+  font-size: 1rem;
+  margin-bottom: 4px;
+}
+
+.neighborhood-fees {
+  list-style: none;
+  margin: 12px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.neighborhood-fee-row {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.neighborhood-fee-value {
+  width: 150px;
+  flex: none;
+}
+
+.delivery-sim-button {
+  min-height: 52px;
+  flex: 1;
+}
+
+.delivery-customer-stats {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+/* Delivery público */
+.public-delivery-facts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.public-delivery-facts .badge {
+  min-height: 32px;
+  font-size: 0.82rem;
+}
+
+.public-closed {
+  display: flex;
+  gap: 9px;
+  align-items: flex-start;
+  padding: 13px 15px;
+  border-radius: var(--radius-lg);
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-weight: 700;
+}
+
+.public-closed .icon {
+  flex: none;
+  margin-top: 2px;
+}
+
+.public-tracking {
+  align-items: stretch;
+  text-align: left;
+}
+
+.public-tracking .success-check,
+.public-tracking .state-illustration {
+  align-self: center;
+}
+
+.public-tracking h2 {
+  text-align: center;
+}
+
+.public-tracking > .muted {
+  text-align: center;
+}
+
+.tracking-steps {
+  list-style: none;
+  margin: 6px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.tracking-step {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 4px;
+  color: var(--faint);
+  font-weight: 650;
+  position: relative;
+}
+
+.tracking-step:not(:last-child)::before {
+  content: "";
+  position: absolute;
+  left: 16px;
+  top: 40px;
+  bottom: -8px;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--border);
+}
+
+.tracking-step-done:not(:last-child)::before {
+  background: var(--accent);
+}
+
+.tracking-dot {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 50%;
+  border: 2.5px solid var(--border-strong);
+  background: var(--surface);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-ink);
+  z-index: 1;
+}
+
+.tracking-step-done {
+  color: var(--muted);
+}
+
+.tracking-step-done .tracking-dot {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+
+.tracking-step-current {
+  color: var(--text);
+  font-weight: 850;
+}
+
+.tracking-step-current .tracking-dot {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 5px var(--accent-ring);
+  animation: live-pulse 2s ease-in-out infinite;
+}
+
+/* Estoque */
+.stock-range {
+  margin-top: 8px;
+  align-self: flex-start;
+}
+
+.stock-range button {
+  min-height: 44px;
+  padding: 0 14px;
+}
+
+.stock-table td {
+  vertical-align: middle;
+}
+
+.stock-row-low {
+  background: linear-gradient(90deg, var(--warning-soft), transparent 55%);
+}
+
+.badge-stock-low {
+  background: var(--warning-soft);
+  color: var(--warning);
+  margin-left: 7px;
+}
+
+.badge-stock-zero {
+  background: var(--danger-soft);
+  color: var(--danger-strong);
+  margin-left: 7px;
+}
+
+[data-theme="dark"] .badge-stock-zero {
+  color: var(--danger);
+}
+
+.stock-row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.stock-action {
+  min-height: 44px;
+}
+
+.stock-icon-action {
+  width: 44px;
+  height: 44px;
+  flex: none;
+}
+
+.stock-icon-action:hover {
+  transform: none;
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+.recipe-lines {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.recipe-line {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 12px;
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--surface-2);
+}
+
+.recipe-qty {
+  width: 130px;
+  flex: none;
+}
+
+.recipe-line-unit {
+  color: var(--muted);
+  font-weight: 750;
+  padding-bottom: 13px;
+  min-width: 26px;
+}
+
+.recipe-line-cost {
+  padding-bottom: 11px;
+  min-width: 84px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.recipe-totals {
+  max-width: 460px;
+}
+
+.movement-icon {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-2);
+  color: var(--muted);
+}
+
+.movement-icon-in {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.movement-icon-loss {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.movement-icon-adjustment {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.movement-qty {
+  flex: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.movement-qty-in {
+  color: var(--success);
+}
+
+.movement-qty-loss,
+.movement-qty-out,
+.movement-qty-sale {
+  color: var(--danger);
+}
+
+/* Financeiro */
+.financial-positive {
+  color: var(--success);
+}
+
+.financial-negative {
+  color: var(--danger);
+}
+
+.financial-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+
+.financial-legend-in,
+.financial-legend-out {
+  width: 14px;
+  height: 14px;
+  border-radius: 4px;
+  display: inline-block;
+}
+
+.financial-legend-in {
+  background: var(--accent);
+}
+
+.financial-legend-out {
+  background: var(--danger);
+  opacity: 0.75;
+  margin-left: 8px;
+}
+
+.cashflow-column {
+  gap: 3px;
+  justify-content: center;
+  align-items: flex-end;
+}
+
+.cashflow-bars .chart-bar {
+  flex: 1;
+  max-width: 22px;
+}
+
+.cashflow-bar-out {
+  background: linear-gradient(to top, var(--danger), var(--danger-strong));
+  opacity: 0.72;
+}
+
+.dre-list .dre-out dt {
+  color: var(--muted);
+  padding-left: 14px;
+}
+
+.financial-row-overdue {
+  background: linear-gradient(90deg, var(--danger-soft), transparent 60%);
+}
+
+.financial-pay {
+  min-height: 44px;
+  flex: none;
+}
+
+/* Responsivo das telas novas */
+@media (max-width: 900px) {
+  .delivery-board {
+    grid-template-columns: 1fr;
+    overflow-x: visible;
+  }
+
+  .delivery-column {
+    min-height: 0;
+  }
+
+  .neighborhood-fee-value {
+    width: 130px;
+  }
+
+  .recipe-line .field-grow {
+    flex-basis: 100%;
+  }
+
+  .recipe-line-cost {
+    margin-left: auto;
+  }
+
+  .stock-row-actions {
+    justify-content: flex-start;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .delivery-card-late,
+  .tracking-step-current .tracking-dot {
+    animation: none;
+  }
+
+  .delivery-card-late {
+    box-shadow: 0 0 0 3px var(--danger-soft), var(--shadow-sm);
+  }
+}

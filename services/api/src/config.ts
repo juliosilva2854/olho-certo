@@ -6,6 +6,8 @@ export interface ServerConfig {
   allowMemoryStore: boolean;
   corsOrigins: string[];
   pixWebhookSecret?: string;
+  /** Segredo HMAC do webhook de delivery (env DELIVERY_WEBHOOK_SECRET). */
+  deliveryWebhookSecret?: string;
   /** E-mails promovidos a admin da plataforma (fase 5). */
   platformAdminEmails: string[];
   /** Base do web p/ links de e-mail (recuperação de senha). */
@@ -35,6 +37,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     // Segredo HMAC do webhook Pix; sem ele, só o provedor simulado
     // aceita webhook (com o segredo sandbox documentado).
     pixWebhookSecret: env.PIX_WEBHOOK_SECRET || undefined,
+    // Sem ele, o webhook de delivery aceita o segredo sandbox
+    // documentado e marca o pedido como sandbox (fase 6 simulada).
+    deliveryWebhookSecret: env.DELIVERY_WEBHOOK_SECRET || undefined,
     // Bootstrap do admin da plataforma: lista separada por vírgula,
     // case-insensitive, aplicada no cadastro e no login (promove
     // platform_role='admin'). Não há endpoint público p/ virar admin;

@@ -186,7 +186,7 @@ export type ItemStatus =
 export const ITEM_STATUSES: ItemStatus[] = [
   "pending", "preparing", "ready", "delivered", "cancelled",
 ];
-export type ItemSource = "staff" | "qr";
+export type ItemSource = "staff" | "qr" | "delivery";
 
 export type PaymentMethod = "cash" | "pix" | "card" | "other";
 export const PAYMENT_METHODS: PaymentMethod[] = [
@@ -286,7 +286,8 @@ export interface OrderDetailView extends OrderView {
 }
 
 export interface OrderItemInput {
-  productId: string;
+  /** null = item avulso (taxa de entrega, item de canal sem mapeamento). */
+  productId: string | null;
   productName: string;
   unitPriceCents: number;
   quantity: number;
@@ -811,11 +812,11 @@ export interface OccupancyState {
 export type AlertType =
   | "mesa_vaga" | "esperando_atendimento" | "esperando_pedido"
   | "mesa_ociosa" | "conta_pedida_sem_pagamento" | "camera_offline"
-  | "salao_cheio";
+  | "salao_cheio" | "estoque_baixo";
 export const ALERT_TYPES: AlertType[] = [
   "mesa_vaga", "esperando_atendimento", "esperando_pedido",
   "mesa_ociosa", "conta_pedida_sem_pagamento", "camera_offline",
-  "salao_cheio",
+  "salao_cheio", "estoque_baixo",
 ];
 export type AlertSeverity = "info" | "warning" | "critical";
 export const ALERT_SEVERITIES: AlertSeverity[] = [
@@ -845,6 +846,8 @@ export interface TenantAlert {
   type: AlertType;
   tableId: string | null;
   cameraId: string | null;
+  /** Alvo do alerta estoque_baixo (migration 0009). */
+  ingredientId: string | null;
   status: AlertStatus;
   severity: AlertSeverity;
   message: string;
@@ -860,6 +863,7 @@ export interface TenantAlertInput {
   type: AlertType;
   tableId: string | null;
   cameraId: string | null;
+  ingredientId?: string | null;
   severity: AlertSeverity;
   message: string;
   at: Date;
@@ -874,6 +878,332 @@ export interface TenantAlertPatch {
   acknowledgedAt?: Date | null;
   silencedUntil?: Date | null;
 }
+
+// ---- Delivery, estoque/CMV e financeiro (migration 0009, fase 6) ----
+//
+// Canais externos (ifood/99food/whatsapp) são ADAPTADORES SIMULADOS:
+// webhook HMAC + simulador exercitam o fluxo, nenhum provedor real
+// está conectado. O delivery próprio é o link público do tenant
+// (token guardado só como hash, como o QR da mesa).
+
+export type DeliveryChannelType =
+  | "ifood" | "99food" | "whatsapp" | "proprio";
+export const DELIVERY_CHANNEL_TYPES: DeliveryChannelType[] = [
+  "ifood", "99food", "whatsapp", "proprio",
+];
+
+export interface DeliveryFeeZone {
+  neighborhood: string;
+  feeCents: number;
+}
+export interface OpeningHour {
+  /** 0 = domingo ... 6 = sábado (Date.getDay). */
+  weekday: number;
+  /** "HH:MM" no fuso do canal; close <= open = vira a madrugada. */
+  open: string;
+  close: string;
+}
+
+/**
+ * Config do canal (JSON sem segredo; zod estrito na rota rejeita
+ * chave desconhecida — segredo só via secretRef). Todos os campos
+ * opcionais; defaults documentados no README da API.
+ */
+export interface DeliveryChannelConfig {
+  /** Aceite automático: pedido nasce 'accepted' em vez de 'received'. */
+  autoAccept?: boolean;
+  /** Tempo estimado padrão (min) quando o pedido não informa. */
+  estimatedMinutes?: number;
+  /** Comissão do canal (%) p/ vendas por canal/DRE (snapshot no pedido). */
+  feePercent?: number;
+  /** Id da loja no canal (roteia o webhook quando informado). */
+  merchantId?: string;
+  /** Mapa id externo do item no canal -> productId do catálogo. */
+  productMap?: Record<string, string>;
+  // Delivery próprio:
+  minOrderCents?: number;
+  deliveryFees?: DeliveryFeeZone[];
+  /** Taxa p/ bairro fora da lista; null/ausente = bairro não atendido. */
+  defaultFeeCents?: number | null;
+  /** Ausente/vazio = sem restrição de horário (aberto se enabled). */
+  openingHours?: OpeningHour[];
+  /** Fuso p/ horário de funcionamento. Padrão America/Sao_Paulo. */
+  timezone?: string;
+  acceptsDelivery?: boolean;
+  acceptsPickup?: boolean;
+}
+
+export interface DeliveryChannel {
+  id: string;
+  tenantId: string;
+  type: DeliveryChannelType;
+  enabled: boolean;
+  config: DeliveryChannelConfig;
+  /** Só a referência do segredo (cofre/env), nunca o segredo em claro. */
+  secretRef: string | null;
+  /** Hash do token público (só canal 'proprio'; interno). */
+  publicTokenHash?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface DeliveryChannelInput {
+  type: DeliveryChannelType;
+  enabled: boolean;
+  config: DeliveryChannelConfig;
+  secretRef: string | null;
+}
+export type DeliveryChannelPatch = Partial<
+  Omit<DeliveryChannelInput, "type">>;
+
+export interface CustomerAddress {
+  street?: string;
+  number?: string;
+  complement?: string;
+  neighborhood?: string;
+  city?: string;
+  reference?: string;
+}
+
+export interface Customer {
+  id: string;
+  tenantId: string;
+  name: string;
+  /** Só dígitos; único por tenant. */
+  phone: string;
+  address: CustomerAddress;
+  /** Derivados dos delivery_orders (não cancelados) na leitura. */
+  ordersCount: number;
+  /** Soma do total das comandas de delivery fechadas do cliente. */
+  totalSpentCents: number;
+  lastOrderAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export interface Courier {
+  id: string;
+  tenantId: string;
+  name: string;
+  phone: string | null;
+  active: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface CourierInput {
+  name: string;
+  phone: string | null;
+  active: boolean;
+}
+export type CourierPatch = Partial<CourierInput>;
+
+export type DeliveryStatus =
+  | "received" | "accepted" | "preparing" | "ready"
+  | "dispatched" | "delivered" | "cancelled";
+export const DELIVERY_STATUSES: DeliveryStatus[] = [
+  "received", "accepted", "preparing", "ready",
+  "dispatched", "delivered", "cancelled",
+];
+export type DeliveryFulfillment = "delivery" | "pickup";
+/** online = pago no canal; on_delivery = pagar na entrega/retirada. */
+export type DeliveryPaymentChannel = "online" | "on_delivery";
+
+export interface DeliveryOrder {
+  id: string;
+  tenantId: string;
+  orderId: string;
+  channelId: string;
+  channelType: DeliveryChannelType;
+  externalId: string | null;
+  customerId: string | null;
+  fulfillment: DeliveryFulfillment;
+  /** Snapshot do endereço deste pedido. */
+  address: CustomerAddress;
+  neighborhood: string | null;
+  deliveryFeeCents: number;
+  /** Snapshot da comissão do canal (%) na criação. */
+  channelFeePercent: number;
+  paymentChannel: DeliveryPaymentChannel;
+  paymentMethod: PaymentMethod | null;
+  status: DeliveryStatus;
+  courierId: string | null;
+  estimatedMinutes: number | null;
+  /** Código curto de referência (ex.: OC-7K2P9Q). */
+  code: string;
+  /** Hash do token de acompanhamento (interno; nunca exposto). */
+  trackingTokenHash?: string | null;
+  sandbox: boolean;
+  note: string;
+  cancelReason: string | null;
+  receivedAt: Date;
+  acceptedAt: Date | null;
+  preparingAt: Date | null;
+  readyAt: Date | null;
+  dispatchedAt: Date | null;
+  deliveredAt: Date | null;
+  cancelledAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** Delivery + comanda detalhada + cliente/entregador (resposta da API). */
+export interface DeliveryOrderView {
+  deliveryOrder: DeliveryOrder;
+  order: OrderDetailView;
+  customer: Customer | null;
+  courier: Courier | null;
+}
+
+export interface CreateDeliveryOrderInput {
+  channel: DeliveryChannel;
+  externalId: string | null;
+  customer: { name: string; phone: string; address: CustomerAddress } | null;
+  fulfillment: DeliveryFulfillment;
+  address: CustomerAddress;
+  neighborhood: string | null;
+  deliveryFeeCents: number;
+  paymentChannel: DeliveryPaymentChannel;
+  paymentMethod: PaymentMethod | null;
+  estimatedMinutes: number | null;
+  sandbox: boolean;
+  note: string;
+  trackingTokenHash: string | null;
+  /** Itens já resolvidos (snapshot); taxa de entrega entra como item. */
+  items: OrderItemInput[];
+  at: Date;
+}
+
+// Estoque/CMV. Custo em MILÉSIMOS de centavo por unidade
+// (costMillicentsPerUnit): R$ 3,00/kg de farinha = 300 centavos/1000 g
+// = 300 milésimos/g. Quantidades são números com até 3 casas.
+export type IngredientUnit = "g" | "ml" | "un";
+export const INGREDIENT_UNITS: IngredientUnit[] = ["g", "ml", "un"];
+
+export interface Ingredient {
+  id: string;
+  tenantId: string;
+  name: string;
+  unit: IngredientUnit;
+  /** Custo médio ponderado (milésimos de centavo por unidade). */
+  costMillicentsPerUnit: number;
+  /** Pode ficar negativo (venda não trava; alerta avisa). */
+  stockQuantity: number;
+  minStockQuantity: number;
+  active: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface IngredientInput {
+  name: string;
+  unit: IngredientUnit;
+  costMillicentsPerUnit: number;
+  minStockQuantity: number;
+  active: boolean;
+}
+export type IngredientPatch = Partial<IngredientInput>;
+
+export interface RecipeItem {
+  tenantId: string;
+  productId: string;
+  ingredientId: string;
+  /** Quantidade do insumo por unidade do produto (unidade do insumo). */
+  quantity: number;
+}
+export interface RecipeItemView extends RecipeItem {
+  ingredientName: string;
+  unit: IngredientUnit;
+  costMillicentsPerUnit: number;
+  /** quantity * custo do insumo, em milésimos de centavo. */
+  costMillicents: number;
+}
+
+export type StockMovementType = "entrada" | "saida" | "ajuste" | "perda";
+export const STOCK_MOVEMENT_TYPES: StockMovementType[] = [
+  "entrada", "saida", "ajuste", "perda",
+];
+
+export interface StockMovement {
+  id: string;
+  tenantId: string;
+  ingredientId: string;
+  type: StockMovementType;
+  /** Positiva em entrada/saida/perda; delta com sinal em ajuste. */
+  quantity: number;
+  unitCostMillicents: number;
+  totalCostCents: number;
+  reason: string;
+  orderId: string | null;
+  createdBy: string | null;
+  createdAt: Date;
+}
+
+// Financeiro. Receita de venda é DERIVADA das comandas fechadas (não
+// duplicada em lançamento); origin 'venda'/'canal' é informativo e
+// fica fora das somas de DRE/fluxo (ver src/finance.ts).
+export type FinancialEntryType = "receita" | "despesa";
+export type FinancialEntryOrigin = "manual" | "venda" | "canal";
+
+export interface FinancialEntry {
+  id: string;
+  tenantId: string;
+  type: FinancialEntryType;
+  category: string;
+  description: string;
+  amountCents: number;
+  /** Vencimento/competência, "YYYY-MM-DD". */
+  dueDate: string;
+  /** Pagamento/recebimento, "YYYY-MM-DD"; null = em aberto. */
+  paidAt: string | null;
+  paymentMethod: PaymentMethod | null;
+  origin: FinancialEntryOrigin;
+  orderId: string | null;
+  createdBy: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface FinancialEntryInput {
+  type: FinancialEntryType;
+  category: string;
+  description: string;
+  amountCents: number;
+  dueDate: string;
+  paidAt: string | null;
+  paymentMethod: PaymentMethod | null;
+  origin: FinancialEntryOrigin;
+  orderId: string | null;
+  createdBy: string | null;
+}
+export type FinancialEntryPatch = Partial<
+  Omit<FinancialEntryInput, "createdBy">>;
+export interface FinancialEntryFilters {
+  type?: FinancialEntryType;
+  /** open = paidAt null; paid = paidAt preenchido. */
+  status?: "open" | "paid";
+  /** Competência (dueDate) entre from/to inclusive, "YYYY-MM-DD". */
+  from?: string;
+  to?: string;
+  category?: string;
+}
+
+/** Comanda fechada no período + canal (financeiro/vendas por canal). */
+export interface ClosedOrderSale {
+  order: Order;
+  delivery: {
+    channelType: DeliveryChannelType;
+    fulfillment: DeliveryFulfillment;
+    channelFeePercent: number;
+    deliveryFeeCents: number;
+  } | null;
+}
+
+export const DUPLICATE_CHANNEL_MSG =
+  "Já existe um canal de delivery deste tipo neste estabelecimento";
+export const DUPLICATE_INGREDIENT_MSG =
+  "Já existe um insumo com este nome neste estabelecimento";
+export const INGREDIENT_IN_USE_MSG =
+  "Insumo está em ficha técnica ou tem movimentos; desative-o em vez " +
+  "de excluir";
+export const CHANNEL_IN_USE_MSG =
+  "Canal possui pedidos de delivery; desative-o em vez de excluir";
 
 export const OPEN_ORDER_ON_TABLE_MSG =
   "Mesa já possui comanda aberta";
@@ -1338,6 +1668,152 @@ export interface Store {
   updateAlert(
     tenantId: string, id: string, patch: TenantAlertPatch, at: Date,
   ): Promise<TenantAlert | null>;
+
+
+  // Delivery/estoque/financeiro (migration 0009). Tudo tenant-scoped.
+  listDeliveryChannels(tenantId: string): Promise<DeliveryChannel[]>;
+  getDeliveryChannel(
+    tenantId: string, id: string,
+  ): Promise<DeliveryChannel | null>;
+  getDeliveryChannelByType(
+    tenantId: string, type: DeliveryChannelType,
+  ): Promise<DeliveryChannel | null>;
+  /** 409 se já houver canal do tipo neste tenant. */
+  createDeliveryChannel(
+    tenantId: string, input: DeliveryChannelInput,
+  ): Promise<DeliveryChannel>;
+  updateDeliveryChannel(
+    tenantId: string, id: string, patch: DeliveryChannelPatch,
+  ): Promise<DeliveryChannel | null>;
+  /** false = não existe; 409 se houver pedidos no canal. */
+  deleteDeliveryChannel(tenantId: string, id: string): Promise<boolean>;
+  /** Webhook: resolve canal habilitado por type + config.merchantId. */
+  findDeliveryChannelByMerchant(
+    type: DeliveryChannelType, merchantId: string,
+  ): Promise<DeliveryChannel | null>;
+  /** Link público: canal 'proprio' + tenant pelo hash do token. */
+  findProprioChannelByPublicTokenHash(
+    hash: string,
+  ): Promise<{ channel: DeliveryChannel; tenant: Tenant } | null>;
+  /**
+   * Grava/rotaciona o hash do token público, criando o canal
+   * 'proprio' (enabled, config vazia) se ainda não existir.
+   */
+  setDeliveryPublicTokenHash(
+    tenantId: string, hash: string,
+  ): Promise<DeliveryChannel>;
+
+  listCustomers(tenantId: string, q?: string): Promise<Customer[]>;
+  getCustomer(tenantId: string, id: string): Promise<Customer | null>;
+
+  listCouriers(tenantId: string): Promise<Courier[]>;
+  getCourier(tenantId: string, id: string): Promise<Courier | null>;
+  createCourier(tenantId: string, input: CourierInput): Promise<Courier>;
+  updateCourier(
+    tenantId: string, id: string, patch: CourierPatch,
+  ): Promise<Courier | null>;
+  /** false = não existe (pedidos perdem o vínculo, SET NULL). */
+  deleteCourier(tenantId: string, id: string): Promise<boolean>;
+
+  /**
+   * Cria cliente (upsert por telefone) + comanda delivery + itens +
+   * delivery_order, atômico. Idempotente por (canal, externalId):
+   * repetido devolve o existente com created=false, sem duplicar.
+   * autoAccept da config decide received/accepted.
+   */
+  createDeliveryOrder(
+    tenantId: string, input: CreateDeliveryOrderInput,
+  ): Promise<{ view: DeliveryOrderView; created: boolean }>;
+  listDeliveryOrders(
+    tenantId: string, statuses?: DeliveryStatus[],
+  ): Promise<DeliveryOrderView[]>;
+  getDeliveryOrder(
+    tenantId: string, id: string,
+  ): Promise<DeliveryOrderView | null>;
+  /** Acompanhamento público: pelo hash do token, dentro do tenant. */
+  findDeliveryOrderByTrackingHash(
+    tenantId: string, hash: string,
+  ): Promise<DeliveryOrderView | null>;
+  /**
+   * Transição da máquina de estados (src/delivery.ts), atômica com os
+   * efeitos na comanda: cancelled cancela a comanda aberta; delivered
+   * marca itens entregues e, se pago no canal (online), fecha a
+   * comanda (com baixa de estoque). Transição inválida = 409.
+   * null = pedido inexistente neste tenant.
+   */
+  transitionDeliveryOrder(
+    tenantId: string, id: string,
+    input: { to: DeliveryStatus; reason?: string | null; at: Date },
+  ): Promise<DeliveryOrderView | null>;
+  /** courierId null desatribui. null = pedido inexistente. */
+  assignDeliveryCourier(
+    tenantId: string, id: string, courierId: string | null,
+  ): Promise<DeliveryOrderView | null>;
+
+  listIngredients(tenantId: string): Promise<Ingredient[]>;
+  getIngredient(tenantId: string, id: string): Promise<Ingredient | null>;
+  /** 409 em nome duplicado (case-insensitive) no tenant. */
+  createIngredient(
+    tenantId: string, input: IngredientInput,
+  ): Promise<Ingredient>;
+  updateIngredient(
+    tenantId: string, id: string, patch: IngredientPatch,
+  ): Promise<Ingredient | null>;
+  /** false = não existe; 409 se em ficha técnica ou com movimentos. */
+  deleteIngredient(tenantId: string, id: string): Promise<boolean>;
+
+  getRecipe(tenantId: string, productId: string): Promise<RecipeItemView[]>;
+  /**
+   * Substitui a ficha técnica inteira do produto (atômico).
+   * null = produto inexistente neste tenant; 404 se insumo de outro
+   * tenant/inexistente.
+   */
+  replaceRecipe(
+    tenantId: string, productId: string,
+    items: Array<{ ingredientId: string; quantity: number }>,
+  ): Promise<RecipeItemView[] | null>;
+
+  /**
+   * Movimento manual atômico com o saldo/custo do insumo:
+   * entrada recalcula o custo médio ponderado (totalCostCents é o
+   * custo total da compra); ajuste aplica delta com sinal; perda
+   * baixa valorizada ao custo médio atual. null = insumo inexistente.
+   */
+  createStockMovement(tenantId: string, input: {
+    ingredientId: string;
+    type: "entrada" | "ajuste" | "perda";
+    quantity: number;
+    /** Só entrada: custo total da mercadoria que entrou. */
+    totalCostCents?: number;
+    reason: string;
+    createdBy: string | null;
+    at: Date;
+  }): Promise<{ ingredient: Ingredient; movement: StockMovement } | null>;
+  listStockMovements(tenantId: string, filters: {
+    ingredientId?: string;
+    type?: StockMovementType;
+    from?: Date;
+    to?: Date;
+  }): Promise<StockMovement[]>;
+
+  listFinancialEntries(
+    tenantId: string, filters: FinancialEntryFilters,
+  ): Promise<FinancialEntry[]>;
+  getFinancialEntry(
+    tenantId: string, id: string,
+  ): Promise<FinancialEntry | null>;
+  createFinancialEntry(
+    tenantId: string, input: FinancialEntryInput,
+  ): Promise<FinancialEntry>;
+  updateFinancialEntry(
+    tenantId: string, id: string, patch: FinancialEntryPatch,
+  ): Promise<FinancialEntry | null>;
+  deleteFinancialEntry(tenantId: string, id: string): Promise<boolean>;
+
+  /** Comandas fechadas com closedAt em [from, to) + canal de delivery. */
+  listClosedOrderSales(
+    tenantId: string, from: Date, to: Date,
+  ): Promise<ClosedOrderSale[]>;
 
   /** Ids de todos os tenants (varredura periódica de alertas). */
   listTenantIds(): Promise<string[]>;

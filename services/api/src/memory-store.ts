@@ -1,10 +1,15 @@
 import { randomUUID } from "node:crypto";
-import { conflict } from "./errors.js";
+import { conflict, notFound } from "./errors.js";
 import {
   AREA_HAS_TABLES_MSG, CASH_ALREADY_OPEN_MSG, CASH_NOT_OPEN_MSG,
-  CATEGORY_HAS_PRODUCTS_MSG, DUPLICATE_AREA_MSG, DUPLICATE_CATEGORY_MSG,
-  DUPLICATE_TABLE_MSG, OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG,
+  CATEGORY_HAS_PRODUCTS_MSG, CHANNEL_IN_USE_MSG, DUPLICATE_AREA_MSG,
+  DUPLICATE_CATEGORY_MSG, DUPLICATE_CHANNEL_MSG,
+  DUPLICATE_INGREDIENT_MSG, DUPLICATE_TABLE_MSG, INGREDIENT_IN_USE_MSG,
+  OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG,
 } from "./store.js";
+import {
+  isValidDeliveryTransition, newDeliveryCode, roundQty,
+} from "./delivery.js";
 import {
   adminWindows, computeAdminOverview, computeDashboard, dashboardPeriod,
   toAdminTenantSummary, type AdminTenantRaw,
@@ -28,6 +33,13 @@ import type {
   TableInput, TablePatch, TableStatus, Tenant, TenantIntegration,
   TenantSettings, TenantSettingsPatch, User, UserPreferences,
   UserPreferencesPatch,
+  Courier, CourierInput, CourierPatch, CreateDeliveryOrderInput,
+  Customer, CustomerAddress, DeliveryChannel, DeliveryChannelInput,
+  DeliveryChannelPatch, DeliveryChannelType, DeliveryOrder,
+  DeliveryOrderView, DeliveryStatus, FinancialEntry,
+  FinancialEntryFilters, FinancialEntryInput, FinancialEntryPatch,
+  Ingredient, IngredientInput, IngredientPatch, RecipeItem,
+  RecipeItemView, StockMovement, StockMovementType,
 } from "./store.js";
 
 const lower = (s: string) => s.toLowerCase();
@@ -70,6 +82,14 @@ export class MemoryStore implements Store {
   occupancyEvents: OccupancyEvent[] = [];
   alertRules: Array<AlertRuleSetting & { tenantId: string }> = [];
   alerts: TenantAlert[] = [];
+  deliveryChannels: DeliveryChannel[] = [];
+  customers: Customer[] = [];
+  couriers: Courier[] = [];
+  deliveryOrders: DeliveryOrder[] = [];
+  ingredients: Ingredient[] = [];
+  recipeItems: RecipeItem[] = [];
+  stockMovements: StockMovement[] = [];
+  financialEntries: FinancialEntry[] = [];
   private occupancySeq = 0;
   auditLog: Array<Record<string, unknown>> = [];
 
@@ -326,7 +346,15 @@ export class MemoryStore implements Store {
     this.products = this.products.filter(
       (p) => !(p.tenantId === tenantId && p.id === id),
     );
-    return this.products.length < before;
+    if (this.products.length >= before) return false;
+    // Ficha técnica do produto some junto (CASCADE na migration 0009);
+    // itens de comanda perdem o vínculo (snapshot fica).
+    this.recipeItems = this.recipeItems.filter(
+      (r) => !(r.tenantId === tenantId && r.productId === id));
+    for (const item of this.orderItems)
+      if (item.tenantId === tenantId && item.productId === id)
+        item.productId = null;
+    return true;
   }
 
   async listAreas(tenantId: string) {
@@ -632,6 +660,24 @@ export class MemoryStore implements Store {
       throw conflict(
         "Há itens não entregues; entregue ou cancele antes de fechar",
         { itemIds: pending.map((i) => i.id) });
+    return this.closeOrderSync(tenantId, order, input);
+  }
+
+  /**
+   * Fecha a comanda (pagamentos + mesa liberada) e dá BAIXA DE
+   * ESTOQUE: itens não cancelados com ficha técnica consomem os
+   * insumos (movimento 'saida' valorizado ao custo médio atual,
+   * ligado à comanda). Estoque pode ficar negativo — a venda nunca
+   * trava; o alerta estoque_baixo avisa (ver src/alerts.ts).
+   */
+  private closeOrderSync(tenantId: string, order: Order, input: {
+    discountCents: number; discountPercent: number | null;
+    serviceFeePercent: number; serviceFeeCents: number;
+    subtotalCents: number; totalCents: number; splitCount: number;
+    changeCents: number;
+    payments: PaymentInput[];
+  }): OrderDetailView {
+    const orderId = order.id;
     const now = new Date();
     for (const p of input.payments) {
       this.payments.push({
@@ -656,16 +702,61 @@ export class MemoryStore implements Store {
       updatedAt: touch(order.updatedAt),
     });
     this.setTableStatusSync(tenantId, order.tableId, "free");
+    this.consumeStockSync(tenantId, order, now);
     return this.orderDetail(order);
+  }
+
+  /** Baixa automática da ficha técnica no fechamento (ver acima). */
+  private consumeStockSync(tenantId: string, order: Order, at: Date) {
+    const consumption = new Map<string, number>();
+    for (const item of this.orderItems) {
+      if (item.tenantId !== tenantId || item.orderId !== order.id ||
+          item.status === "cancelled" || !item.productId)
+        continue;
+      for (const recipe of this.recipeItems) {
+        if (recipe.tenantId !== tenantId ||
+            recipe.productId !== item.productId)
+          continue;
+        consumption.set(
+          recipe.ingredientId,
+          (consumption.get(recipe.ingredientId) ?? 0) +
+            recipe.quantity * item.quantity);
+      }
+    }
+    for (const [ingredientId, rawQuantity] of consumption) {
+      const ingredient = this.ingredients.find(
+        (i) => i.tenantId === tenantId && i.id === ingredientId);
+      if (!ingredient) continue;
+      const quantity = roundQty(rawQuantity);
+      if (quantity <= 0) continue;
+      ingredient.stockQuantity = roundQty(
+        ingredient.stockQuantity - quantity);
+      ingredient.updatedAt = touch(ingredient.updatedAt);
+      this.stockMovements.push({
+        id: randomUUID(), tenantId, ingredientId, type: "saida",
+        quantity,
+        unitCostMillicents: ingredient.costMillicentsPerUnit,
+        totalCostCents: Math.round(
+          quantity * ingredient.costMillicentsPerUnit / 1000),
+        reason: "Baixa automática no fechamento da comanda",
+        orderId: order.id, createdBy: null, createdAt: at,
+      });
+    }
   }
 
   async cancelOrder(tenantId: string, orderId: string, reason: string | null) {
     const order = this.findOrder(tenantId, orderId);
     if (!order) return null;
     if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    return this.cancelOrderSync(order, reason);
+  }
+
+  private cancelOrderSync(
+    order: Order, reason: string | null,
+  ): OrderDetailView {
     const now = new Date();
     for (const item of this.orderItems) {
-      if (item.tenantId === tenantId && item.orderId === orderId &&
+      if (item.tenantId === order.tenantId && item.orderId === order.id &&
           item.status !== "delivered" && item.status !== "cancelled") {
         item.status = "cancelled";
         item.cancelledAt = now;
@@ -676,7 +767,7 @@ export class MemoryStore implements Store {
     order.cancelledAt = now;
     order.cancelReason = reason;
     order.updatedAt = touch(order.updatedAt);
-    this.setTableStatusSync(tenantId, order.tableId, "free");
+    this.setTableStatusSync(order.tenantId, order.tableId, "free");
     return this.orderDetail(order);
   }
 
@@ -1638,11 +1729,13 @@ export class MemoryStore implements Store {
     const existing = this.alerts.find((a) =>
       a.tenantId === tenantId && a.type === input.type &&
       a.tableId === input.tableId && a.cameraId === input.cameraId &&
+      a.ingredientId === (input.ingredientId ?? null) &&
       a.status !== "resolved");
     if (existing) return { alert: { ...existing }, created: false };
     const alert: TenantAlert = {
       id: randomUUID(), tenantId, type: input.type,
       tableId: input.tableId, cameraId: input.cameraId,
+      ingredientId: input.ingredientId ?? null,
       status: "active", severity: input.severity, message: input.message,
       createdAt: input.at, updatedAt: input.at, resolvedAt: null,
       acknowledgedBy: null, acknowledgedAt: null, silencedUntil: null,
@@ -1660,6 +1753,586 @@ export class MemoryStore implements Store {
       updatedAt: new Date(Math.max(at.getTime(), a.updatedAt.getTime() + 1)),
     });
     return { ...a };
+  }
+
+
+  // ---- Delivery/estoque/financeiro (migration 0009) ----
+
+  private cloneChannel(c: DeliveryChannel): DeliveryChannel {
+    return { ...c, config: structuredClone(c.config) };
+  }
+  async listDeliveryChannels(tenantId: string) {
+    return this.deliveryChannels
+      .filter((c) => c.tenantId === tenantId)
+      .sort((a, b) => a.type.localeCompare(b.type))
+      .map((c) => this.cloneChannel(c));
+  }
+  async getDeliveryChannel(tenantId: string, id: string) {
+    const c = this.deliveryChannels.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return c ? this.cloneChannel(c) : null;
+  }
+  async getDeliveryChannelByType(
+    tenantId: string, type: DeliveryChannelType,
+  ) {
+    const c = this.deliveryChannels.find(
+      (x) => x.tenantId === tenantId && x.type === type);
+    return c ? this.cloneChannel(c) : null;
+  }
+  async createDeliveryChannel(
+    tenantId: string, input: DeliveryChannelInput,
+  ) {
+    if (this.deliveryChannels.some(
+      (c) => c.tenantId === tenantId && c.type === input.type))
+      throw conflict(DUPLICATE_CHANNEL_MSG);
+    const now = new Date();
+    const channel: DeliveryChannel = {
+      id: randomUUID(), tenantId, type: input.type,
+      enabled: input.enabled, config: structuredClone(input.config),
+      secretRef: input.secretRef, publicTokenHash: null,
+      createdAt: now, updatedAt: now,
+    };
+    this.deliveryChannels.push(channel);
+    return this.cloneChannel(channel);
+  }
+  async updateDeliveryChannel(
+    tenantId: string, id: string, patch: DeliveryChannelPatch,
+  ) {
+    const c = this.deliveryChannels.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!c) return null;
+    const clean = cleanPatch(patch);
+    Object.assign(c, clean, { updatedAt: touch(c.updatedAt) });
+    if (clean.config) c.config = structuredClone(clean.config);
+    return this.cloneChannel(c);
+  }
+  async deleteDeliveryChannel(tenantId: string, id: string) {
+    const exists = this.deliveryChannels.some(
+      (c) => c.tenantId === tenantId && c.id === id);
+    if (!exists) return false;
+    if (this.deliveryOrders.some(
+      (d) => d.tenantId === tenantId && d.channelId === id))
+      throw conflict(CHANNEL_IN_USE_MSG);
+    this.deliveryChannels = this.deliveryChannels.filter(
+      (c) => !(c.tenantId === tenantId && c.id === id));
+    return true;
+  }
+  async findDeliveryChannelByMerchant(
+    type: DeliveryChannelType, merchantId: string,
+  ) {
+    const c = this.deliveryChannels.find((x) =>
+      x.type === type && x.enabled &&
+      x.config.merchantId === merchantId);
+    return c ? this.cloneChannel(c) : null;
+  }
+  async findProprioChannelByPublicTokenHash(hash: string) {
+    const channel = this.deliveryChannels.find(
+      (c) => c.type === "proprio" && c.publicTokenHash === hash);
+    if (!channel) return null;
+    const tenant = this.tenants.get(channel.tenantId);
+    if (!tenant) return null;
+    return { channel: this.cloneChannel(channel), tenant: { ...tenant } };
+  }
+  async setDeliveryPublicTokenHash(tenantId: string, hash: string) {
+    let channel = this.deliveryChannels.find(
+      (c) => c.tenantId === tenantId && c.type === "proprio");
+    if (!channel) {
+      const now = new Date();
+      channel = {
+        id: randomUUID(), tenantId, type: "proprio", enabled: true,
+        config: {}, secretRef: null, publicTokenHash: null,
+        createdAt: now, updatedAt: now,
+      };
+      this.deliveryChannels.push(channel);
+    }
+    channel.publicTokenHash = hash;
+    channel.updatedAt = touch(channel.updatedAt);
+    return this.cloneChannel(channel);
+  }
+
+  private customerView(c: Customer): Customer {
+    const orders = this.deliveryOrders.filter(
+      (d) => d.tenantId === c.tenantId && d.customerId === c.id &&
+        d.status !== "cancelled");
+    const totalSpentCents = orders.reduce((sum, d) => {
+      const order = this.findOrder(c.tenantId, d.orderId);
+      return sum + (order?.status === "closed" ? order.totalCents : 0);
+    }, 0);
+    const lastOrderAt = orders.length > 0
+      ? new Date(Math.max(...orders.map((d) => d.receivedAt.getTime())))
+      : null;
+    return {
+      ...c, address: { ...c.address },
+      ordersCount: orders.length, totalSpentCents, lastOrderAt,
+    };
+  }
+  async listCustomers(tenantId: string, q?: string) {
+    const needle = q?.trim().toLowerCase();
+    return this.customers
+      .filter((c) => c.tenantId === tenantId)
+      .filter((c) => !needle ||
+        c.name.toLowerCase().includes(needle) ||
+        c.phone.includes(needle.replace(/\D/g, "")))
+      .sort((a, b) => byName(a.name, b.name))
+      .map((c) => this.customerView(c));
+  }
+  async getCustomer(tenantId: string, id: string) {
+    const c = this.customers.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return c ? this.customerView(c) : null;
+  }
+  private upsertCustomerSync(
+    tenantId: string,
+    input: { name: string; phone: string; address: CustomerAddress },
+  ): Customer {
+    const existing = this.customers.find(
+      (c) => c.tenantId === tenantId && c.phone === input.phone);
+    if (existing) {
+      existing.name = input.name;
+      if (Object.keys(input.address).length > 0)
+        existing.address = { ...input.address };
+      existing.updatedAt = touch(existing.updatedAt);
+      return existing;
+    }
+    const now = new Date();
+    const customer: Customer = {
+      id: randomUUID(), tenantId, name: input.name, phone: input.phone,
+      address: { ...input.address }, ordersCount: 0, totalSpentCents: 0,
+      lastOrderAt: null, createdAt: now, updatedAt: now,
+    };
+    this.customers.push(customer);
+    return customer;
+  }
+
+  async listCouriers(tenantId: string) {
+    return this.couriers
+      .filter((c) => c.tenantId === tenantId)
+      .sort((a, b) => Number(b.active) - Number(a.active) ||
+        byName(a.name, b.name))
+      .map((c) => ({ ...c }));
+  }
+  async getCourier(tenantId: string, id: string) {
+    const c = this.couriers.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return c ? { ...c } : null;
+  }
+  async createCourier(tenantId: string, input: CourierInput) {
+    const now = new Date();
+    const courier: Courier = {
+      id: randomUUID(), tenantId, ...input,
+      createdAt: now, updatedAt: now,
+    };
+    this.couriers.push(courier);
+    return { ...courier };
+  }
+  async updateCourier(tenantId: string, id: string, patch: CourierPatch) {
+    const c = this.couriers.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!c) return null;
+    Object.assign(c, cleanPatch(patch), { updatedAt: touch(c.updatedAt) });
+    return { ...c };
+  }
+  async deleteCourier(tenantId: string, id: string) {
+    const before = this.couriers.length;
+    this.couriers = this.couriers.filter(
+      (c) => !(c.tenantId === tenantId && c.id === id));
+    if (this.couriers.length >= before) return false;
+    for (const d of this.deliveryOrders)
+      if (d.tenantId === tenantId && d.courierId === id)
+        d.courierId = null;
+    return true;
+  }
+
+  private deliveryView(d: DeliveryOrder): DeliveryOrderView {
+    const order = this.findOrder(d.tenantId, d.orderId)!;
+    const customer = d.customerId
+      ? this.customers.find(
+          (c) => c.tenantId === d.tenantId && c.id === d.customerId)
+      : null;
+    const courier = d.courierId
+      ? this.couriers.find(
+          (c) => c.tenantId === d.tenantId && c.id === d.courierId)
+      : null;
+    return {
+      deliveryOrder: { ...d, address: { ...d.address } },
+      order: this.orderDetail(order),
+      customer: customer ? this.customerView(customer) : null,
+      courier: courier ? { ...courier } : null,
+    };
+  }
+  async createDeliveryOrder(
+    tenantId: string, input: CreateDeliveryOrderInput,
+  ) {
+    // Idempotência do webhook: (canal, externalId) já existe = devolve.
+    if (input.externalId) {
+      const existing = this.deliveryOrders.find((d) =>
+        d.tenantId === tenantId && d.channelId === input.channel.id &&
+        d.externalId === input.externalId);
+      if (existing)
+        return { view: this.deliveryView(existing), created: false };
+    }
+    const customer = input.customer
+      ? this.upsertCustomerSync(tenantId, input.customer) : null;
+    const order = this.newOrder(tenantId, {
+      type: "delivery", tableId: null,
+      customerName: customer?.name ?? null, waiterId: null,
+    });
+    for (const item of input.items)
+      this.newItem(tenantId, order.id, item);
+    let code = newDeliveryCode();
+    while (this.deliveryOrders.some(
+      (d) => d.tenantId === tenantId && d.code === code))
+      code = newDeliveryCode();
+    const autoAccept = input.channel.config.autoAccept === true;
+    const deliveryOrder: DeliveryOrder = {
+      id: randomUUID(), tenantId, orderId: order.id,
+      channelId: input.channel.id, channelType: input.channel.type,
+      externalId: input.externalId, customerId: customer?.id ?? null,
+      fulfillment: input.fulfillment, address: { ...input.address },
+      neighborhood: input.neighborhood,
+      deliveryFeeCents: input.deliveryFeeCents,
+      channelFeePercent: input.channel.config.feePercent ?? 0,
+      paymentChannel: input.paymentChannel,
+      paymentMethod: input.paymentMethod,
+      status: autoAccept ? "accepted" : "received",
+      courierId: null, estimatedMinutes: input.estimatedMinutes,
+      code, trackingTokenHash: input.trackingTokenHash,
+      sandbox: input.sandbox, note: input.note, cancelReason: null,
+      receivedAt: input.at,
+      acceptedAt: autoAccept ? input.at : null,
+      preparingAt: null, readyAt: null, dispatchedAt: null,
+      deliveredAt: null, cancelledAt: null,
+      createdAt: input.at, updatedAt: input.at,
+    };
+    this.deliveryOrders.push(deliveryOrder);
+    return { view: this.deliveryView(deliveryOrder), created: true };
+  }
+  async listDeliveryOrders(
+    tenantId: string, statuses?: DeliveryStatus[],
+  ) {
+    return this.deliveryOrders
+      .filter((d) => d.tenantId === tenantId &&
+        (!statuses || statuses.includes(d.status)))
+      .sort((a, b) => b.receivedAt.getTime() - a.receivedAt.getTime())
+      .map((d) => this.deliveryView(d));
+  }
+  async getDeliveryOrder(tenantId: string, id: string) {
+    const d = this.deliveryOrders.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return d ? this.deliveryView(d) : null;
+  }
+  async findDeliveryOrderByTrackingHash(tenantId: string, hash: string) {
+    const d = this.deliveryOrders.find((x) =>
+      x.tenantId === tenantId && x.trackingTokenHash === hash);
+    return d ? this.deliveryView(d) : null;
+  }
+  async transitionDeliveryOrder(
+    tenantId: string, id: string,
+    input: { to: DeliveryStatus; reason?: string | null; at: Date },
+  ) {
+    const d = this.deliveryOrders.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!d) return null;
+    if (!isValidDeliveryTransition(d.status, input.to, d.fulfillment))
+      throw conflict(
+        `Transição inválida: pedido ${d.status} não pode ir para ` +
+        `${input.to}`,
+        { from: d.status, to: input.to });
+    const at = input.at;
+    d.status = input.to;
+    if (input.to === "accepted") d.acceptedAt = at;
+    if (input.to === "preparing") d.preparingAt = at;
+    if (input.to === "ready") d.readyAt = at;
+    if (input.to === "dispatched") d.dispatchedAt = at;
+    if (input.to === "delivered") d.deliveredAt = at;
+    if (input.to === "cancelled") {
+      d.cancelledAt = at;
+      d.cancelReason = input.reason ?? null;
+    }
+    d.updatedAt = new Date(Math.max(at.getTime(), d.updatedAt.getTime() + 1));
+
+    const order = this.findOrder(tenantId, d.orderId);
+    if (order && order.status === "open") {
+      if (input.to === "cancelled") {
+        this.cancelOrderSync(order, input.reason ?? null);
+      } else if (input.to === "delivered") {
+        // Entregou/retirado: itens da comanda viram entregues (KDS).
+        for (const item of this.orderItems) {
+          if (item.tenantId === tenantId && item.orderId === order.id &&
+              item.status !== "delivered" && item.status !== "cancelled") {
+            item.status = "delivered";
+            item.deliveredAt = at;
+            item.updatedAt = touch(item.updatedAt);
+          }
+        }
+        // Pago no canal: fecha sozinho (baixa de estoque inclusa).
+        // Pagar na entrega: caixa fecha na mão pelo PDV.
+        if (d.paymentChannel === "online") {
+          const subtotal = this.orderView(order).itemsSubtotalCents;
+          this.closeOrderSync(tenantId, order, {
+            discountCents: 0, discountPercent: null,
+            serviceFeePercent: 0, serviceFeeCents: 0,
+            subtotalCents: subtotal, totalCents: subtotal,
+            splitCount: 1, changeCents: 0,
+            payments: subtotal > 0 ? [{
+              method: d.paymentMethod ?? "other",
+              amountCents: subtotal, provider: d.channelType,
+              externalId: d.externalId,
+            }] : [],
+          });
+        }
+      }
+    }
+    return this.deliveryView(d);
+  }
+  async assignDeliveryCourier(
+    tenantId: string, id: string, courierId: string | null,
+  ) {
+    const d = this.deliveryOrders.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!d) return null;
+    if (courierId !== null && !this.couriers.some(
+      (c) => c.tenantId === tenantId && c.id === courierId))
+      throw notFound("Entregador não encontrado");
+    d.courierId = courierId;
+    d.updatedAt = touch(d.updatedAt);
+    return this.deliveryView(d);
+  }
+
+  async listIngredients(tenantId: string) {
+    return this.ingredients
+      .filter((i) => i.tenantId === tenantId)
+      .sort((a, b) => byName(a.name, b.name))
+      .map((i) => ({ ...i }));
+  }
+  async getIngredient(tenantId: string, id: string) {
+    const i = this.ingredients.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return i ? { ...i } : null;
+  }
+  async createIngredient(tenantId: string, input: IngredientInput) {
+    if (this.ingredients.some((i) => i.tenantId === tenantId &&
+        lower(i.name) === lower(input.name)))
+      throw conflict(DUPLICATE_INGREDIENT_MSG);
+    const now = new Date();
+    const ingredient: Ingredient = {
+      id: randomUUID(), tenantId, ...input, stockQuantity: 0,
+      createdAt: now, updatedAt: now,
+    };
+    this.ingredients.push(ingredient);
+    return { ...ingredient };
+  }
+  async updateIngredient(
+    tenantId: string, id: string, patch: IngredientPatch,
+  ) {
+    const i = this.ingredients.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!i) return null;
+    if (patch.name !== undefined && this.ingredients.some((x) =>
+        x.tenantId === tenantId && x.id !== id &&
+        lower(x.name) === lower(patch.name!)))
+      throw conflict(DUPLICATE_INGREDIENT_MSG);
+    Object.assign(i, cleanPatch(patch), { updatedAt: touch(i.updatedAt) });
+    return { ...i };
+  }
+  async deleteIngredient(tenantId: string, id: string) {
+    const exists = this.ingredients.some(
+      (i) => i.tenantId === tenantId && i.id === id);
+    if (!exists) return false;
+    if (this.recipeItems.some((r) =>
+          r.tenantId === tenantId && r.ingredientId === id) ||
+        this.stockMovements.some((m) =>
+          m.tenantId === tenantId && m.ingredientId === id))
+      throw conflict(INGREDIENT_IN_USE_MSG);
+    this.ingredients = this.ingredients.filter(
+      (i) => !(i.tenantId === tenantId && i.id === id));
+    for (const a of this.alerts)
+      if (a.tenantId === tenantId && a.ingredientId === id)
+        a.ingredientId = null;
+    return true;
+  }
+
+  private recipeView(tenantId: string, productId: string): RecipeItemView[] {
+    return this.recipeItems
+      .filter((r) => r.tenantId === tenantId && r.productId === productId)
+      .flatMap((r) => {
+        const ingredient = this.ingredients.find(
+          (i) => i.tenantId === tenantId && i.id === r.ingredientId);
+        if (!ingredient) return [];
+        return [{
+          ...r,
+          ingredientName: ingredient.name,
+          unit: ingredient.unit,
+          costMillicentsPerUnit: ingredient.costMillicentsPerUnit,
+          costMillicents: Math.round(
+            r.quantity * ingredient.costMillicentsPerUnit),
+        }];
+      })
+      .sort((a, b) => byName(a.ingredientName, b.ingredientName));
+  }
+  async getRecipe(tenantId: string, productId: string) {
+    return this.recipeView(tenantId, productId);
+  }
+  async replaceRecipe(
+    tenantId: string, productId: string,
+    items: Array<{ ingredientId: string; quantity: number }>,
+  ) {
+    const product = this.products.find(
+      (p) => p.tenantId === tenantId && p.id === productId);
+    if (!product) return null;
+    for (const item of items) {
+      if (!this.ingredients.some((i) =>
+          i.tenantId === tenantId && i.id === item.ingredientId))
+        throw notFound("Insumo não encontrado");
+    }
+    this.recipeItems = this.recipeItems.filter(
+      (r) => !(r.tenantId === tenantId && r.productId === productId));
+    for (const item of items) {
+      this.recipeItems.push({
+        tenantId, productId, ingredientId: item.ingredientId,
+        quantity: roundQty(item.quantity),
+      });
+    }
+    return this.recipeView(tenantId, productId);
+  }
+
+  async createStockMovement(tenantId: string, input: {
+    ingredientId: string;
+    type: "entrada" | "ajuste" | "perda";
+    quantity: number;
+    totalCostCents?: number;
+    reason: string;
+    createdBy: string | null;
+    at: Date;
+  }) {
+    const ingredient = this.ingredients.find(
+      (i) => i.tenantId === tenantId && i.id === input.ingredientId);
+    if (!ingredient) return null;
+    const quantity = roundQty(input.quantity);
+    let unitCostMillicents = ingredient.costMillicentsPerUnit;
+    let totalCostCents: number;
+    if (input.type === "entrada") {
+      totalCostCents = input.totalCostCents ?? 0;
+      unitCostMillicents = quantity > 0
+        ? Math.round(totalCostCents * 1000 / quantity) : 0;
+      // Custo médio ponderado; saldo <= 0 não pondera (custo novo vale).
+      ingredient.costMillicentsPerUnit = ingredient.stockQuantity > 0
+        ? Math.round(
+            (ingredient.stockQuantity *
+               ingredient.costMillicentsPerUnit +
+             quantity * unitCostMillicents) /
+            (ingredient.stockQuantity + quantity))
+        : unitCostMillicents;
+      ingredient.stockQuantity = roundQty(
+        ingredient.stockQuantity + quantity);
+    } else if (input.type === "ajuste") {
+      totalCostCents = Math.round(
+        quantity * unitCostMillicents / 1000);
+      ingredient.stockQuantity = roundQty(
+        ingredient.stockQuantity + quantity);
+    } else {
+      totalCostCents = Math.round(
+        quantity * unitCostMillicents / 1000);
+      ingredient.stockQuantity = roundQty(
+        ingredient.stockQuantity - quantity);
+    }
+    ingredient.updatedAt = touch(ingredient.updatedAt);
+    const movement: StockMovement = {
+      id: randomUUID(), tenantId, ingredientId: ingredient.id,
+      type: input.type, quantity, unitCostMillicents, totalCostCents,
+      reason: input.reason, orderId: null,
+      createdBy: input.createdBy, createdAt: input.at,
+    };
+    this.stockMovements.push(movement);
+    return { ingredient: { ...ingredient }, movement: { ...movement } };
+  }
+  async listStockMovements(tenantId: string, filters: {
+    ingredientId?: string;
+    type?: StockMovementType;
+    from?: Date;
+    to?: Date;
+  }) {
+    return this.stockMovements
+      .filter((m) => m.tenantId === tenantId)
+      .filter((m) => filters.ingredientId === undefined ||
+        m.ingredientId === filters.ingredientId)
+      .filter((m) => filters.type === undefined ||
+        m.type === filters.type)
+      .filter((m) => filters.from === undefined ||
+        m.createdAt >= filters.from)
+      .filter((m) => filters.to === undefined ||
+        m.createdAt < filters.to)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .map((m) => ({ ...m }));
+  }
+
+  async listFinancialEntries(
+    tenantId: string, filters: FinancialEntryFilters,
+  ) {
+    return this.financialEntries
+      .filter((e) => e.tenantId === tenantId)
+      .filter((e) => filters.type === undefined ||
+        e.type === filters.type)
+      .filter((e) => filters.status === undefined ||
+        (filters.status === "open") === (e.paidAt === null))
+      .filter((e) => filters.from === undefined ||
+        e.dueDate >= filters.from)
+      .filter((e) => filters.to === undefined || e.dueDate <= filters.to)
+      .filter((e) => filters.category === undefined ||
+        lower(e.category) === lower(filters.category))
+      .sort((a, b) => a.dueDate.localeCompare(b.dueDate) ||
+        b.createdAt.getTime() - a.createdAt.getTime())
+      .map((e) => ({ ...e }));
+  }
+  async getFinancialEntry(tenantId: string, id: string) {
+    const e = this.financialEntries.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return e ? { ...e } : null;
+  }
+  async createFinancialEntry(
+    tenantId: string, input: FinancialEntryInput,
+  ) {
+    const now = new Date();
+    const entry: FinancialEntry = {
+      id: randomUUID(), tenantId, ...input,
+      createdAt: now, updatedAt: now,
+    };
+    this.financialEntries.push(entry);
+    return { ...entry };
+  }
+  async updateFinancialEntry(
+    tenantId: string, id: string, patch: FinancialEntryPatch,
+  ) {
+    const e = this.financialEntries.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!e) return null;
+    Object.assign(e, cleanPatch(patch), { updatedAt: touch(e.updatedAt) });
+    return { ...e };
+  }
+  async deleteFinancialEntry(tenantId: string, id: string) {
+    const before = this.financialEntries.length;
+    this.financialEntries = this.financialEntries.filter(
+      (e) => !(e.tenantId === tenantId && e.id === id));
+    return this.financialEntries.length < before;
+  }
+
+  async listClosedOrderSales(tenantId: string, from: Date, to: Date) {
+    return this.orders
+      .filter((o) => o.tenantId === tenantId && o.status === "closed" &&
+        o.closedAt !== null && o.closedAt >= from && o.closedAt < to)
+      .sort((a, b) => a.closedAt!.getTime() - b.closedAt!.getTime())
+      .map((order) => {
+        const d = this.deliveryOrders.find(
+          (x) => x.tenantId === tenantId && x.orderId === order.id);
+        return {
+          order: { ...order },
+          delivery: d ? {
+            channelType: d.channelType, fulfillment: d.fulfillment,
+            channelFeePercent: d.channelFeePercent,
+            deliveryFeeCents: d.deliveryFeeCents,
+          } : null,
+        };
+      });
   }
 
   async listTenantIds() {

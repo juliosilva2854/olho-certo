@@ -25,6 +25,12 @@
  * ATENÇÃO — salao_cheio: `thresholdMinutes` NÃO é tempo nessa regra;
  * é o PERCENTUAL (1–100) de mesas ativas com gente que dispara o
  * alerta (default 90 = 90%). O campo mantém o nome do contrato.
+ *
+ * estoque_baixo (fase 6): um alerta por insumo ativo com estoque
+ * <= mínimo configurado no insumo (ou negativo); thresholdMinutes
+ * não se aplica (default 0) — enabled/severity são configuráveis
+ * como nas outras regras. Resolve sozinho quando a entrada de
+ * mercadoria/ajuste repõe o estoque acima do mínimo.
  */
 import type { EventBus } from "./events.js";
 import {
@@ -42,9 +48,11 @@ export const DEFAULT_ALERT_RULES: AlertRuleSetting[] = [
   { type: "camera_offline", enabled: true, thresholdMinutes: 3, severity: "critical" },
   // thresholdMinutes aqui é percentual de mesas com gente (ver topo).
   { type: "salao_cheio", enabled: true, thresholdMinutes: 90, severity: "info" },
+  // thresholdMinutes não se aplica: o limiar é o estoque mínimo do insumo.
+  { type: "estoque_baixo", enabled: true, thresholdMinutes: 0, severity: "warning" },
 ];
 
-/** Lista completa dos 7 tipos: defaults mesclados com o configurado. */
+/** Lista completa dos 8 tipos: defaults mesclados com o configurado. */
 export function mergeAlertRules(
   stored: AlertRuleSetting[],
 ): AlertRuleSetting[] {
@@ -60,20 +68,23 @@ interface DesiredAlert {
   type: AlertType;
   tableId: string | null;
   cameraId: string | null;
+  ingredientId: string | null;
   severity: AlertRuleSetting["severity"];
   message: string;
 }
 
 const keyOf = (a: {
   type: AlertType; tableId: string | null; cameraId: string | null;
-}) => `${a.type}:${a.tableId ?? ""}:${a.cameraId ?? ""}`;
+  ingredientId?: string | null;
+}) => `${a.type}:${a.tableId ?? ""}:${a.cameraId ?? ""}:` +
+  `${a.ingredientId ?? ""}`;
 
 const minutesBetween = (from: Date, now: Date) =>
   (now.getTime() - from.getTime()) / 60_000;
 const fmtMin = (min: number) => `${Math.max(0, Math.floor(min))} min`;
 
 /**
- * Avalia as 7 regras para um tenant no instante `now` (injetável —
+ * Avalia as 8 regras para um tenant no instante `now` (injetável —
  * testes usam relógio falso, sem esperar tempo real) e reconcilia a
  * tabela de alertas, emitindo alert.created/alert.updated no SSE.
  * Tenant inexistente/suspenso: não faz nada (dados preservados).
@@ -88,13 +99,15 @@ export async function evaluateAlerts(
   const tenant = await store.getTenant(tenantId);
   if (!tenant || tenant.status === "suspended") return [];
 
-  const [storedRules, tables, occupancy, cameras, openOrders] =
+  const [storedRules, tables, occupancy, cameras, openOrders,
+         ingredients] =
     await Promise.all([
       store.listAlertRules(tenantId),
       store.listTables(tenantId, {}),
       store.getOccupancyStates(tenantId),
       store.listCameras(tenantId),
       store.listOrders(tenantId, "open"),
+      store.listIngredients(tenantId),
     ]);
   const rules = new Map(
     mergeAlertRules(storedRules).map((r) => [r.type, r]));
@@ -125,9 +138,10 @@ export async function evaluateAlerts(
   const desired: DesiredAlert[] = [];
   const push = (
     type: AlertType, tableId: string | null, cameraId: string | null,
-    message: string,
+    message: string, ingredientId: string | null = null,
   ) => desired.push({
-    type, tableId, cameraId, severity: rule(type).severity, message,
+    type, tableId, cameraId, ingredientId,
+    severity: rule(type).severity, message,
   });
 
   for (const table of tables) {
@@ -246,6 +260,24 @@ export async function evaluateAlerts(
     }
   }
 
+  // estoque_baixo: insumo ativo no/abaixo do mínimo (ou negativo).
+  // Estoque pode ficar negativo na venda (não trava o caixa); aqui
+  // é onde isso aparece p/ reposição.
+  if (rule("estoque_baixo").enabled) {
+    for (const ingredient of ingredients) {
+      if (!ingredient.active) continue;
+      const low = ingredient.stockQuantity < 0 ||
+        (ingredient.minStockQuantity > 0 &&
+         ingredient.stockQuantity <= ingredient.minStockQuantity);
+      if (!low) continue;
+      push("estoque_baixo", null, null,
+        `Estoque baixo: ${ingredient.name} com ` +
+        `${ingredient.stockQuantity} ${ingredient.unit} ` +
+        `(mínimo ${ingredient.minStockQuantity} ${ingredient.unit})`,
+        ingredient.id);
+    }
+  }
+
   // ---- Reconciliação com os alertas abertos (dedupe/ack/resolve) ----
   const open = await store.listAlerts(
     tenantId, ["active", "acknowledged"]);
@@ -259,6 +291,7 @@ export async function evaluateAlerts(
       alertId: alert.id,
       tableId: alert.tableId ?? undefined,
       cameraId: alert.cameraId ?? undefined,
+      ingredientId: alert.ingredientId ?? undefined,
     });
 
   for (const want of desired) {

@@ -30,6 +30,10 @@ export const TENANT_EVENT_TYPES = [
   "alert.updated",
   "occupancy.updated",
   "camera.updated",
+  // Fase 6: delivery (novo pedido / mudança de status) e estoque.
+  // (Não há evento financeiro na API: a tela recarrega no polling.)
+  "delivery.updated",
+  "stock.updated",
 ] as const;
 
 export type TenantEventType = (typeof TENANT_EVENT_TYPES)[number];

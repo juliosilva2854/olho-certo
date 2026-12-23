@@ -266,11 +266,64 @@ npm run preview     # serve o dist/ na porta 5173
   demonstrar sem hardware (dono/gerente). Reconhecer/resolver alerta é
   da equipe toda.
 
+## O que tem (fase 6 — delivery, estoque e financeiro)
+
+- **Delivery** (Operação, com badge de pedidos ativos no menu e toast de
+  pedido novo em qualquer tela) — kanban Recebido → Aceito → Preparando
+  → Pronto → Saiu para entrega → Entregue, com selo do canal
+  (iFood/99Food/WhatsApp/próprio), selo **sandbox** em pedido simulado,
+  cliente, telefone, endereço, itens, taxa, total, forma de pagamento,
+  tempo decorrido com destaque de atraso (âmbar/vermelho), aceitar/
+  recusar (com motivo), avançar, cancelar, atribuir entregador e
+  imprimir comanda (fila de impressão do balcão). Filtro por canal e
+  lista de recusados/cancelados. Atualiza via SSE `delivery.updated`
+  com polling de reserva. Aba **Canais**: ligar/desligar, aceite
+  automático e taxa % por canal; no delivery próprio, taxa padrão,
+  pedido mínimo, taxa por bairro, horário, tempo estimado e retirada;
+  **simulador sandbox** de pedidos iFood/99Food/WhatsApp e **link
+  público** do delivery próprio (gerar/rotacionar — token mostrado uma
+  vez, copiar/abrir). Abas de **Entregadores** (CRUD com ativar/
+  desativar) e **Clientes** (busca, pedidos e total gasto). Só
+  dono/gerente altera canais, simulador e entregadores.
+- **Delivery próprio público** — `/delivery/:token` sem login,
+  mobile-first, com nome/cor do tenant: taxa e pedido mínimo exibidos,
+  cardápio por categoria, carrinho com observações, entrega (taxa por
+  bairro) ou retirada, nome/telefone/endereço validados, mínimo
+  validado na tela e envio que cai no kanban; acompanhamento ao vivo
+  pelo código (polling de 10s, passos do pedido), retomável ao recarregar
+  e também em `/acompanhar/:codigo`. Loja fechada/fora do horário mostra
+  aviso e bloqueia o envio.
+- **Estoque** (Gestão, só dono/gerente; demais veem "restrito") — KPIs
+  (insumos, estoque baixo clicável, valor em estoque, CMV do período
+  Hoje/7d/30d com % da receita), tabela de insumos com saldo, mínimo,
+  custo/unidade, valor e alerta visual de baixo/zerado, busca e filtro
+  de alerta; criar/editar/excluir insumo (unidade, custo, mínimo, saldo
+  inicial); **entrada** de mercadoria (com custo da compra), **ajuste**
+  de inventário (saldo contado) e **perda** com motivo; **ficha
+  técnica** por produto (insumos + quantidades, CMV do produto, % do
+  preço e margem bruta, com alerta de margem negativa); movimentações
+  recentes e CMV por produto.
+- **Financeiro** (Gestão, só dono/gerente) — período Hoje/7d/30d, cards
+  de receita, CMV, despesas (com taxas de canal) e resultado com
+  margem; **DRE simplificado** linha a linha; **fluxo de caixa** em
+  barras CSS entradas × saídas por dia; **vendas por canal** com taxa
+  estimada e líquido; **contas vencendo/vencidas** com marcar
+  pago/recebido; lançamentos manuais de receita/despesa (categoria com
+  sugestões, vencimento, já pago ou em aberto, editar/excluir) e
+  **exportar CSV** do período (download autenticado com refresh).
+- **Navegação** — Delivery entra na barra inferior mobile
+  (Início/PDV/Delivery/KDS/Caixa + "Mais"); Estoque e Financeiro ficam
+  na folha "Mais" e na sidebar em Gestão; tudo no Ctrl+K. Ícones SVG
+  novos (delivery, caixa/estoque, carteira, pin, telefone, download,
+  tendência, calendário) no mesmo traço.
+
+
 ## Estrutura
 
 ```
 index.html          entrada (título, favicon olho+check)
 src/main.tsx        bootstrap React + rotas públicas /menu/:token,
+                    /delivery/:token, /acompanhar/:codigo,
                     /convite/:token, /redefinir-senha/:token
                     (+ /reset-password?token= do e-mail da API)
 src/App.tsx         shell autenticado (sidebar agrupada/recolhível,
@@ -286,6 +339,8 @@ src/resources.ts    chamadas tipadas (catálogo/salão/equipe/comandas/KDS/
                     caixa/QR/cardápio público/ticket SSE/dashboard/
                     admin/convites/senha/settings/preferences/câmeras/
                     zonas/regras/alertas/ocupação/edge/simulador)
+src/delivery-context.tsx  pedidos de delivery no shell: badge do menu
+                    e toast de pedido novo (delivery.updated)
 src/alerts-context.tsx  alertas em aberto no shell: badge do menu,
                     indicador do PDV, card do dashboard e toasts de
                     alert.created (atenção/crítico, sem duplicar)
@@ -300,7 +355,11 @@ src/pages/          AuthPage (+ AuthForm embutível), HomePage (dashboard
                     PdvPage, OrderModal, KdsPage, CatalogPage, SalonPage,
                     TableQrModal, CashPage, TeamPage, PublicMenuPage,
                     IntegrationsPage, CamerasPage (alertas/ocupação/
-                    câmeras/zonas/edge/regras/simulador)
+                    câmeras/zonas/edge/regras/simulador),
+                    DeliveryPage (kanban/canais/entregadores/clientes),
+                    PublicDeliveryPage (delivery próprio + acompanhamento),
+                    StockPage (insumos/ficha técnica/movimentações),
+                    FinancialPage (DRE/fluxo/canais/contas/CSV)
 src/styles.css      identidade visual completa (CSS próprio)
 ```
 
@@ -309,7 +368,8 @@ src/styles.css      identidade visual completa (CSS próprio)
 - Sem roteador: a navegação interna é por estado (recarregar volta ao
   Início — ou ao KDS, para cozinha — mantendo sessão e estabelecimento).
   As URLs de verdade são as públicas com token: `/menu/:token`,
-  `/convite/:token`, `/redefinir-senha/:token` e
+  `/delivery/:token`, `/acompanhar/:codigo`, `/convite/:token`,
+  `/redefinir-senha/:token` e
   `/reset-password?token=...`; ao hospedar, o servidor precisa devolver
   o `index.html` para esses caminhos (fallback de SPA), senão QR,
   convite e link de senha abrem 404.

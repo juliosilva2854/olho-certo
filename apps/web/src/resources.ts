@@ -4,7 +4,7 @@
 // (integrações, Pix/TEF, fiscal e impressão — modo simulado/sandbox).
 // Todas as rotas são escopadas pelo tenant: /tenants/:tid/...
 
-import { api, unwrapItem, unwrapList } from "./api";
+import { api, apiText, unwrapItem, unwrapList } from "./api";
 import type {
   AccentColor,
   AlertRule,
@@ -64,8 +64,31 @@ import type {
   ThemeMode,
   UserPreferences,
   UserPreferencesPatch,
+  Courier,
+  DeliveryChannel,
+  DeliveryChannelConfig,
+  DeliveryChannelType,
+  DeliveryCustomer,
+  DeliveryAddress,
+  DeliveryOrder,
+  DeliveryOrderItem,
+  DeliveryOrderStatus,
+  DeliveryPublicToken,
+  FinancialEntry,
+  FinancialEntryType,
+  FinancialSummary,
+  FulfillmentType,
+  Ingredient,
+  ProductRecipe,
+  PublicDelivery,
+  PublicDeliveryOrderResult,
+  PublicDeliveryTracking,
+  RecipeItem,
+  StockCmv,
+  StockMovement,
+  StockMovementType,
 } from "./types";
-import { ACCENT_COLORS } from "./types";
+import { ACCENT_COLORS, DELIVERY_CHANNEL_ORDER } from "./types";
 
 const base = (tenantId: string) => `/tenants/${tenantId}`;
 
@@ -1676,4 +1699,1242 @@ export async function simulateCamera(
     method: "POST",
     body: { cameraId, status },
   });
+}
+
+
+// ---- Fase 6: delivery, estoque e financeiro ----
+// Contrato real da API (migration 0009). Pontos que divergiam do
+// assumido na construção em paralelo e foram alinhados aqui:
+// - canais: POST/PATCH por canal (não há PUT em massa); config estrita
+//   com nomes reais (deliveryFees/defaultFeeCents/openingHours/
+//   acceptsDelivery/acceptsPickup) — chave desconhecida = 400.
+// - pedidos em /delivery-orders (ações accept/reject/advance/cancel e
+//   assign-courier); simulador em /simulator/delivery; entregadores em
+//   /delivery/couriers (só nome/telefone/ativo).
+// - público: POST com name/phone/fulfillment/address{...neighborhood}
+//   (o bairro vai em address.neighborhood: é dele que a API extrai a
+//   taxa) e acompanhamento com token da loja + trackingToken do pedido.
+// - estoque: entrada é POST .../entries {quantity,totalCostCents}
+//   (custo médio ponderado); ajuste/perda é POST .../movements com
+//   quantity = DELTA com sinal no ajuste (a UI pede o saldo contado e
+//   a conversão acontece aqui); custo em milésimos de centavo/unidade.
+// - CMV/financeiro por from/to/tz (sem "range"): o período hoje/7d/30d
+//   da UI vira datas aqui; o resumo financeiro é montado de
+//   dre + cash-flow + sales-by-channel + accounts.
+
+type Rec = Record<string, unknown>;
+
+const rec = (value: unknown): Rec =>
+  value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Rec)
+    : {};
+
+const pick = (obj: Rec, ...keys: string[]): unknown => {
+  for (const key of keys) {
+    if (obj[key] !== undefined && obj[key] !== null) return obj[key];
+  }
+  return undefined;
+};
+
+const pickStr = (obj: Rec, ...keys: string[]): string | null =>
+  strOrNull(pick(obj, ...keys) as string | null | undefined);
+
+const pickNum = (obj: Rec, ...keys: string[]): number =>
+  num(pick(obj, ...keys));
+
+const pickNumOrNull = (obj: Rec, ...keys: string[]): number | null => {
+  const value = pick(obj, ...keys);
+  return value === undefined ? null : num(value);
+};
+
+const pickBool = (obj: Rec, ...keys: string[]): boolean | undefined => {
+  const value = pick(obj, ...keys);
+  return typeof value === "boolean" ? value : undefined;
+};
+
+/** Período hoje/7d/30d da UI -> from/to (YYYY-MM-DD local) + tz. */
+function periodParams(range: DashboardRange): URLSearchParams {
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const today = new Date();
+  const days = range === "hoje" ? 1 : range === "7d" ? 7 : 30;
+  const from = new Date(today);
+  from.setDate(from.getDate() - (days - 1));
+  const fmt = (date: Date) =>
+    `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  const params = new URLSearchParams({ from: fmt(from), to: fmt(today) });
+  if (tz) params.set("tz", tz);
+  return params;
+}
+
+// ---- Canais de delivery ----
+
+/** Canal canônico a partir de qualquer alias ("99", "own", "direct"…). */
+export function normalizeChannelType(value: unknown): DeliveryChannelType {
+  const raw = String(value ?? "")
+    .toLowerCase()
+    .replace(/[\s_-]/g, "");
+  if (raw === "ifood") return "ifood";
+  if (raw === "99food" || raw === "99" || raw === "food99") return "99food";
+  if (raw === "whatsapp" || raw === "whats" || raw === "zap") return "whatsapp";
+  return "proprio";
+}
+
+function normalizeDeliveryStatus(value: unknown): DeliveryOrderStatus {
+  const raw = String(value ?? "").toLowerCase();
+  const known: DeliveryOrderStatus[] = [
+    "received", "accepted", "preparing", "ready",
+    "dispatched", "delivered", "cancelled",
+  ];
+  return known.includes(raw as DeliveryOrderStatus)
+    ? (raw as DeliveryOrderStatus)
+    : "received";
+}
+
+/** Abre/fecha de hoje (no fuso do canal) a partir de openingHours. */
+function todayHours(
+  openingHours: { weekday: number; open: string; close: string }[],
+  timezone?: string,
+): { opensAt: string | null; closesAt: string | null } {
+  if (openingHours.length === 0) return { opensAt: null, closesAt: null };
+  let weekday = new Date().getDay();
+  try {
+    const short = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone || "America/Sao_Paulo",
+      weekday: "short",
+    }).format(new Date());
+    const map: Record<string, number> = {
+      Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6,
+    };
+    weekday = map[short] ?? weekday;
+  } catch {
+    // fuso inválido: usa o dia local
+  }
+  const today = openingHours.find((hour) => hour.weekday === weekday);
+  const chosen = today ?? openingHours[0];
+  return { opensAt: chosen?.open ?? null, closesAt: chosen?.close ?? null };
+}
+
+function normalizeChannelConfig(raw: Rec): DeliveryChannelConfig {
+  const config = rec(raw.config);
+  const openingHours = Array.isArray(config.openingHours)
+    ? (config.openingHours as Rec[])
+        .map((hour) => ({
+          weekday: pickNum(hour, "weekday"),
+          open: pickStr(hour, "open") ?? "",
+          close: pickStr(hour, "close") ?? "",
+        }))
+        .filter((hour) => hour.open !== "" && hour.close !== "")
+    : undefined;
+  const timezone = pickStr(config, "timezone") ?? undefined;
+  const { opensAt, closesAt } = todayHours(openingHours ?? [], timezone);
+  return {
+    autoAccept: pickBool(config, "autoAccept"),
+    estimatedMinutes: pickNumOrNull(config, "estimatedMinutes") ?? undefined,
+    feePercent: pickNumOrNull(config, "feePercent") ?? undefined,
+    merchantId: pickStr(config, "merchantId") ?? undefined,
+    productMap:
+      config.productMap && typeof config.productMap === "object"
+        ? (config.productMap as Record<string, string>)
+        : undefined,
+    minOrderCents: pickNumOrNull(config, "minOrderCents") ?? undefined,
+    deliveryFees: Array.isArray(config.deliveryFees)
+      ? (config.deliveryFees as Rec[])
+          .map((fee) => ({
+            neighborhood: pickStr(fee, "neighborhood") ?? "",
+            feeCents: pickNum(fee, "feeCents"),
+          }))
+          .filter((fee) => fee.neighborhood !== "")
+      : undefined,
+    // null é significativo (bairro fora da lista não atendido): preserva.
+    defaultFeeCents:
+      config.defaultFeeCents === null
+        ? null
+        : (pickNumOrNull(config, "defaultFeeCents") ?? undefined),
+    openingHours,
+    timezone,
+    acceptsDelivery: pickBool(config, "acceptsDelivery"),
+    acceptsPickup: pickBool(config, "acceptsPickup"),
+    opensAt,
+    closesAt,
+  };
+}
+
+/** Config da UI -> config estrita da API (sem chaves desconhecidas). */
+function toApiChannelConfig(config: DeliveryChannelConfig): Rec {
+  const api: Rec = {};
+  if (config.autoAccept !== undefined) api.autoAccept = config.autoAccept;
+  if (config.estimatedMinutes !== undefined && config.estimatedMinutes >= 1) {
+    api.estimatedMinutes = Math.round(config.estimatedMinutes);
+  }
+  if (config.feePercent !== undefined) api.feePercent = config.feePercent;
+  if (config.merchantId) api.merchantId = config.merchantId;
+  if (config.productMap && Object.keys(config.productMap).length > 0) {
+    api.productMap = config.productMap;
+  }
+  if (config.minOrderCents !== undefined) {
+    api.minOrderCents = Math.max(0, Math.round(config.minOrderCents));
+  }
+  const fees = (config.deliveryFees ?? [])
+    .map((fee) => ({
+      neighborhood: fee.neighborhood.trim(),
+      feeCents: Math.max(0, Math.round(fee.feeCents)),
+    }))
+    .filter((fee) => fee.neighborhood !== "");
+  if (fees.length > 0) api.deliveryFees = fees;
+  if (config.defaultFeeCents !== undefined) {
+    api.defaultFeeCents =
+      config.defaultFeeCents === null
+        ? null
+        : Math.max(0, Math.round(config.defaultFeeCents));
+  }
+  // Horário da UI (abre/fecha) vira openingHours todos os dias. Sem os
+  // dois, mantém o openingHours que veio da API (round-trip); a tela
+  // valida o par antes de salvar. Limpar os dois = sem restrição.
+  if (config.opensAt && config.closesAt) {
+    api.openingHours = [0, 1, 2, 3, 4, 5, 6].map((weekday) => ({
+      weekday,
+      open: config.opensAt,
+      close: config.closesAt,
+    }));
+    api.timezone =
+      config.timezone ??
+      Intl.DateTimeFormat().resolvedOptions().timeZone ??
+      "America/Sao_Paulo";
+  } else if (!config.opensAt && !config.closesAt) {
+    // Sem horário na UI: só preserva openingHours se ele não era
+    // derivável de abre/fecha (ex.: horários variados por dia vindos
+    // de fora) — mas a UI mostra abre/fecha de hoje, então limpar os
+    // campos é intenção de abrir sem restrição.
+    if (config.timezone) api.timezone = config.timezone;
+  } else if (config.openingHours && config.openingHours.length > 0) {
+    api.openingHours = config.openingHours;
+    if (config.timezone) api.timezone = config.timezone;
+  }
+  if (config.acceptsDelivery !== undefined) {
+    api.acceptsDelivery = config.acceptsDelivery;
+  }
+  if (config.acceptsPickup !== undefined) {
+    api.acceptsPickup = config.acceptsPickup;
+  }
+  return api;
+}
+
+function normalizeDeliveryChannel(raw: unknown): DeliveryChannel {
+  const item = rec(raw);
+  const type = normalizeChannelType(pick(item, "type"));
+  return {
+    id: pickStr(item, "id"),
+    type,
+    enabled: pickBool(item, "enabled") ?? false,
+    config: normalizeChannelConfig(item),
+    simulated: type !== "proprio",
+    hasPublicToken: pickBool(item, "hasPublicToken") ?? false,
+  };
+}
+
+/** Canais sempre na ordem canônica; canal ausente entra desligado. */
+export async function getDeliveryChannels(
+  tenantId: string,
+): Promise<DeliveryChannel[]> {
+  const data = await api<unknown>(`${base(tenantId)}/delivery/channels`);
+  const list = unwrapList<unknown>(data, "channels");
+  const byType = new Map<DeliveryChannelType, DeliveryChannel>();
+  for (const raw of list) {
+    const channel = normalizeDeliveryChannel(raw);
+    byType.set(channel.type, channel);
+  }
+  return DELIVERY_CHANNEL_ORDER.map(
+    (type) =>
+      byType.get(type) ?? {
+        id: null,
+        type,
+        enabled: false,
+        config: {},
+        simulated: type !== "proprio",
+        hasPublicToken: false,
+      },
+  );
+}
+
+/**
+ * Salva os canais um a um (a API não tem PUT em massa): PATCH quem já
+ * existe, POST quem foi configurado/ligado pela primeira vez. Canal
+ * ausente, desligado e sem config não é criado à toa. Só dono/gerente.
+ */
+export async function updateDeliveryChannels(
+  tenantId: string,
+  channels: DeliveryChannel[],
+): Promise<DeliveryChannel[]> {
+  for (const channel of channels) {
+    const config = toApiChannelConfig(channel.config);
+    if (channel.id) {
+      await api(`${base(tenantId)}/delivery/channels/${channel.id}`, {
+        method: "PATCH",
+        body: { enabled: channel.enabled, config },
+      });
+    } else if (channel.enabled || Object.keys(config).length > 0) {
+      await api(`${base(tenantId)}/delivery/channels`, {
+        method: "POST",
+        body: { type: channel.type, enabled: channel.enabled, config },
+      });
+    }
+  }
+  return getDeliveryChannels(tenantId);
+}
+
+// ---- Entregadores e clientes ----
+
+function normalizeCourier(raw: unknown): Courier {
+  const item = rec(raw);
+  return {
+    id: String(item.id ?? ""),
+    name: pickStr(item, "name") ?? "Entregador",
+    phone: pickStr(item, "phone"),
+    active: pickBool(item, "active") ?? true,
+  };
+}
+
+export interface CourierInput {
+  name: string;
+  phone: string | null;
+  active: boolean;
+}
+
+export async function listCouriers(tenantId: string): Promise<Courier[]> {
+  const data = await api<unknown>(`${base(tenantId)}/delivery/couriers`);
+  return unwrapList<unknown>(data, "couriers")
+    .map(normalizeCourier)
+    .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+}
+
+export async function createCourier(
+  tenantId: string,
+  input: CourierInput,
+): Promise<Courier> {
+  const data = await api<unknown>(`${base(tenantId)}/delivery/couriers`, {
+    method: "POST",
+    body: input,
+  });
+  return normalizeCourier(unwrapItem<unknown>(data, "courier"));
+}
+
+export async function updateCourier(
+  tenantId: string,
+  id: string,
+  input: Partial<CourierInput>,
+): Promise<Courier> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/delivery/couriers/${id}`,
+    { method: "PATCH", body: input },
+  );
+  return normalizeCourier(unwrapItem<unknown>(data, "courier"));
+}
+
+export async function listDeliveryCustomers(
+  tenantId: string,
+  query?: string,
+): Promise<DeliveryCustomer[]> {
+  const params = query?.trim()
+    ? `?q=${encodeURIComponent(query.trim())}`
+    : "";
+  const data = await api<unknown>(`${base(tenantId)}/customers${params}`);
+  return unwrapList<unknown>(data, "customers").map((raw) => {
+    const item = rec(raw);
+    const address = normalizeDeliveryAddress(item);
+    return {
+      id: String(item.id ?? ""),
+      name: pickStr(item, "name") ?? "Cliente",
+      phone: pickStr(item, "phone"),
+      addressText: address.text,
+      neighborhood: address.neighborhood,
+      ordersCount: pickNumOrNull(item, "ordersCount"),
+      totalSpentCents: pickNumOrNull(item, "totalSpentCents"),
+      lastOrderAt: pickStr(item, "lastOrderAt"),
+    };
+  });
+}
+
+// ---- Pedidos de delivery ----
+
+function normalizeDeliveryItems(
+  value: unknown,
+  deliveryFeeCents: number,
+): DeliveryOrderItem[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((raw) => {
+      const item = rec(raw);
+      return {
+        id: pickStr(item, "id"),
+        productId: pickStr(item, "productId"),
+        name: pickStr(item, "productName", "name") ?? "Item",
+        quantity: Math.max(1, pickNum(item, "quantity") || 1),
+        unitPriceCents: pickNum(item, "unitPriceCents"),
+        note: pickStr(item, "note"),
+        status: pickStr(item, "status"),
+      };
+    })
+    .filter((item) => item.status !== "cancelled")
+    // A taxa de entrega entra na comanda como item (station none):
+    // fora da lista de itens, ela já aparece na linha da taxa.
+    .filter(
+      (item) =>
+        !(
+          item.productId === null &&
+          item.name === "Taxa de entrega" &&
+          item.unitPriceCents === deliveryFeeCents
+        ),
+    )
+    .map(({ status: _status, ...item }) => item);
+}
+
+function normalizeDeliveryAddress(raw: Rec): DeliveryAddress {
+  const address = rec(raw.address);
+  const street = pickStr(address, "street");
+  const number = pickStr(address, "number");
+  const complement = pickStr(address, "complement");
+  const neighborhood =
+    pickStr(address, "neighborhood") ?? pickStr(raw, "neighborhood");
+  const city = pickStr(address, "city");
+  const reference = pickStr(address, "reference");
+  const parts = [
+    street && number ? `${street}, ${number}` : street,
+    complement,
+    neighborhood,
+    city,
+  ].filter(Boolean);
+  return {
+    street,
+    number,
+    complement,
+    neighborhood,
+    city,
+    reference,
+    text: parts.length > 0 ? parts.join(" · ") : null,
+  };
+}
+
+function normalizeDeliveryOrder(raw: unknown): DeliveryOrder {
+  const item = rec(raw);
+  const customer = rec(item.customer);
+  const courier = rec(item.courier);
+  const order = rec(item.order);
+  const deliveryFeeCents = pickNum(item, "deliveryFeeCents");
+  const items = normalizeDeliveryItems(order.items, deliveryFeeCents);
+  const itemsTotal = items.reduce(
+    (sum, line) => sum + line.unitPriceCents * line.quantity,
+    0,
+  );
+  const totalCents =
+    pickNumOrNull(item, "totalCents") ?? itemsTotal + deliveryFeeCents;
+  return {
+    id: String(pick(item, "id") ?? ""),
+    orderId: pickStr(item, "orderId"),
+    channelType: normalizeChannelType(pick(item, "channelType")),
+    status: normalizeDeliveryStatus(pick(item, "status")),
+    fulfillmentType:
+      pickStr(item, "fulfillment") === "pickup" ? "pickup" : "delivery",
+    customerName: pickStr(customer, "name"),
+    customerPhone: pickStr(customer, "phone"),
+    address: normalizeDeliveryAddress(item),
+    items,
+    subtotalCents: totalCents - deliveryFeeCents,
+    deliveryFeeCents,
+    totalCents,
+    paymentMethod: pickStr(item, "paymentMethod"),
+    prepaid: pickStr(item, "paymentChannel") === "online",
+    courierId: pickStr(item, "courierId") ?? pickStr(courier, "id"),
+    courierName: pickStr(courier, "name"),
+    code: pickStr(item, "code"),
+    externalId: pickStr(item, "externalId"),
+    note: pickStr(item, "note"),
+    cancelReason: pickStr(item, "cancelReason"),
+    simulated: pickBool(item, "sandbox") ?? false,
+    createdAt: pickStr(item, "receivedAt", "createdAt") ?? "",
+    updatedAt: pickStr(item, "updatedAt"),
+    estimatedMinutes: pickNumOrNull(item, "estimatedMinutes"),
+  };
+}
+
+export async function listDeliveryOrders(
+  tenantId: string,
+  status?: DeliveryOrderStatus,
+): Promise<DeliveryOrder[]> {
+  const query = status ? `?status=${encodeURIComponent(status)}` : "";
+  const data = await api<unknown>(
+    `${base(tenantId)}/delivery-orders${query}`,
+  );
+  return unwrapList<unknown>(data, "deliveryOrders")
+    .map(normalizeDeliveryOrder)
+    .filter((order) => order.id !== "")
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+}
+
+export type DeliveryOrderAction = "accept" | "reject" | "advance" | "cancel";
+
+export async function deliveryOrderAction(
+  tenantId: string,
+  orderId: string,
+  action: DeliveryOrderAction,
+  reason?: string,
+): Promise<DeliveryOrder | null> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/delivery-orders/${orderId}/${action}`,
+    { method: "POST", body: reason ? { reason } : {} },
+  );
+  const normalized = normalizeDeliveryOrder(
+    unwrapItem<unknown>(data, "deliveryOrder"),
+  );
+  return normalized.id ? normalized : null;
+}
+
+export async function assignDeliveryCourier(
+  tenantId: string,
+  orderId: string,
+  courierId: string | null,
+): Promise<void> {
+  await api(
+    `${base(tenantId)}/delivery-orders/${orderId}/assign-courier`,
+    { method: "POST", body: { courierId } },
+  );
+}
+
+/** Sandbox: gera um pedido simulado do canal (iFood/99/WhatsApp). */
+export async function simulateDeliveryOrder(
+  tenantId: string,
+  channelType: DeliveryChannelType,
+): Promise<DeliveryOrder | null> {
+  const data = await api<unknown>(`${base(tenantId)}/simulator/delivery`, {
+    method: "POST",
+    body: { channelType },
+  });
+  const normalized = normalizeDeliveryOrder(
+    unwrapItem<unknown>(data, "deliveryOrder"),
+  );
+  return normalized.id ? normalized : null;
+}
+
+/** Gera/rotaciona o token do delivery próprio (retornado uma única vez). */
+export async function createDeliveryPublicToken(
+  tenantId: string,
+): Promise<DeliveryPublicToken> {
+  const data = rec(
+    await api<unknown>(`${base(tenantId)}/delivery/public-token`, {
+      method: "POST",
+      body: {},
+    }),
+  );
+  return {
+    token: pickStr(data, "token"),
+    path: pickStr(data, "path"),
+    url: null,
+    exists: pickBool(data, "exists") ?? true,
+  };
+}
+
+// ---- Delivery próprio público (sem login) ----
+
+export async function getPublicDelivery(
+  token: string,
+): Promise<PublicDelivery> {
+  const data = await api<unknown>(
+    `/public/delivery/${encodeURIComponent(token)}`,
+    { auth: false },
+  );
+  const root = rec(data);
+  const tenant = rec(root.tenant);
+  const settingsRaw = rec(root.settings);
+  const config = rec(root.config);
+  const openingHours = Array.isArray(config.openingHours)
+    ? (config.openingHours as Rec[]).map((hour) => ({
+        weekday: pickNum(hour, "weekday"),
+        open: pickStr(hour, "open") ?? "",
+        close: pickStr(hour, "close") ?? "",
+      }))
+    : [];
+  const timezone = pickStr(config, "timezone") ?? "America/Sao_Paulo";
+  const { opensAt, closesAt } = todayHours(openingHours, timezone);
+  return {
+    tenant: { name: pickStr(tenant, "name") ?? "Estabelecimento" },
+    settings:
+      Object.keys(settingsRaw).length > 0
+        ? normalizePublicMenuSettings(
+            settingsRaw as Partial<PublicMenuSettings>,
+          )
+        : undefined,
+    config: {
+      enabled: pickBool(config, "enabled") ?? true,
+      acceptingOrders: pickBool(config, "open") ?? true,
+      acceptsDelivery: pickBool(config, "acceptsDelivery") ?? true,
+      acceptsPickup: pickBool(config, "acceptsPickup") ?? true,
+      defaultFeeCents:
+        config.defaultFeeCents === null
+          ? null
+          : pickNumOrNull(config, "defaultFeeCents"),
+      minOrderCents: pickNum(config, "minOrderCents"),
+      deliveryFees: Array.isArray(config.deliveryFees)
+        ? (config.deliveryFees as Rec[]).map((fee) => ({
+            neighborhood: pickStr(fee, "neighborhood") ?? "",
+            feeCents: pickNum(fee, "feeCents"),
+          }))
+        : [],
+      openingHours,
+      timezone,
+      opensAt,
+      closesAt,
+      estimatedMinutes: pickNumOrNull(config, "estimatedMinutes"),
+    },
+    categories: unwrapList<unknown>(root.categories, "categories")
+      .map((raw) => {
+        const category = rec(raw);
+        return {
+          id: String(category.id ?? ""),
+          name: pickStr(category, "name") ?? "Categoria",
+          sortOrder: pickNum(category, "sortOrder"),
+        };
+      })
+      .filter((category) => category.id !== ""),
+    products: unwrapList<unknown>(root.products, "products")
+      .map((raw) => {
+        const product = rec(raw);
+        return {
+          id: String(product.id ?? ""),
+          categoryId: String(product.categoryId ?? ""),
+          name: pickStr(product, "name") ?? "Produto",
+          description: pickStr(product, "description"),
+          priceCents: pickNum(product, "priceCents"),
+          active: true,
+        };
+      })
+      .filter((product) => product.id !== ""),
+  };
+}
+
+export interface PublicDeliveryOrderInput {
+  customerName: string;
+  customerPhone: string;
+  fulfillmentType: FulfillmentType;
+  address: {
+    street: string;
+    number: string;
+    complement?: string;
+    neighborhood: string;
+    reference?: string;
+  } | null;
+  paymentMethod?: string;
+  note?: string;
+  items: { productId: string; quantity: number; note?: string }[];
+}
+
+export async function submitPublicDeliveryOrder(
+  token: string,
+  input: PublicDeliveryOrderInput,
+): Promise<PublicDeliveryOrderResult> {
+  const data = await api<unknown>(
+    `/public/delivery/${encodeURIComponent(token)}/orders`,
+    {
+      method: "POST",
+      auth: false,
+      body: {
+        name: input.customerName,
+        phone: input.customerPhone,
+        fulfillment: input.fulfillmentType,
+        // Endereço estruturado; o bairro em address.neighborhood é de
+        // onde a API extrai a taxa de entrega. Retirada omite o campo
+        // (o schema não aceita null).
+        ...(input.address ? { address: input.address } : {}),
+        ...(input.paymentMethod
+          ? { paymentMethod: input.paymentMethod }
+          : {}),
+        ...(input.note ? { note: input.note } : {}),
+        items: input.items.map((item) => ({
+          productId: item.productId,
+          quantity: item.quantity,
+          ...(item.note ? { note: item.note } : {}),
+        })),
+      },
+    },
+  );
+  const root = rec(data);
+  const order = rec(root.deliveryOrder);
+  return {
+    trackingToken: pickStr(root, "trackingToken"),
+    code: pickStr(order, "code"),
+    trackingPath: pickStr(root, "trackingPath"),
+    status:
+      pick(order, "status") !== undefined
+        ? normalizeDeliveryStatus(pick(order, "status"))
+        : null,
+    totalCents: pickNumOrNull(order, "totalCents"),
+    estimatedMinutes: pickNumOrNull(order, "estimatedMinutes"),
+  };
+}
+
+export async function getPublicDeliveryTracking(
+  token: string,
+  trackingToken: string,
+): Promise<PublicDeliveryTracking> {
+  const data = await api<unknown>(
+    `/public/delivery/${encodeURIComponent(token)}/orders/${encodeURIComponent(trackingToken)}`,
+    { auth: false },
+  );
+  const root = rec(data);
+  const tenant = rec(root.tenant);
+  const deliveryFeeCents = pickNum(root, "deliveryFeeCents");
+  const items = normalizeDeliveryItems(root.items, deliveryFeeCents);
+  const totalCents = pickNum(root, "totalCents");
+  return {
+    code: pickStr(root, "code") ?? "",
+    status: normalizeDeliveryStatus(pick(root, "status")),
+    tenantName: pickStr(tenant, "name"),
+    fulfillmentType:
+      pickStr(root, "fulfillment") === "pickup" ? "pickup" : "delivery",
+    items,
+    subtotalCents: totalCents - deliveryFeeCents,
+    deliveryFeeCents,
+    totalCents,
+    estimatedMinutes: pickNumOrNull(root, "estimatedMinutes"),
+    courierName: pickStr(rec(root.courier), "name"),
+    createdAt: pickStr(root, "receivedAt"),
+    updatedAt: null,
+  };
+}
+
+// ---- Estoque ----
+
+function normalizeIngredient(raw: unknown): Ingredient {
+  const item = rec(raw);
+  const stockQuantity = pickNum(item, "stockQuantity");
+  const minStock = pickNum(item, "minStockQuantity");
+  const active = pickBool(item, "active") ?? true;
+  // Custo da API em milésimos de centavo/unidade -> centavos (fracionário).
+  const unitCostCents =
+    pickNumOrNull(item, "costMillicentsPerUnit") !== null
+      ? pickNum(item, "costMillicentsPerUnit") / 1000
+      : pickNum(item, "costCentsPerUnit");
+  return {
+    id: String(item.id ?? ""),
+    name: pickStr(item, "name") ?? "Insumo",
+    unit: pickStr(item, "unit") ?? "un",
+    stockQuantity,
+    minStock,
+    unitCostCents,
+    stockValueCents:
+      pickNumOrNull(item, "stockValueCents") ??
+      Math.round(stockQuantity * unitCostCents),
+    lowStock:
+      pickBool(item, "lowStock") ??
+      (active &&
+        (stockQuantity < 0 || (minStock > 0 && stockQuantity <= minStock))),
+    active,
+  };
+}
+
+export interface IngredientInput {
+  name: string;
+  unit: string;
+  minStock: number;
+  /** Custo por unidade em centavos (pode ser fracionário, ex.: 0,4/g). */
+  unitCostCents: number;
+  active: boolean;
+  /** Saldo inicial, só na criação. */
+  stockQuantity?: number;
+}
+
+function toApiIngredient(input: Partial<IngredientInput>): Rec {
+  const api: Rec = {};
+  if (input.name !== undefined) api.name = input.name;
+  if (input.unit !== undefined) api.unit = input.unit;
+  if (input.minStock !== undefined) api.minStockQuantity = input.minStock;
+  if (input.unitCostCents !== undefined) {
+    api.costMillicentsPerUnit = Math.round(input.unitCostCents * 1000);
+  }
+  if (input.active !== undefined) api.active = input.active;
+  return api;
+}
+
+export async function listIngredients(
+  tenantId: string,
+): Promise<Ingredient[]> {
+  const data = await api<unknown>(`${base(tenantId)}/ingredients`);
+  return unwrapList<unknown>(data, "ingredients")
+    .map(normalizeIngredient)
+    .filter((ingredient) => ingredient.id !== "")
+    .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+}
+
+export async function createIngredient(
+  tenantId: string,
+  input: IngredientInput,
+): Promise<Ingredient> {
+  const body = toApiIngredient(input);
+  if (input.stockQuantity !== undefined && input.stockQuantity > 0) {
+    body.initialQuantity = input.stockQuantity;
+    body.initialTotalCostCents = Math.round(
+      input.stockQuantity * input.unitCostCents,
+    );
+  }
+  const data = await api<unknown>(`${base(tenantId)}/ingredients`, {
+    method: "POST",
+    body,
+  });
+  return normalizeIngredient(unwrapItem<unknown>(data, "ingredient"));
+}
+
+export async function updateIngredient(
+  tenantId: string,
+  id: string,
+  input: Partial<IngredientInput>,
+): Promise<Ingredient> {
+  const data = await api<unknown>(`${base(tenantId)}/ingredients/${id}`, {
+    method: "PATCH",
+    body: toApiIngredient(input),
+  });
+  return normalizeIngredient(unwrapItem<unknown>(data, "ingredient"));
+}
+
+export async function deleteIngredient(
+  tenantId: string,
+  id: string,
+): Promise<void> {
+  await api(`${base(tenantId)}/ingredients/${id}`, { method: "DELETE" });
+}
+
+function normalizeRecipe(raw: unknown, productId: string): ProductRecipe {
+  const root = rec(raw);
+  const recipe = rec(root.recipe ?? root);
+  const itemsRaw = recipe.items;
+  const items: RecipeItem[] = Array.isArray(itemsRaw)
+    ? itemsRaw
+        .map((entry) => {
+          const item = rec(entry);
+          return {
+            ingredientId: pickStr(item, "ingredientId") ?? "",
+            ingredientName: pickStr(item, "ingredientName"),
+            unit: pickStr(item, "unit"),
+            quantity: pickNum(item, "quantity"),
+            costCents: pickNumOrNull(item, "costCents"),
+          };
+        })
+        .filter((item) => item.ingredientId !== "")
+    : [];
+  return {
+    productId: pickStr(recipe, "productId") ?? productId,
+    items,
+    cmvCents: pickNumOrNull(recipe, "cmvCents"),
+  };
+}
+
+export async function getProductRecipe(
+  tenantId: string,
+  productId: string,
+): Promise<ProductRecipe> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/products/${productId}/recipe`,
+  );
+  return normalizeRecipe(data, productId);
+}
+
+export async function updateProductRecipe(
+  tenantId: string,
+  productId: string,
+  items: { ingredientId: string; quantity: number }[],
+): Promise<ProductRecipe> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/products/${productId}/recipe`,
+    { method: "PUT", body: { items } },
+  );
+  return normalizeRecipe(data, productId);
+}
+
+function normalizeMovementType(value: unknown): StockMovementType {
+  switch (String(value ?? "").toLowerCase()) {
+    case "perda":
+      return "loss";
+    case "ajuste":
+      return "adjustment";
+    case "saida":
+      return "out";
+    default:
+      return "in";
+  }
+}
+
+function normalizeStockMovement(
+  raw: unknown,
+  ingredientById?: Map<string, Ingredient>,
+): StockMovement {
+  const item = rec(raw);
+  const ingredientId = pickStr(item, "ingredientId");
+  const ingredient = ingredientId
+    ? ingredientById?.get(ingredientId)
+    : undefined;
+  return {
+    id: String(item.id ?? ""),
+    ingredientId,
+    ingredientName: ingredient?.name ?? null,
+    type: normalizeMovementType(pick(item, "type")),
+    quantity: pickNum(item, "quantity"),
+    unit: ingredient?.unit ?? null,
+    reason: pickStr(item, "reason"),
+    totalCostCents: pickNumOrNull(item, "totalCostCents"),
+    createdAt: pickStr(item, "createdAt") ?? "",
+  };
+}
+
+export interface StockMovementInput {
+  type: "in" | "adjustment" | "loss";
+  /**
+   * in/loss: quantidade movimentada. adjustment: saldo contado final
+   * (a API recebe o delta com sinal, calculado com currentStock).
+   */
+  quantity: number;
+  reason?: string;
+  /** Custo por unidade desta entrada, em centavos (fracionário ok). */
+  unitCostCents?: number;
+  /** Saldo atual, obrigatório para converter ajuste em delta. */
+  currentStock?: number;
+}
+
+export async function createStockMovement(
+  tenantId: string,
+  ingredientId: string,
+  input: StockMovementInput,
+): Promise<StockMovement> {
+  if (input.type === "in") {
+    // Entrada recalcula o custo médio ponderado na API.
+    const data = await api<unknown>(
+      `${base(tenantId)}/ingredients/${ingredientId}/entries`,
+      {
+        method: "POST",
+        body: {
+          quantity: input.quantity,
+          totalCostCents: Math.round(
+            input.quantity * (input.unitCostCents ?? 0),
+          ),
+          ...(input.reason ? { reason: input.reason } : {}),
+        },
+      },
+    );
+    return normalizeStockMovement(unwrapItem<unknown>(data, "movement"));
+  }
+  const quantity =
+    input.type === "adjustment"
+      ? Math.round((input.quantity - (input.currentStock ?? 0)) * 1000) /
+        1000
+      : input.quantity;
+  const data = await api<unknown>(
+    `${base(tenantId)}/ingredients/${ingredientId}/movements`,
+    {
+      method: "POST",
+      body: {
+        type: input.type === "adjustment" ? "ajuste" : "perda",
+        quantity,
+        reason: input.reason ?? "",
+      },
+    },
+  );
+  return normalizeStockMovement(unwrapItem<unknown>(data, "movement"));
+}
+
+export async function listStockMovements(
+  tenantId: string,
+): Promise<StockMovement[]> {
+  const [data, ingredients] = await Promise.all([
+    api<unknown>(`${base(tenantId)}/stock/movements`),
+    listIngredients(tenantId).catch(() => [] as Ingredient[]),
+  ]);
+  const byId = new Map(ingredients.map((i) => [i.id, i]));
+  return unwrapList<unknown>(data, "movements")
+    .map((raw) => normalizeStockMovement(raw, byId))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export async function getStockCmv(
+  tenantId: string,
+  range: DashboardRange,
+): Promise<StockCmv> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/stock/cmv?${periodParams(range).toString()}`,
+  );
+  const root = rec(data);
+  const byIngredientRaw = root.byIngredient;
+  return {
+    range,
+    cmvCents: pickNum(root, "cmvCents"),
+    lossCents: pickNum(root, "lossCents"),
+    revenueCents: pickNumOrNull(root, "grossRevenueCents"),
+    cmvPercent: pickNumOrNull(root, "cmvPercentOfSales"),
+    byIngredient: Array.isArray(byIngredientRaw)
+      ? byIngredientRaw.map((entry) => {
+          const item = rec(entry);
+          return {
+            ingredientId: pickStr(item, "ingredientId"),
+            name: pickStr(item, "ingredientName") ?? "Insumo",
+            unit: pickStr(item, "unit"),
+            quantity: pickNum(item, "quantity"),
+            cmvCents: pickNum(item, "cmvCents"),
+            lossCents: pickNum(item, "lossCents"),
+          };
+        })
+      : [],
+  };
+}
+
+// ---- Financeiro ----
+
+function normalizeFinancialEntry(raw: unknown): FinancialEntry {
+  const item = rec(raw);
+  return {
+    id: String(item.id ?? ""),
+    type: pickStr(item, "type") === "despesa" ? "expense" : "income",
+    category: pickStr(item, "category"),
+    description:
+      pickStr(item, "description") ||
+      pickStr(item, "category") ||
+      "Lançamento",
+    amountCents: Math.abs(pickNum(item, "amountCents")),
+    dueDate: pickStr(item, "dueDate"),
+    paidAt: pickStr(item, "paidAt"),
+    createdAt: pickStr(item, "createdAt"),
+  };
+}
+
+export interface FinancialEntryInput {
+  type: FinancialEntryType;
+  category: string | null;
+  description: string;
+  amountCents: number;
+  dueDate: string | null;
+  /** YYYY-MM-DD ou ISO; a API guarda só a data. */
+  paidAt: string | null;
+}
+
+function toApiFinancialEntry(
+  input: Partial<FinancialEntryInput>,
+  creating: boolean,
+): Rec {
+  const api: Rec = {};
+  if (input.type !== undefined) {
+    api.type = input.type === "expense" ? "despesa" : "receita";
+  }
+  if (input.category !== undefined || creating) {
+    // Categoria é obrigatória na API: sem ela, usa a descrição/tipo.
+    api.category =
+      input.category?.trim() ||
+      input.description?.trim() ||
+      (input.type === "income" ? "Outras receitas" : "Outras despesas");
+  }
+  if (input.description !== undefined) api.description = input.description;
+  if (input.amountCents !== undefined) {
+    api.amountCents = Math.round(input.amountCents);
+  }
+  if (input.dueDate !== undefined || creating) {
+    api.dueDate = (input.dueDate ?? new Date().toISOString()).slice(0, 10);
+  }
+  if (input.paidAt !== undefined) {
+    api.paidAt = input.paidAt ? input.paidAt.slice(0, 10) : null;
+  }
+  return api;
+}
+
+export async function listFinancialEntries(
+  tenantId: string,
+): Promise<FinancialEntry[]> {
+  const data = await api<unknown>(`${base(tenantId)}/finance/entries`);
+  return unwrapList<unknown>(data, "entries")
+    .map(normalizeFinancialEntry)
+    .filter((entry) => entry.id !== "")
+    .sort((a, b) => (a.dueDate ?? "").localeCompare(b.dueDate ?? ""));
+}
+
+export async function createFinancialEntry(
+  tenantId: string,
+  input: FinancialEntryInput,
+): Promise<FinancialEntry> {
+  const data = await api<unknown>(`${base(tenantId)}/finance/entries`, {
+    method: "POST",
+    body: toApiFinancialEntry(input, true),
+  });
+  return normalizeFinancialEntry(unwrapItem<unknown>(data, "entry"));
+}
+
+export async function updateFinancialEntry(
+  tenantId: string,
+  id: string,
+  input: Partial<FinancialEntryInput>,
+): Promise<FinancialEntry> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/finance/entries/${id}`,
+    { method: "PATCH", body: toApiFinancialEntry(input, false) },
+  );
+  return normalizeFinancialEntry(unwrapItem<unknown>(data, "entry"));
+}
+
+export async function deleteFinancialEntry(
+  tenantId: string,
+  id: string,
+): Promise<void> {
+  await api(`${base(tenantId)}/finance/entries/${id}`, {
+    method: "DELETE",
+  });
+}
+
+const SALES_CHANNEL_LABELS: Record<string, string> = {
+  salao: "Salão",
+  balcao: "Balcão",
+  retirada: "Retirada",
+  delivery: "Delivery (manual)",
+  ifood: "iFood",
+  "99food": "99Food",
+  whatsapp: "WhatsApp",
+  proprio: "Delivery próprio",
+};
+
+/**
+ * Resumo financeiro montado dos quatro endpoints reais:
+ * dre (competência) + cash-flow (caixa) + sales-by-channel + accounts.
+ */
+export async function getFinancialSummary(
+  tenantId: string,
+  range: DashboardRange,
+): Promise<FinancialSummary> {
+  const params = periodParams(range).toString();
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const [dreData, flowData, channelData, accountsData] = await Promise.all([
+    api<unknown>(`${base(tenantId)}/finance/dre?${params}`),
+    api<unknown>(`${base(tenantId)}/finance/cash-flow?${params}`),
+    api<unknown>(`${base(tenantId)}/finance/sales-by-channel?${params}`),
+    api<unknown>(
+      `${base(tenantId)}/finance/accounts${tz ? `?tz=${encodeURIComponent(tz)}` : ""}`,
+    ),
+  ]);
+  const dre = rec(dreData);
+  const grossRevenueCents = pickNum(dre, "grossRevenueCents");
+  const otherRevenueCents = pickNum(dre, "otherRevenueCents");
+  const revenueCents =
+    pickNumOrNull(dre, "totalRevenueCents") ??
+    grossRevenueCents + otherRevenueCents;
+  const cmvCents = pickNum(dre, "cmvCents");
+  const lossCents = pickNum(dre, "lossCents");
+  const channelFeesCents = pickNum(dre, "channelFeesCents");
+  const expensesCents = pickNum(dre, "totalExpensesCents");
+  const resultCents =
+    pickNumOrNull(dre, "resultCents") ??
+    revenueCents - cmvCents - lossCents - channelFeesCents - expensesCents;
+
+  const expensesByCategory = Array.isArray(dre.expensesByCategory)
+    ? (dre.expensesByCategory as Rec[]).map((row) => ({
+        category: pickStr(row, "category") ?? "Despesa",
+        totalCents: pickNum(row, "totalCents"),
+      }))
+    : [];
+  const dreLines: FinancialSummary["dre"] = [
+    { label: "Receita de vendas", amountCents: grossRevenueCents, kind: "in" },
+    ...(otherRevenueCents !== 0
+      ? [
+          {
+            label: "Outras receitas",
+            amountCents: otherRevenueCents,
+            kind: "in" as const,
+          },
+        ]
+      : []),
+    { label: "CMV (custo da mercadoria)", amountCents: -cmvCents, kind: "out" },
+    ...(lossCents !== 0
+      ? [{ label: "Perdas de estoque", amountCents: -lossCents, kind: "out" as const }]
+      : []),
+    ...(channelFeesCents !== 0
+      ? [
+          {
+            label: "Taxas de canal (delivery)",
+            amountCents: -channelFeesCents,
+            kind: "out" as const,
+          },
+        ]
+      : []),
+    ...(expensesByCategory.length > 0
+      ? expensesByCategory.map((row) => ({
+          label: `Despesa: ${row.category}`,
+          amountCents: -row.totalCents,
+          kind: "out" as const,
+        }))
+      : expensesCents !== 0
+        ? [
+            {
+              label: "Despesas operacionais",
+              amountCents: -expensesCents,
+              kind: "out" as const,
+            },
+          ]
+        : []),
+    { label: "Resultado do período", amountCents: resultCents, kind: "total" },
+  ];
+
+  const flow = rec(flowData);
+  const cashFlow = Array.isArray(flow.days)
+    ? (flow.days as Rec[]).map((day) => ({
+        bucket: pickStr(day, "date") ?? "",
+        incomeCents: pickNum(day, "inflowCents"),
+        expenseCents: pickNum(day, "outflowCents"),
+        netCents: pickNum(day, "balanceCents"),
+      }))
+    : [];
+
+  const channelsRoot = rec(channelData);
+  const salesByChannel = Array.isArray(channelsRoot.channels)
+    ? (channelsRoot.channels as Rec[]).map((row) => {
+        const channel = pickStr(row, "channel") ?? "delivery";
+        return {
+          channelType: channel as FinancialSummary["salesByChannel"][number]["channelType"],
+          label: SALES_CHANNEL_LABELS[channel] ?? channel,
+          orders: pickNum(row, "orders"),
+          totalCents: pickNum(row, "grossCents"),
+          feePercent: pickNumOrNull(row, "feePercent"),
+          feeCents: pickNum(row, "estimatedFeeCents"),
+        };
+      })
+    : [];
+
+  const accounts = rec(accountsData);
+  const upcoming = [
+    ...unwrapList<unknown>(rec(accounts.payable).entries, "entries"),
+    ...unwrapList<unknown>(rec(accounts.receivable).entries, "entries"),
+  ]
+    .map(normalizeFinancialEntry)
+    .filter((entry) => entry.id !== "" && !entry.paidAt)
+    .sort((a, b) => (a.dueDate ?? "").localeCompare(b.dueDate ?? ""));
+
+  return {
+    range,
+    revenueCents,
+    cmvCents,
+    expensesCents,
+    channelFeesCents,
+    resultCents,
+    dre: dreLines,
+    cashFlow,
+    salesByChannel,
+    upcoming,
+  };
+}
+
+/** Baixa o CSV do período (download no navegador). */
+export async function downloadFinancialCsv(
+  tenantId: string,
+  range: DashboardRange,
+): Promise<void> {
+  const csv = await apiText(
+    `${base(tenantId)}/finance/export.csv?${periodParams(range).toString()}`,
+  );
+  // A API já manda BOM p/ Excel pt-BR; não duplica.
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `olho-certo-financeiro-${range}.csv`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }

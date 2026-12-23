@@ -888,3 +888,410 @@ export interface EdgeDevice {
   version: string | null;
   createdAt: string | null;
 }
+
+// ---- Fase 6: delivery, estoque e financeiro ----
+// Contrato real da API (migration 0009): dinheiro em centavos, canal
+// próprio = "proprio", status "dispatched" (sem "rejected": recusar é
+// cancelar um pedido recebido). resources.ts traduz só o que a UI
+// apresenta diferente (horário abre/fecha, custo em R$) — os nomes de
+// campo abaixo são os da API sempre que possível.
+
+export type DeliveryChannelType = "ifood" | "99food" | "whatsapp" | "proprio";
+
+export const DELIVERY_CHANNEL_LABELS: Record<DeliveryChannelType, string> = {
+  ifood: "iFood",
+  "99food": "99Food",
+  whatsapp: "WhatsApp",
+  proprio: "Delivery próprio",
+};
+
+export const DELIVERY_CHANNEL_ORDER: DeliveryChannelType[] = [
+  "ifood",
+  "99food",
+  "whatsapp",
+  "proprio",
+];
+
+export interface NeighborhoodFee {
+  neighborhood: string;
+  feeCents: number;
+}
+
+export interface OpeningHour {
+  /** 0 = domingo … 6 = sábado. */
+  weekday: number;
+  /** "HH:MM"; close <= open vira a madrugada. */
+  open: string;
+  close: string;
+}
+
+/**
+ * Config do canal como a API guarda (zod estrito: chave desconhecida =
+ * 400). opensAt/closesAt são só da UI: resources.ts converte para
+ * openingHours com o mesmo horário todos os dias ao salvar, e deriva
+ * abre/fecha do dia ao ler. merchantId/productMap/timezone não têm UI
+ * ainda, mas fazem round-trip para o PATCH (que substitui a config
+ * inteira) não apagá-los.
+ */
+export interface DeliveryChannelConfig {
+  autoAccept?: boolean;
+  estimatedMinutes?: number;
+  /** Comissão do canal (%) p/ DRE/vendas por canal. */
+  feePercent?: number;
+  merchantId?: string;
+  productMap?: Record<string, string>;
+  minOrderCents?: number;
+  /** Taxas por bairro (delivery próprio). */
+  deliveryFees?: NeighborhoodFee[];
+  /** Taxa p/ bairro fora da lista; null/ausente = bairro não atendido. */
+  defaultFeeCents?: number | null;
+  openingHours?: OpeningHour[];
+  timezone?: string;
+  acceptsDelivery?: boolean;
+  acceptsPickup?: boolean;
+  /** UI: abre às "HH:MM" (vira openingHours todos os dias). */
+  opensAt?: string | null;
+  /** UI: fecha às "HH:MM". */
+  closesAt?: string | null;
+}
+
+export interface DeliveryChannel {
+  /** null = canal ainda não criado na API (salvar faz POST). */
+  id: string | null;
+  type: DeliveryChannelType;
+  enabled: boolean;
+  config: DeliveryChannelConfig;
+  /** Canal externo simulado/sandbox (sem integração real ainda). */
+  simulated: boolean;
+  /** Delivery próprio já tem link público gerado. */
+  hasPublicToken: boolean;
+}
+
+export type DeliveryOrderStatus =
+  | "received"
+  | "accepted"
+  | "preparing"
+  | "ready"
+  | "dispatched"
+  | "delivered"
+  | "cancelled";
+
+export const DELIVERY_STATUS_LABELS: Record<DeliveryOrderStatus, string> = {
+  received: "Recebido",
+  accepted: "Aceito",
+  preparing: "Preparando",
+  ready: "Pronto",
+  dispatched: "Saiu para entrega",
+  delivered: "Entregue",
+  cancelled: "Cancelado",
+};
+
+/** Colunas do kanban, na ordem do fluxo. */
+export const DELIVERY_KANBAN_STATUSES: DeliveryOrderStatus[] = [
+  "received",
+  "accepted",
+  "preparing",
+  "ready",
+  "dispatched",
+  "delivered",
+];
+
+/** Status que contam como pedido ativo (badge do menu). */
+export const DELIVERY_ACTIVE_STATUSES: DeliveryOrderStatus[] = [
+  "received",
+  "accepted",
+  "preparing",
+  "ready",
+  "dispatched",
+];
+
+export type FulfillmentType = "delivery" | "pickup";
+
+export const FULFILLMENT_LABELS: Record<FulfillmentType, string> = {
+  delivery: "Entrega",
+  pickup: "Retirada",
+};
+
+export interface DeliveryOrderItem {
+  id: string | null;
+  productId: string | null;
+  name: string;
+  quantity: number;
+  unitPriceCents: number;
+  note: string | null;
+}
+
+export interface DeliveryAddress {
+  street: string | null;
+  number: string | null;
+  complement: string | null;
+  neighborhood: string | null;
+  city: string | null;
+  reference: string | null;
+  /** Endereço formatado para exibição. */
+  text: string | null;
+}
+
+export interface DeliveryOrder {
+  id: string;
+  /** Id da comanda subjacente (impressão/KDS). */
+  orderId: string | null;
+  channelType: DeliveryChannelType;
+  status: DeliveryOrderStatus;
+  fulfillmentType: FulfillmentType;
+  customerName: string | null;
+  customerPhone: string | null;
+  address: DeliveryAddress;
+  items: DeliveryOrderItem[];
+  subtotalCents: number;
+  deliveryFeeCents: number;
+  totalCents: number;
+  paymentMethod: string | null;
+  /** Já pago pelo canal (paymentChannel=online) vs. pagar na entrega. */
+  prepaid: boolean;
+  courierId: string | null;
+  courierName: string | null;
+  /** Código curto do pedido na API (ex.: OC-7K2P9Q). */
+  code: string | null;
+  /** Id do pedido no canal externo, quando houver. */
+  externalId: string | null;
+  note: string | null;
+  cancelReason: string | null;
+  simulated: boolean;
+  createdAt: string;
+  updatedAt: string | null;
+  estimatedMinutes: number | null;
+}
+
+export interface Courier {
+  id: string;
+  name: string;
+  phone: string | null;
+  active: boolean;
+}
+
+export interface DeliveryCustomer {
+  id: string;
+  name: string;
+  phone: string | null;
+  addressText: string | null;
+  neighborhood: string | null;
+  ordersCount: number | null;
+  totalSpentCents: number | null;
+  lastOrderAt: string | null;
+}
+
+/** Resposta do link público (token mostrado uma única vez). */
+export interface DeliveryPublicToken {
+  token: string | null;
+  path: string | null;
+  url: string | null;
+  exists: boolean;
+}
+
+/** Cardápio + config do delivery próprio (público, sem login). */
+export interface PublicDelivery {
+  tenant: { name: string };
+  settings?: PublicMenuSettings;
+  config: {
+    enabled: boolean;
+    /** false fora do horário / canal desligado: bloqueia envio. */
+    acceptingOrders: boolean;
+    acceptsDelivery: boolean;
+    acceptsPickup: boolean;
+    /** Taxa p/ bairro fora da lista; null = bairro não atendido. */
+    defaultFeeCents: number | null;
+    minOrderCents: number;
+    deliveryFees: NeighborhoodFee[];
+    openingHours: OpeningHour[];
+    timezone: string;
+    /** Horário de hoje derivado de openingHours (exibição). */
+    opensAt: string | null;
+    closesAt: string | null;
+    estimatedMinutes: number | null;
+  };
+  categories: { id: string; name: string; sortOrder: number }[];
+  products: {
+    id: string;
+    categoryId: string;
+    name: string;
+    description: string | null;
+    priceCents: number;
+    active: boolean;
+  }[];
+}
+
+export interface PublicDeliveryOrderResult {
+  /** Token de acompanhamento (credencial do link de tracking). */
+  trackingToken: string | null;
+  /** Código curto de referência (ex.: OC-7K2P9Q), só para exibição. */
+  code: string | null;
+  trackingPath: string | null;
+  status: DeliveryOrderStatus | null;
+  totalCents: number | null;
+  estimatedMinutes: number | null;
+}
+
+/** Acompanhamento público (token da loja + trackingToken do pedido). */
+export interface PublicDeliveryTracking {
+  code: string;
+  status: DeliveryOrderStatus;
+  tenantName: string | null;
+  fulfillmentType: FulfillmentType;
+  items: DeliveryOrderItem[];
+  subtotalCents: number;
+  deliveryFeeCents: number;
+  totalCents: number;
+  estimatedMinutes: number | null;
+  courierName: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+// ---- Estoque ----
+
+/** Unidades da API: grama, mililitro ou unidade (custo em milésimos). */
+export type IngredientUnit = "g" | "ml" | "un";
+
+export const INGREDIENT_UNIT_LABELS: Record<IngredientUnit, string> = {
+  g: "grama",
+  ml: "mililitro",
+  un: "unidade",
+};
+
+export interface Ingredient {
+  id: string;
+  name: string;
+  unit: string;
+  /** Saldo atual na unidade do insumo (pode ser decimal/negativo). */
+  stockQuantity: number;
+  /** Estoque mínimo: no mínimo ou abaixo acende o alerta. */
+  minStock: number;
+  /**
+   * Custo médio por unidade, em centavos (pode ser fracionário: a API
+   * guarda milésimos de centavo — ex.: farinha R$ 4,00/kg = 0,4 centavo/g).
+   */
+  unitCostCents: number;
+  /** Saldo × custo, calculado pela API. */
+  stockValueCents: number;
+  lowStock: boolean;
+  active: boolean;
+}
+
+export interface RecipeItem {
+  ingredientId: string;
+  ingredientName: string | null;
+  unit: string | null;
+  quantity: number;
+  /** Custo da linha (quantidade × custo do insumo), quando calculado. */
+  costCents: number | null;
+}
+
+export interface ProductRecipe {
+  productId: string;
+  items: RecipeItem[];
+  /** CMV do produto (soma da ficha), quando a API calcular. */
+  cmvCents: number | null;
+}
+
+/** entrada/saida/ajuste/perda da API, traduzidos para a UI. */
+export type StockMovementType = "in" | "adjustment" | "loss" | "out";
+
+export const STOCK_MOVEMENT_LABELS: Record<StockMovementType, string> = {
+  in: "Entrada",
+  adjustment: "Ajuste",
+  loss: "Perda",
+  out: "Baixa por venda",
+};
+
+export interface StockMovement {
+  id: string;
+  ingredientId: string | null;
+  ingredientName: string | null;
+  type: StockMovementType;
+  /** Positiva em entrada/saída/perda; delta com sinal em ajuste. */
+  quantity: number;
+  unit: string | null;
+  reason: string | null;
+  totalCostCents: number | null;
+  createdAt: string;
+}
+
+export interface StockCmv {
+  range: string;
+  cmvCents: number;
+  lossCents: number;
+  revenueCents: number | null;
+  /** CMV como % da receita; null sem receita no período. */
+  cmvPercent: number | null;
+  byIngredient: {
+    ingredientId: string | null;
+    name: string;
+    unit: string | null;
+    quantity: number;
+    cmvCents: number;
+    lossCents: number;
+  }[];
+}
+
+// ---- Financeiro ----
+
+export type FinancialEntryType = "income" | "expense";
+
+export const FINANCIAL_ENTRY_TYPE_LABELS: Record<FinancialEntryType, string> = {
+  income: "Receita",
+  expense: "Despesa",
+};
+
+export interface FinancialEntry {
+  id: string;
+  type: FinancialEntryType;
+  category: string | null;
+  description: string;
+  amountCents: number;
+  /** Vencimento YYYY-MM-DD. */
+  dueDate: string | null;
+  /** Data do pagamento/recebimento YYYY-MM-DD; null = em aberto. */
+  paidAt: string | null;
+  createdAt: string | null;
+}
+
+export type SalesChannelType =
+  | "salao"
+  | "balcao"
+  | "retirada"
+  | "delivery"
+  | DeliveryChannelType;
+
+export interface FinancialSummary {
+  range: string;
+  revenueCents: number;
+  cmvCents: number;
+  /** Despesas operacionais (sem CMV e sem taxas de canal). */
+  expensesCents: number;
+  channelFeesCents: number;
+  /** Resultado = receita − CMV − perdas − taxas − despesas. */
+  resultCents: number;
+  /** DRE simplificado montado de /finance/dre, linha a linha. */
+  dre: { label: string; amountCents: number; kind: "in" | "out" | "total" }[];
+  cashFlow: {
+    bucket: string;
+    incomeCents: number;
+    expenseCents: number;
+    netCents: number;
+  }[];
+  salesByChannel: {
+    channelType: SalesChannelType;
+    label: string;
+    orders: number;
+    totalCents: number;
+    feePercent: number | null;
+    feeCents: number;
+  }[];
+  /** Contas a pagar/receber em aberto (de /finance/accounts). */
+  upcoming: FinancialEntry[];
+}
+
+/** Estoque e financeiro: só dono/gerente (mesmo padrão de escrita). */
+export const canManageStock = canWrite;
+export const canManageFinance = canWrite;

@@ -81,11 +81,16 @@ PostgreSQL pode ser local ou o `docker-compose.yml` da raiz (máquina do Julio).
    NFC-e/SAT/MFE com DANFE simplificado e fila ESC/POS — interfaces
    plugáveis com provedores **simulados (sandbox)**; o que falta para os
    reais está em `integracoes.md`.
-5. **Câmera/alertas**: edge Python RTSP/ONVIF, zonas por mesa, motor de
-   regras (`services/camera-edge/alerts.py`) ligado aos eventos reais,
-   painel de alertas. Vídeo fica na rede do cliente; sobem só eventos.
-6. **Delivery/integrações**: iFood/99Food, delivery próprio/WhatsApp,
-   estoque/CMV, financeiro/DRE, fidelidade, multi-loja avançado/BI.
+5. **Câmera/alertas** ✅: edge Python RTSP/ONVIF, zonas por mesa, motor
+   de regras ligado aos eventos reais, painel de alertas. Vídeo fica na
+   rede do cliente; sobem só eventos.
+6. **Delivery/estoque/financeiro** ✅: canais iFood/99Food/WhatsApp
+   simulados (webhook HMAC idempotente + simulador) e delivery próprio
+   funcional (link público), pedidos como comandas integradas ao KDS,
+   estoque com ficha técnica/custo médio/CMV, financeiro com
+   DRE/fluxo/contas/vendas por canal/CSV (migration 0009; ver
+   `delivery-estoque-financeiro.md`). Fidelidade e multi-loja
+   avançado/BI ficam para evolução.
 
 ## Offline-first (futuro, desenhado desde já)
 

@@ -24,6 +24,7 @@ const app = buildApp(store, {
   jwtSecret: config.jwtSecret,
   corsOrigins: config.corsOrigins,
   pixWebhookSecret: config.pixWebhookSecret,
+  deliveryWebhookSecret: config.deliveryWebhookSecret,
   platformAdminEmails: config.platformAdminEmails,
   appBaseUrl: config.appBaseUrl,
   nodeEnv: config.nodeEnv,
