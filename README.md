@@ -6,7 +6,11 @@ Takeat, Sischef, Colibri/TOTVS) e com um diferencial: **visão computacional no
 salão** para detectar mesa vaga, cliente esperando, mesa pedindo atenção e
 outros eventos, cruzando câmera + estado do pedido no PDV.
 
-> Status: **Painel Plataforma (vendedor)** implementado sobre a
+> Status: **Cardápio interativo configurável** (coletivo × individual
+> × ambos, comanda por pessoa, Pix simulado pelo celular, folha de
+> QRs p/ imprimir; migration 0011; ver
+> `docs/cardapio-interativo.md`) sobre o **Painel Plataforma
+> (vendedor)**, sobre a
 > **Fase 6 — delivery, estoque/CMV e financeiro** (planos com
 > limites/recursos aplicados, assinaturas, cobrança **simulada** com
 > régua trial→inadimplente→graça→suspensão→reativação, MRR/churn,
@@ -33,7 +37,7 @@ outros eventos, cruzando câmera + estado do pedido no PDV.
 > (sandbox)**: nenhum provedor real conectado, nenhuma nota com valor
 > fiscal). Dashboard interativo do estabelecimento, admin do SaaS
 > (planos/status, suspender/reativar), convite de membro por link e
-> recuperação de senha. 86 testes de API + 27 do camera-edge passando.
+> recuperação de senha. 104 testes de API + 27 do camera-edge passando.
 Nome de trabalho:
 > **Olho Certo** ("Seu salão, no olho certo."). Arquitetura e roadmap:
 > [`docs/arquitetura.md`](docs/arquitetura.md); adaptadores:
@@ -66,7 +70,10 @@ painel do vendedor: [`docs/plataforma-vendedor.md`](docs/plataforma-vendedor.md)
   valor aberto, garçom responsável, fila de espera.
 - **Comanda eletrônica / App Garçom**: lançamento pelo celular/tablet,
   adicionais, observações, transferência/junção de mesas, chamada da mesa.
-- **Cardápio digital QR**: cliente pede, chama garçom e pede a conta pela mesa.
+- **Cardápio digital QR interativo**: modo coletivo (comanda da mesa),
+  individual (comanda por pessoa, conta/Pix separados) ou ambos —
+  cliente pede, acompanha o status ao vivo, chama garçom e pede/paga
+  a conta pelo celular (ver `docs/cardapio-interativo.md`).
 - **KDS (cozinha/bar)**: fila por praça, tempos por status, repique, impressão
   remota térmica (ESC/POS) como fallback.
 - **Catálogo**: categorias, produtos, adicionais, combos, pizza meio a meio,
@@ -130,7 +137,7 @@ Dois processos em dev: **API na porta 3333** e **web na porta 5173**.
 # terminal 1 — API (Node 24 + Fastify + PostgreSQL 16)
 cd services/api
 npm install
-npm test                                  # 86 testes, store em memória
+npm test                                  # 104 testes, store em memória
 cp .env.example .env                      # ajuste DATABASE_URL/JWT_SECRET
 export $(grep -v '^#' .env | xargs)
 npm run migrate && npm run dev            # http://localhost:3333/health

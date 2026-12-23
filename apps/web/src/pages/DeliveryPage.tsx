@@ -117,6 +117,7 @@ export function DeliveryPage() {
   const now = useNow(1000);
   const tenantId = activeTenant?.id;
   const writable = canWrite(activeTenant?.role);
+  const canOperate = activeTenant?.role !== "kitchen";
 
   const [tab, setTab] = useState<Tab>("orders");
   const [orders, setOrders] = useState<DeliveryOrder[] | null>(null);
@@ -130,7 +131,7 @@ export function DeliveryPage() {
   const [reason, setReason] = useState("");
 
   const load = useCallback(async () => {
-    if (!tenantId) return;
+    if (!tenantId || !canOperate) return;
     try {
       const [loadedOrders, loadedCouriers] = await Promise.all([
         listDeliveryOrders(tenantId),
@@ -142,13 +143,13 @@ export function DeliveryPage() {
     } catch (err) {
       setError(errorMessage(err));
     }
-  }, [tenantId]);
+  }, [tenantId, canOperate]);
 
   useEffect(() => {
     void load();
   }, [load]);
 
-  const connected = useTenantEvents(tenantId, {
+  const connected = useTenantEvents(canOperate ? tenantId : undefined, {
     onRefresh: () => void load(),
     onAlert: (event) => toast("info", alertMessage(event)),
   });
@@ -227,9 +228,32 @@ export function DeliveryPage() {
 
   if (!activeTenant || !tenantId) return null;
 
+  if (!canOperate) {
+    return (
+      <div className="page">
+        <header className="page-header">
+          <div>
+            <h1>
+              <Icon name="delivery" size={26} /> Delivery
+            </h1>
+          </div>
+        </header>
+        <EmptyState
+          icon="lock"
+          title="Delivery não é para o papel cozinha"
+          message="Aceitar e despachar pedidos é da equipe do salão/caixa. Os itens de delivery chegam para você no KDS, por praça."
+        />
+      </div>
+    );
+  }
+
   const tabs: { value: Tab; label: string }[] = [
     { value: "orders", label: `Pedidos${activeCount > 0 ? ` (${activeCount})` : ""}` },
-    { value: "channels", label: "Canais e link público" },
+    // Canais/link público: API só dono/gerente — não mostrar aba que
+    // só devolveria erro para caixa/garçom.
+    ...(writable
+      ? [{ value: "channels" as Tab, label: "Canais e link público" }]
+      : []),
     { value: "couriers", label: "Entregadores" },
     { value: "customers", label: "Clientes" },
   ];
@@ -280,6 +304,7 @@ export function DeliveryPage() {
             <button
               type="button"
               className={`chip${channelFilter === "all" ? " chip-active" : ""}`}
+              aria-pressed={channelFilter === "all"}
               onClick={() => setChannelFilter("all")}
             >
               Todos os canais
@@ -289,6 +314,7 @@ export function DeliveryPage() {
                 key={channel}
                 type="button"
                 className={`chip${channelFilter === channel ? " chip-active" : ""}`}
+                aria-pressed={channelFilter === channel}
                 onClick={() => setChannelFilter(channel)}
               >
                 {DELIVERY_CHANNEL_LABELS[channel]}
@@ -529,7 +555,7 @@ function DeliveryCard({
         <span className={`badge badge-channel badge-channel-${order.channelType}`}>
           {DELIVERY_CHANNEL_LABELS[order.channelType]}
         </span>
-        {order.simulated && <span className="badge badge-sandbox">sandbox</span>}
+        {order.simulated && <span className="badge badge-sandbox">teste</span>}
         {order.code && (
           <span className="item-meta">#{order.code}</span>
         )}
@@ -684,9 +710,9 @@ function DeliveryCard({
 // ---- Aba de canais, simulador e link público ----
 
 const CHANNEL_DESCRIPTIONS: Record<DeliveryChannelType, string> = {
-  ifood: "Pedidos do iFood caem direto no quadro (integração em modo sandbox por enquanto).",
-  "99food": "Pedidos do 99Food no mesmo fluxo da cozinha (sandbox).",
-  whatsapp: "Pedidos fechados pelo WhatsApp, organizados como os demais canais (sandbox).",
+  ifood: "Pedidos do iFood caem direto no quadro (integração em ambiente de teste por enquanto).",
+  "99food": "Pedidos do 99Food no mesmo fluxo da cozinha (ambiente de teste).",
+  whatsapp: "Pedidos fechados pelo WhatsApp, organizados como os demais canais (ambiente de teste).",
   proprio: "Seu link próprio para divulgar: sem comissão de marketplace, com taxa por bairro e pedido mínimo.",
 };
 
@@ -771,7 +797,7 @@ function ChannelsTab({
       await simulateDeliveryOrder(tenantId, channelType);
       toast(
         "success",
-        `Pedido simulado do ${DELIVERY_CHANNEL_LABELS[channelType]} criado (sandbox).`,
+        `Pedido simulado do ${DELIVERY_CHANNEL_LABELS[channelType]} criado (ambiente de teste).`,
       );
       onSimulated();
     } catch (err) {
@@ -827,7 +853,7 @@ function ChannelsTab({
       <div className="alert alert-info">
         <Icon name="flask" size={16} />
         <span>
-          iFood, 99Food e WhatsApp estão em modo sandbox: use o simulador
+          iFood, 99Food e WhatsApp estão em ambiente de teste: use o simulador
           abaixo para treinar a equipe. O delivery próprio já funciona pelo
           link público.
         </span>
@@ -843,7 +869,7 @@ function ChannelsTab({
                 </span>
               </h2>
               {channel.simulated && channel.type !== "proprio" && (
-                <span className="badge badge-sandbox">sandbox</span>
+                <span className="badge badge-sandbox">teste</span>
               )}
             </div>
             <p className="muted">{CHANNEL_DESCRIPTIONS[channel.type]}</p>
@@ -1175,7 +1201,7 @@ function ChannelsTab({
 
       <section className="card simulator-section" aria-label="Simulador de pedidos">
         <h2>
-          <Icon name="flask" size={20} /> Simulador de pedidos (sandbox)
+          <Icon name="flask" size={20} /> Simulador de pedidos (ambiente de teste)
         </h2>
         <p className="muted">
           Gera um pedido de teste do canal para treinar o fluxo inteiro —

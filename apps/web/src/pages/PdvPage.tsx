@@ -16,20 +16,27 @@ import {
   useToast,
 } from "../components";
 import { Icon } from "../icons";
-import { elapsedSecondsSince, formatElapsed, formatPrice } from "../lib";
+import {
+  elapsedSecondsSince, formatElapsed, formatPrice, plural,
+} from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
-import { createOrder, listAreas, listOpenOrders, listTables } from "../resources";
+import {
+  closeTableSession, createOrder, listAreas, listOpenOrders, listTables,
+} from "../resources";
 import {
   ALERT_SEVERITY_WEIGHT,
   ALERT_TYPE_LABELS,
   ORDER_TYPE_LABELS,
+  PAYMENT_METHOD_LABELS,
   STATUS_LABELS,
   STATUS_ORDER,
+  canCloseOrder,
   orderTitle,
   type Area,
   type DiningTable,
   type OrderSummary,
   type OrderType,
+  type PaymentMethod,
   type SalonAlert,
   type TableStatus,
 } from "../types";
@@ -44,18 +51,28 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
   const { alertsByTable } = useSalonAlerts();
   const now = useNow(5000);
   const tenantId = activeTenant?.id;
+  const canOperate = activeTenant?.role !== "kitchen";
+  const canCloseSession = canCloseOrder(activeTenant?.role);
 
   const [areas, setAreas] = useState<Area[] | null>(null);
   const [tables, setTables] = useState<DiningTable[] | null>(null);
   const [orders, setOrders] = useState<OrderSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [view, setView] = useState<"map" | "list">("map");
+  // No celular a lista é operável de uma mão; o mapa fica p/ telas
+  // maiores (dá para trocar no segmentado).
+  const [view, setView] = useState<"map" | "list">(() =>
+    typeof window !== "undefined" &&
+    window.matchMedia("(max-width: 900px)").matches
+      ? "list" : "map");
   const [areaFilter, setAreaFilter] = useState<string>("all");
   const [openOrderId, setOpenOrderId] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [creatingType, setCreatingType] = useState<CounterOrderType | null>(null);
   const [confirmTable, setConfirmTable] = useState<DiningTable | null>(null);
   const [busyTableId, setBusyTableId] = useState<string | null>(null);
+  const [closingTable, setClosingTable] = useState<DiningTable | null>(null);
+  const [closeMethod, setCloseMethod] = useState<PaymentMethod>("pix");
+  const [closingBusy, setClosingBusy] = useState(false);
 
   const load = useCallback(async () => {
     if (!tenantId) return;
@@ -86,13 +103,41 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
     onAlert: (event) => toast("info", alertMessage(event)),
   });
 
-  const orderByTable = useMemo(() => {
-    const map = new Map<string, OrderSummary>();
+  // Sessão da mesa (0011): raiz (coletiva) + comandas individuais.
+  const ordersByTable = useMemo(() => {
+    const map = new Map<string, OrderSummary[]>();
     for (const order of orders ?? []) {
-      if (order.tableId) map.set(order.tableId, order);
+      if (!order.tableId) continue;
+      const list = map.get(order.tableId) ?? [];
+      list.push(order);
+      map.set(order.tableId, list);
     }
     return map;
   }, [orders]);
+  const orderByTable = useMemo(() => {
+    const map = new Map<string, OrderSummary>();
+    for (const [tableId, list] of ordersByTable) {
+      const root = list.find((o) => !o.parentOrderId) ?? list[0];
+      if (root) map.set(tableId, root);
+    }
+    return map;
+  }, [ordersByTable]);
+  const tableTotal = (tableId: string) =>
+    (ordersByTable.get(tableId) ?? [])
+      .reduce((sum, o) => sum + o.totalCents, 0);
+  const tableChildren = (tableId: string) =>
+    (ordersByTable.get(tableId) ?? []).filter((o) => o.parentOrderId);
+  const sessionGroups = useMemo(() => {
+    if (!tables) return [];
+    return tables
+      .filter((t) => t.active && tableChildren(t.id).length > 0)
+      .map((table) => ({
+        table,
+        root: orderByTable.get(table.id) ?? null,
+        children: tableChildren(table.id),
+      }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tables, ordersByTable, orderByTable]);
 
   const counterOrders = useMemo(
     () => (orders ?? []).filter((o) => o.type !== "table"),
@@ -108,7 +153,8 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
   /** Status exibido: conta pedida manda; comanda aberta = ocupada/esperando. */
   function displayStatus(table: DiningTable): TableStatus {
     const order = orderByTable.get(table.id);
-    if (order?.billRequestedAt) return "bill_requested";
+    if ((ordersByTable.get(table.id) ?? [])
+      .some((o) => o.billRequestedAt)) return "bill_requested";
     if (order) {
       return table.status === "waiting_service" || table.status === "waiting_order"
         ? table.status
@@ -139,7 +185,8 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
     return {
       free: all.filter((t) => !orderByTable.has(t.id) && t.status === "free").length,
       occupied: orderByTable.size,
-      bill: (orders ?? []).filter((o) => o.billRequestedAt).length,
+      bill: new Set((orders ?? []).filter((o) => o.billRequestedAt)
+        .map((o) => o.tableId ?? o.id)).size,
       openTotal: (orders ?? []).reduce((sum, o) => sum + o.totalCents, 0),
     };
   }, [tables, orders, orderByTable]);
@@ -174,7 +221,29 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
     }
   }
 
+  async function handleCloseTableSession() {
+    if (!tenantId || !closingTable) return;
+    setClosingBusy(true);
+    try {
+      const closed = await closeTableSession(
+        tenantId, closingTable.id, { method: closeMethod });
+      toast("success",
+        `${closingTable.label} fechada (${closed.length} ` +
+        `${closed.length === 1 ? "comanda" : "comandas"}).`);
+      setClosingTable(null);
+      void load();
+    } catch (err) {
+      toast("error", errorMessage(err));
+    } finally {
+      setClosingBusy(false);
+    }
+  }
+
   function handleTableClick(table: DiningTable) {
+    if (!canOperate && !orderByTable.has(table.id)) {
+      toast("info", "Mesa livre — abrir comanda é da equipe do salão.");
+      return;
+    }
     if (orderByTable.has(table.id)) {
       void openTableOrder(table);
     } else if (table.status === "reserved" || table.status === "cleaning") {
@@ -201,6 +270,7 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
             <button
               type="button"
               className={view === "map" ? "segmented-active" : ""}
+              aria-pressed={view === "map"}
               onClick={() => setView("map")}
             >
               Mapa
@@ -208,6 +278,7 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
             <button
               type="button"
               className={view === "list" ? "segmented-active" : ""}
+              aria-pressed={view === "list"}
               onClick={() => setView("list")}
             >
               Lista
@@ -223,14 +294,15 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
       ) : (
         <>
           <div className="pdv-stats">
-            <span><strong>{stats.free}</strong> mesas livres</span>
-            <span><strong>{stats.occupied}</strong> ocupadas</span>
-            <span><strong>{stats.bill}</strong> contas pedidas</span>
+            <span>{plural(stats.free, "mesa livre", "mesas livres")}</span>
+            <span>{plural(stats.occupied, "ocupada", "ocupadas")}</span>
+            <span>{plural(stats.bill, "conta pedida", "contas pedidas")}</span>
             <span>
               <strong>{formatPrice(stats.openTotal)}</strong> em comandas abertas
             </span>
           </div>
 
+          {canOperate ? (
           <div className="page-actions">
             {(["counter", "takeout", "delivery"] as CounterOrderType[]).map((type) => (
               <button
@@ -243,6 +315,12 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
               </button>
             ))}
           </div>
+          ) : (
+            <p className="muted">
+              Você está em modo leitura no PDV: abrir e lançar comandas é
+              da equipe do salão. Sua tela de produção é o KDS.
+            </p>
+          )}
 
           {tables.filter((t) => t.active).length === 0 ? (
             <EmptyState
@@ -266,6 +344,7 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                   <button
                     type="button"
                     className={`chip${areaFilter === "all" ? " chip-active" : ""}`}
+                    aria-pressed={areaFilter === "all"}
                     onClick={() => setAreaFilter("all")}
                   >
                     Todas
@@ -275,6 +354,7 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                       key={area.id}
                       type="button"
                       className={`chip${areaFilter === area.id ? " chip-active" : ""}`}
+                      aria-pressed={areaFilter === area.id}
                       onClick={() => setAreaFilter(area.id)}
                     >
                       {area.name}
@@ -300,7 +380,7 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                           type="button"
                           className={`map-table shape-${table.shape} status-${status}${alert ? ` map-table-alert map-table-alert-${alert.severity}` : ""}`}
                           style={{ left: `${table.posX}%`, top: `${table.posY}%` }}
-                          title={`${table.label} · ${STATUS_LABELS[status]}${order ? ` · ${formatPrice(order.totalCents)}` : ""}${alertTitle(table)}`}
+                          title={`${table.label} · ${STATUS_LABELS[status]}${order ? ` · ${formatPrice(tableTotal(table.id))}` : ""}${alertTitle(table)}`}
                           aria-label={`${table.label}, ${STATUS_LABELS[status]}${alertTitle(table)}`}
                           disabled={busyTableId === table.id}
                           onClick={() => handleTableClick(table)}
@@ -318,10 +398,12 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                           {order ? (
                             <>
                               <span className="map-table-total">
-                                {formatPrice(order.totalCents)}
+                                {formatPrice(tableTotal(table.id))}
                               </span>
                               <span className="map-table-seats">
-                                há {formatElapsed(elapsedSecondsSince(order.openedAt, now))}
+                                {tableChildren(table.id).length > 0
+                                  ? `${tableChildren(table.id).length} ${tableChildren(table.id).length === 1 ? "comanda individual" : "comandas individuais"}`
+                                  : `há ${formatElapsed(elapsedSecondsSince(order.openedAt, now))}`}
                               </span>
                             </>
                           ) : (
@@ -380,10 +462,13 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                         {order ? (
                           <>
                             <span className="pdv-table-total">
-                              {formatPrice(order.totalCents)}
+                              {formatPrice(tableTotal(table.id))}
                             </span>
                             <span className="item-meta">
-                              {order.itemCount} {order.itemCount === 1 ? "item" : "itens"} · há{" "}
+                              {tableChildren(table.id).length > 0
+                                ? `${tableChildren(table.id).length} ${tableChildren(table.id).length === 1 ? "comanda individual" : "comandas individuais"} · `
+                                : ""}
+                              há{" "}
                               {formatElapsed(elapsedSecondsSince(order.openedAt, now))}
                               {order.customerName ? ` · ${order.customerName}` : ""}
                             </span>
@@ -399,6 +484,92 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                 </div>
               )}
             </>
+          )}
+
+          {sessionGroups.length > 0 && (
+            <section className="card" aria-label="Comandas individuais por mesa">
+              <h2>Comandas individuais por mesa</h2>
+              <p className="muted">
+                Cada pessoa com sua comanda: abra para fechar uma a uma ou
+                feche a mesa inteira de uma vez.
+              </p>
+              <div className="pdv-session-groups">
+                {sessionGroups.map(({ table, root, children }) => (
+                  <div key={table.id} className="pdv-session-group">
+                    <div className="pdv-session-head">
+                      <strong>
+                        {table.label} · {children.length}{" "}
+                        {children.length === 1 ? "pessoa" : "pessoas"} ·{" "}
+                        {formatPrice(
+                          (root?.totalCents ?? 0) +
+                          children.reduce((sum, o) => sum + o.totalCents, 0))}
+                      </strong>
+                      {canCloseSession && (
+                        <button
+                          type="button"
+                          className="button button-small button-primary"
+                          onClick={() => setClosingTable(table)}
+                        >
+                          Fechar mesa inteira
+                        </button>
+                      )}
+                    </div>
+                    <ul className="item-list">
+                      {root && root.itemCount > 0 && (
+                        <li className="item-row">
+                          <div className="item-main">
+                            <strong>Comanda da mesa (coletiva)</strong>
+                            <span className="item-meta">
+                              {root.itemCount}{" "}
+                              {root.itemCount === 1 ? "item" : "itens"}
+                              {root.billRequestedAt ? " · conta pedida" : ""}
+                            </span>
+                          </div>
+                          <span className="price">
+                            {formatPrice(root.totalCents)}
+                          </span>
+                          <button
+                            type="button"
+                            className="button button-small button-secondary"
+                            onClick={() => setOpenOrderId(root.id)}
+                          >
+                            Abrir
+                          </button>
+                        </li>
+                      )}
+                      {children.map((child) => (
+                        <li key={child.id} className="item-row">
+                          <div className="item-main">
+                            <strong>
+                              {child.participantName ??
+                                child.customerName ?? "Cliente"}
+                            </strong>
+                            <span className="item-meta">
+                              {child.itemCount}{" "}
+                              {child.itemCount === 1 ? "item" : "itens"} · há{" "}
+                              {formatElapsed(
+                                elapsedSecondsSince(child.openedAt, now))}
+                              {child.billRequestedAt
+                                ? " · conta pedida" : " · aberta"}
+                            </span>
+                          </div>
+                          <span className="price">
+                            {formatPrice(child.totalCents)}
+                          </span>
+                          <button
+                            type="button"
+                            className="button button-small button-secondary"
+                            onClick={() => setOpenOrderId(child.id)}
+                          >
+                            Abrir
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+            </section>
           )}
 
           <section className="card">
@@ -478,6 +649,56 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
         </Modal>
       )}
 
+      {closingTable && (
+        <Modal
+          title={`Fechar ${closingTable.label} inteira`}
+          onClose={() => setClosingTable(null)}
+        >
+          <p className="confirm-message">
+            Fecha as comandas individuais abertas e a comanda da mesa,
+            cobrando o restante de cada uma na forma escolhida (com a taxa
+            de serviço padrão da casa). Total aberto agora:{" "}
+            <strong>{formatPrice(tableTotal(closingTable.id))}</strong>{" "}
+            (sem a taxa).
+          </p>
+          <label className="field">
+            <span>Forma de pagamento do restante</span>
+            <select
+              value={closeMethod}
+              onChange={(e) => setCloseMethod(e.target.value as PaymentMethod)}
+            >
+              {(Object.keys(PAYMENT_METHOD_LABELS) as PaymentMethod[])
+                .map((method) => (
+                  <option key={method} value={method}>
+                    {PAYMENT_METHOD_LABELS[method]}
+                  </option>
+                ))}
+            </select>
+            <small>
+              Quem já pagou pelo Pix do celular não é cobrado de novo.
+            </small>
+          </label>
+          <div className="modal-actions">
+            <button
+              type="button"
+              className="button button-ghost"
+              onClick={() => setClosingTable(null)}
+              disabled={closingBusy}
+            >
+              Voltar
+            </button>
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => void handleCloseTableSession()}
+              disabled={closingBusy}
+            >
+              {closingBusy ? "Fechando…" : "Fechar mesa inteira"}
+            </button>
+          </div>
+        </Modal>
+      )}
+
       {openOrderId && tables && (
         <OrderModal
           tenantId={tenantId}
@@ -537,6 +758,7 @@ function NewCounterOrderModal({
             value={customerName}
             onChange={(e) => setCustomerName(e.target.value)}
             autoFocus
+            maxLength={120}
             placeholder="Ex.: Maria"
           />
           <small>Ajuda a chamar pelo nome quando ficar pronto.</small>

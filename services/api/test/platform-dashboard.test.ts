@@ -76,7 +76,8 @@ function seedOrder(
   const order: Order = {
     id: randomUUID(), tenantId, type: "counter",
     status: input.closedAt ? "closed" : "open",
-    tableId: null, customerName: null, waiterId: null,
+    tableId: null, parentOrderId: null, participantName: null,
+    customerName: null, waiterId: null,
     cashSessionId: null, billRequestedAt: null,
     discountCents: 0, discountPercent: null, serviceFeePercent: 0,
     serviceFeeCents: 0, subtotalCents: input.totalCents ?? 0,
@@ -99,6 +100,7 @@ function seedItem(
     productId: randomUUID(), productName: "Item",
     unitPriceCents: 1000, quantity: 1, note: "",
     station: "kitchen", status: "delivered", source: "staff",
+    authorName: null, authorParticipantId: null,
     ncm: null, cfop: null, csosn: null,
     createdAt: now, startedAt: null, readyAt: null,
     deliveredAt: now, cancelledAt: null, updatedAt: now,
@@ -202,6 +204,7 @@ test("dashboard: números de hoje/7d/30d, série, top, pagamentos, cozinha, caix
     store.tables.push({
       id: randomUUID(), tenantId, areaId: null, label, seats: 4,
       shape: "square", posX: 0, posY: 0, status, active,
+      menuMode: null,
       createdAt: now, updatedAt: now,
     });
   }

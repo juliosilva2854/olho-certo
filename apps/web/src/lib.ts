@@ -1,4 +1,9 @@
 // Utilidades de formatação (dinheiro sempre em centavos inteiros).
+// Datas/horas do negócio são exibidas no fuso da casa
+// (America/Sao_Paulo), não no fuso do aparelho de quem olha: um dono
+// viajando não pode ver a venda de ontem à noite como "hoje".
+
+export const BUSINESS_TIME_ZONE = "America/Sao_Paulo";
 
 const brl = new Intl.NumberFormat("pt-BR", {
   style: "currency",
@@ -72,33 +77,73 @@ export function formatElapsed(totalSeconds: number): string {
   return `${hours}h ${String(minutes % 60).padStart(2, "0")}min`;
 }
 
-/** ISO -> "14:32" (hora local). */
+/** ISO -> "14:32" (hora da casa, America/Sao_Paulo). */
 export function formatTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "—";
-  return date.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  return date.toLocaleTimeString("pt-BR", {
+    hour: "2-digit", minute: "2-digit", timeZone: BUSINESS_TIME_ZONE,
+  });
 }
 
-/** ISO -> "22/12 14:32". */
+/** ISO -> "22/12 14:32" (fuso da casa). */
 export function formatDateTime(iso: string | null | undefined): string {
   if (!iso) return "—";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "—";
-  const day = date.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" });
+  const day = date.toLocaleDateString("pt-BR", {
+    day: "2-digit", month: "2-digit", timeZone: BUSINESS_TIME_ZONE,
+  });
   return `${day} ${formatTime(iso)}`;
 }
 
-/** ISO -> "22/12/2026". */
+/**
+ * ISO ou data pura -> "22/12/2026". Data pura ("2026-12-23", ex.:
+ * vencimento) é o dia do calendário, sem fuso: NÃO passa por Date
+ * UTC (que em São Paulo voltaria para 22/12).
+ */
 export function formatDate(iso: string | null | undefined): string {
   if (!iso) return "—";
+  const pure = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso.trim());
+  if (pure) return `${pure[3]}/${pure[2]}/${pure[1]}`;
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "—";
   return date.toLocaleDateString("pt-BR", {
     day: "2-digit",
     month: "2-digit",
     year: "numeric",
+    timeZone: BUSINESS_TIME_ZONE,
   });
+}
+
+/** Hoje na casa como "YYYY-MM-DD" (America/Sao_Paulo). */
+export function businessToday(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: BUSINESS_TIME_ZONE,
+    year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(now);
+  const get = (type: string) =>
+    parts.find((part) => part.type === type)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+/** 7.5 -> "7,5%", 10 -> "10%", 0.25 -> "0,25%" (sem zero à toa). */
+export function formatPercent(value: number): string {
+  const formatted = value.toLocaleString("pt-BR", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 2,
+  });
+  return `${formatted}%`;
+}
+
+/** 1, "mesa", "mesas" -> "1 mesa"; 3 -> "3 mesas". */
+export function plural(
+  count: number,
+  singular: string,
+  pluralForm: string,
+): string {
+  return `${count} ${count === 1 ? singular : pluralForm}`;
 }
 
 /** 12.34 -> "+12,3%", -5 -> "−5,0%", 0 -> "0,0%". */

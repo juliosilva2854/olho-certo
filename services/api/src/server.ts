@@ -8,6 +8,12 @@ const config = loadConfig();
 let store: Store;
 if (config.databaseUrl) {
   store = new PgStore(config.databaseUrl);
+} else if (config.allowMemoryStore &&
+    config.nodeEnv === "production") {
+  throw new Error(
+    "ALLOW_MEMORY_STORE não pode ser usado em produção: " +
+      "configure DATABASE_URL (PostgreSQL).",
+  );
 } else if (config.allowMemoryStore) {
   console.warn(
     "AVISO: ALLOW_MEMORY_STORE=1 — dados em memória, somem ao reiniciar.",

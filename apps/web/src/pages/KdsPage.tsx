@@ -110,6 +110,7 @@ export function KdsPage() {
             key={f.value}
             type="button"
             className={`chip${filter === f.value ? " chip-active" : ""}`}
+            aria-pressed={filter === f.value}
             onClick={() => setFilter(f.value)}
           >
             {f.label}
@@ -170,6 +171,13 @@ export function KdsPage() {
                           <span className="kds-qty">{item.quantity}×</span>{" "}
                           {item.productName}
                         </p>
+                        {(item.participantName ?? item.authorName) && (
+                          <p className="kds-person">
+                            <Icon name="user" size={15} />
+                            {item.participantName ?? item.authorName}
+                            {item.tableLabel ? ` · ${item.tableLabel}` : ""}
+                          </p>
+                        )}
                         {item.note && <p className="kds-note">“{item.note}”</p>}
                         <p className="item-meta">
                           {STATION_LABELS[item.station]}
@@ -180,6 +188,7 @@ export function KdsPage() {
                         <button
                           type="button"
                           className="button button-primary button-block kds-advance"
+                          aria-label={`${column.action}: ${item.quantity}× ${item.productName}${item.tableLabel ? ` (${item.tableLabel})` : ""}`}
                           disabled={advancingId === item.id}
                           onClick={() => void handleAdvance(item)}
                         >

@@ -5,6 +5,7 @@
 // Todas as rotas são escopadas pelo tenant: /tenants/:tid/...
 
 import { api, apiText, apiWithToken, unwrapItem, unwrapList } from "./api";
+import { BUSINESS_TIME_ZONE, businessToday } from "./lib";
 import type {
   AccentColor,
   AlertRule,
@@ -57,8 +58,13 @@ import type {
   PrintJob,
   PrintJobKind,
   PrintJobStatus,
+  MenuMode,
+  ParticipantMode,
   Product,
   PublicMenu,
+  PublicSession,
+  QrPrintResult,
+  TableSession,
   Role,
   Station,
   TableQrToken,
@@ -152,6 +158,7 @@ export interface ProductInput {
   priceCents: number;
   station: Station;
   active: boolean;
+  imageUrl?: string | null;
   /** Classificação fiscal (fase 4, opcional). */
   ncm?: string | null;
   cfop?: string | null;
@@ -165,6 +172,7 @@ export async function listProducts(tenantId: string): Promise<Product[]> {
       ...p,
       priceCents: Number(p.priceCents) || 0,
       description: p.description ?? null,
+      imageUrl: p.imageUrl ?? null,
       ncm: p.ncm ?? null,
       cfop: p.cfop ?? null,
       csosn: p.csosn ?? null,
@@ -229,11 +237,14 @@ export interface TableInput {
   posY: number;
   status: TableStatus;
   active: boolean;
+  menuMode?: MenuMode | null;
 }
 
 function normalizeTable(t: DiningTable): DiningTable {
   return {
     ...t,
+    menuMode: t.menuMode ?? null,
+    hasQrToken: t.hasQrToken === true,
     seats: Number(t.seats) || 0,
     posX: Number(t.posX) || 0,
     posY: Number(t.posY) || 0,
@@ -609,7 +620,10 @@ export async function getPublicMenu(token: string): Promise<PublicMenu> {
   });
   return {
     tenant: { name: data.tenant?.name ?? "Estabelecimento" },
-    table: { label: data.table?.label ?? "Mesa" },
+    table: {
+      label: data.table?.label ?? "Mesa",
+      menuMode: data.table?.menuMode ?? data.settings?.menuMode,
+    },
     settings: data.settings
       ? normalizePublicMenuSettings(data.settings)
       : undefined,
@@ -624,29 +638,155 @@ export async function getPublicMenu(token: string): Promise<PublicMenu> {
       priceCents: num(p.priceCents),
       station: p.station ?? "none",
       active: p.active !== false,
+      imageUrl: strOrNull(p.imageUrl),
     })),
   };
 }
 
+const participantHeaders = (participantToken?: string | null) =>
+  participantToken
+    ? { "x-participant-token": participantToken }
+    : undefined;
+
 export async function submitPublicOrder(
   token: string,
   items: { productId: string; quantity: number; note?: string }[],
-): Promise<void> {
-  await api(`/public/menu/${encodeURIComponent(token)}/orders`, {
-    method: "POST",
-    body: { items },
-    auth: false,
-  });
+  participantToken?: string | null,
+): Promise<{ session: PublicSession | null }> {
+  const data = await api<{ session: PublicSession | null }>(
+    `/public/menu/${encodeURIComponent(token)}/orders`, {
+      method: "POST",
+      body: { items },
+      auth: false,
+      headers: participantHeaders(participantToken),
+    });
+  return { session: data.session ?? null };
 }
 
 export async function callFromTable(
   token: string,
   kind: "waiter" | "bill",
+  participantToken?: string | null,
 ): Promise<void> {
   await api(`/public/menu/${encodeURIComponent(token)}/call`, {
     method: "POST",
     body: { kind },
     auth: false,
+    headers: participantHeaders(participantToken),
+  });
+}
+
+// ---- Cardápio interativo (0011): entrar, sessão, conta, Pix ----
+
+export async function joinPublicTable(
+  token: string,
+  input: { name?: string; mode?: ParticipantMode },
+): Promise<{ participantToken: string; session: PublicSession }> {
+  return api(`/public/menu/${encodeURIComponent(token)}/join`, {
+    method: "POST", body: input, auth: false,
+  });
+}
+
+export async function getPublicSession(
+  token: string,
+  participantToken: string,
+): Promise<PublicSession> {
+  const data = await api<{ session: PublicSession }>(
+    `/public/menu/${encodeURIComponent(token)}/session`, {
+      auth: false, headers: participantHeaders(participantToken),
+    });
+  return data.session;
+}
+
+export async function requestPublicBill(
+  token: string,
+  participantToken: string,
+  splitCount?: number,
+): Promise<{
+  split: { splitCount: number; totalCents: number; perPersonCents: number };
+  session: PublicSession;
+}> {
+  return api(`/public/menu/${encodeURIComponent(token)}/bill`, {
+    method: "POST",
+    body: splitCount ? { splitCount } : {},
+    auth: false,
+    headers: participantHeaders(participantToken),
+  });
+}
+
+export async function createPublicPix(
+  token: string,
+  participantToken: string,
+): Promise<{ intent: PaymentIntent; session: PublicSession }> {
+  return api(`/public/menu/${encodeURIComponent(token)}/pix`, {
+    method: "POST", body: {}, auth: false,
+    headers: participantHeaders(participantToken),
+  });
+}
+
+export async function getPublicPix(
+  token: string,
+  participantToken: string,
+  intentId: string,
+): Promise<{ intent: PaymentIntent; session: PublicSession }> {
+  return api(
+    `/public/menu/${encodeURIComponent(token)}/pix/${intentId}`, {
+      auth: false, headers: participantHeaders(participantToken),
+    });
+}
+
+/** Sandbox: confirma o Pix simulado (provedor real confirma via webhook). */
+export async function simulatePublicPixPay(
+  token: string,
+  participantToken: string,
+  intentId: string,
+): Promise<{
+  intent: PaymentIntent; paid: boolean; closed: boolean;
+  session: PublicSession;
+}> {
+  return api(
+    `/public/menu/${encodeURIComponent(token)}/pix/${intentId}/simulate-pay`,
+    {
+      method: "POST", body: {}, auth: false,
+      headers: participantHeaders(participantToken),
+    });
+}
+
+// ---- Sessão da mesa no PDV + impressão de QRs (0011) ----
+
+export async function getTableSession(
+  tenantId: string,
+  tableId: string,
+): Promise<TableSession | null> {
+  const data = await api<{ session: TableSession | null }>(
+    `${base(tenantId)}/tables/${tableId}/session`);
+  if (!data.session) return null;
+  return {
+    ...data.session,
+    root: normalizeOrderDetail(data.session.root),
+    participantOrders: data.session.participantOrders
+      .map(normalizeOrderDetail),
+    openTotalCents: num(data.session.openTotalCents),
+  };
+}
+
+export async function closeTableSession(
+  tenantId: string,
+  tableId: string,
+  input: { method: PaymentMethod; serviceFeePercent?: number },
+): Promise<OrderDetail[]> {
+  const data = await api<{ closed: OrderDetail[] }>(
+    `${base(tenantId)}/tables/${tableId}/close-session`,
+    { method: "POST", body: input });
+  return (data.closed ?? []).map(normalizeOrderDetail);
+}
+
+export async function printTableQrs(
+  tenantId: string,
+  rotateExisting: boolean,
+): Promise<QrPrintResult> {
+  return api<QrPrintResult>(`${base(tenantId)}/tables/qr-print`, {
+    method: "POST", body: { rotateExisting },
   });
 }
 
@@ -948,11 +1088,9 @@ export async function getDashboard(
   tenantId: string,
   range: DashboardRange,
 ): Promise<DashboardData> {
-  // A API aceita tz opcional (padrão America/Sao_Paulo): manda o fuso do
-  // navegador para "hoje" e as horas do gráfico baterem com o relógio local.
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const params = new URLSearchParams({ range });
-  if (tz) params.set("tz", tz);
+  // "Hoje" e as horas do gráfico são do fuso da casa
+  // (America/Sao_Paulo), não do aparelho de quem está olhando.
+  const params = new URLSearchParams({ range, tz: BUSINESS_TIME_ZONE });
   const data = await api<Partial<DashboardData>>(
     `${base(tenantId)}/dashboard?${params.toString()}`,
   );
@@ -1469,7 +1607,13 @@ function normalizeTenantSettings(
       Number.isFinite(data.suggestedTipPercent)
         ? data.suggestedTipPercent
         : 0,
+    menuMode: normalizeMenuMode(data.menuMode),
   };
+}
+
+export function normalizeMenuMode(value: unknown): MenuMode {
+  return value === "individual" || value === "both"
+    ? value : "collective";
 }
 
 function normalizePublicMenuSettings(
@@ -1477,6 +1621,7 @@ function normalizePublicMenuSettings(
 ): PublicMenuSettings {
   return {
     displayName: strOrNull(raw.displayName),
+    logoUrl: strOrNull(raw.logoUrl),
     accentColor: normalizeAccent(raw.accentColor),
     qrMessage: strOrNull(raw.qrMessage),
     showServiceFee: raw.showServiceFee !== false,
@@ -1490,6 +1635,7 @@ function normalizePublicMenuSettings(
       Number.isFinite(raw.suggestedTipPercent)
         ? raw.suggestedTipPercent
         : 0,
+    menuMode: normalizeMenuMode(raw.menuMode),
   };
 }
 
@@ -1950,18 +2096,14 @@ const pickBool = (obj: Rec, ...keys: string[]): boolean | undefined => {
   return typeof value === "boolean" ? value : undefined;
 };
 
-/** Período hoje/7d/30d da UI -> from/to (YYYY-MM-DD local) + tz. */
+/** Período hoje/7d/30d -> from/to no calendário da casa + tz. */
 function periodParams(range: DashboardRange): URLSearchParams {
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const today = new Date();
   const days = range === "hoje" ? 1 : range === "7d" ? 7 : 30;
-  const from = new Date(today);
-  from.setDate(from.getDate() - (days - 1));
-  const fmt = (date: Date) =>
-    `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-  const params = new URLSearchParams({ from: fmt(from), to: fmt(today) });
-  if (tz) params.set("tz", tz);
-  return params;
+  const to = businessToday();
+  const fromDate = new Date(`${to}T12:00:00Z`);
+  fromDate.setUTCDate(fromDate.getUTCDate() - (days - 1));
+  const from = fromDate.toISOString().slice(0, 10);
+  return new URLSearchParams({ from, to, tz: BUSINESS_TIME_ZONE });
 }
 
 // ---- Canais de delivery ----
@@ -2094,10 +2236,7 @@ function toApiChannelConfig(config: DeliveryChannelConfig): Rec {
       open: config.opensAt,
       close: config.closesAt,
     }));
-    api.timezone =
-      config.timezone ??
-      Intl.DateTimeFormat().resolvedOptions().timeZone ??
-      "America/Sao_Paulo";
+    api.timezone = config.timezone ?? BUSINESS_TIME_ZONE;
   } else if (!config.opensAt && !config.closesAt) {
     // Sem horário na UI: só preserva openingHours se ele não era
     // derivável de abre/fecha (ex.: horários variados por dia vindos
@@ -2502,6 +2641,7 @@ export async function getPublicDelivery(
           description: pickStr(product, "description"),
           priceCents: pickNum(product, "priceCents"),
           active: true,
+          imageUrl: pickStr(product, "imageUrl"),
         };
       })
       .filter((product) => product.id !== ""),
@@ -2928,7 +3068,7 @@ function toApiFinancialEntry(
     api.amountCents = Math.round(input.amountCents);
   }
   if (input.dueDate !== undefined || creating) {
-    api.dueDate = (input.dueDate ?? new Date().toISOString()).slice(0, 10);
+    api.dueDate = (input.dueDate ?? businessToday()).slice(0, 10);
   }
   if (input.paidAt !== undefined) {
     api.paidAt = input.paidAt ? input.paidAt.slice(0, 10) : null;
@@ -2998,13 +3138,13 @@ export async function getFinancialSummary(
   range: DashboardRange,
 ): Promise<FinancialSummary> {
   const params = periodParams(range).toString();
-  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const tz = BUSINESS_TIME_ZONE;
   const [dreData, flowData, channelData, accountsData] = await Promise.all([
     api<unknown>(`${base(tenantId)}/finance/dre?${params}`),
     api<unknown>(`${base(tenantId)}/finance/cash-flow?${params}`),
     api<unknown>(`${base(tenantId)}/finance/sales-by-channel?${params}`),
     api<unknown>(
-      `${base(tenantId)}/finance/accounts${tz ? `?tz=${encodeURIComponent(tz)}` : ""}`,
+      `${base(tenantId)}/finance/accounts?tz=${encodeURIComponent(tz)}`,
     ),
   ]);
   const dre = rec(dreData);

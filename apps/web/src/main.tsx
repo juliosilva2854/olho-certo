@@ -1,14 +1,27 @@
-import { StrictMode } from "react";
+import { StrictMode, Suspense, lazy } from "react";
 import { createRoot } from "react-dom/client";
 import { AlertsProvider } from "./alerts-context";
 import { DeliveryProvider } from "./delivery-context";
 import { App } from "./App";
 import { AuthProvider } from "./auth";
-import { ToastProvider } from "./components";
-import { InvitePage, ResetPasswordPage } from "./pages/PublicAuthPages";
-import { PublicDeliveryPage, PublicTrackingPage } from "./pages/PublicDeliveryPage";
-import { PublicMenuPage } from "./pages/PublicMenuPage";
+import { Brand, EmptyState, Loading, ToastProvider } from "./components";
 import { AppearanceProvider } from "./theme";
+// Páginas públicas sob demanda: o cliente do QR não baixa o PDV
+// inteiro, e a equipe não baixa o cardápio público no login.
+const InvitePage = lazy(() =>
+  import("./pages/PublicAuthPages").then((m) => ({ default: m.InvitePage })));
+const ResetPasswordPage = lazy(() =>
+  import("./pages/PublicAuthPages").then(
+    (m) => ({ default: m.ResetPasswordPage })));
+const PublicDeliveryPage = lazy(() =>
+  import("./pages/PublicDeliveryPage").then(
+    (m) => ({ default: m.PublicDeliveryPage })));
+const PublicTrackingPage = lazy(() =>
+  import("./pages/PublicDeliveryPage").then(
+    (m) => ({ default: m.PublicTrackingPage })));
+const PublicMenuPage = lazy(() =>
+  import("./pages/PublicMenuPage").then(
+    (m) => ({ default: m.PublicMenuPage })));
 import "./styles.css";
 
 const root = document.getElementById("root");
@@ -39,10 +52,38 @@ const resetMatch =
     ? [null, new URLSearchParams(window.location.search).get("token")]
     : null);
 
+const isKnownRoute =
+  pathname === "/" ||
+  publicMenuMatch || publicDeliveryTrackingMatch || publicDeliveryMatch ||
+  publicTrackingMatch || inviteMatch || resetMatch?.[1];
+
+function NotFoundPage() {
+  return (
+    <main className="public-auth-page">
+      <Brand />
+      <section className="card public-auth-card">
+        <EmptyState
+          icon="eye"
+          title="Página não encontrada"
+          message="Esse endereço não existe no Olho Certo. Confira o link ou volte para o início."
+          action={
+            <a className="button button-primary" href="/">
+              Voltar para o início
+            </a>
+          }
+        />
+      </section>
+    </main>
+  );
+}
+
 createRoot(root).render(
   <StrictMode>
     <ToastProvider>
-      {publicMenuMatch?.[1] ? (
+      <Suspense fallback={<Loading label="Abrindo…" />}>
+      {!isKnownRoute ? (
+        <NotFoundPage />
+      ) : publicMenuMatch?.[1] ? (
         <PublicMenuPage token={decodeURIComponent(publicMenuMatch[1])} />
       ) : publicDeliveryTrackingMatch?.[1] && publicDeliveryTrackingMatch[2] ? (
         <PublicDeliveryPage
@@ -72,6 +113,7 @@ createRoot(root).render(
           </AppearanceProvider>
         </AuthProvider>
       )}
+      </Suspense>
     </ToastProvider>
   </StrictMode>,
 );

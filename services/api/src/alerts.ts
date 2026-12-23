@@ -122,17 +122,31 @@ export async function evaluateAlerts(
     billRequestedAt: Date | null;
     items: Array<{ status: string; createdAt: Date }>;
   }>();
+  // Sessão da mesa (0011): raiz + comandas individuais agregam —
+  // itens de todas, abertura mais antiga, conta pedida mais antiga.
   for (const view of openOrders) {
     if (!view.order.tableId) continue; // balcão/delivery: sem mesa
     const detail = await store.getOrder(tenantId, view.order.id);
     if (!detail) continue;
-    orderByTable.set(view.order.tableId, {
-      openedAt: detail.order.openedAt,
-      billRequestedAt: detail.order.billRequestedAt,
-      items: detail.items
-        .filter((i) => i.status !== "cancelled")
-        .map((i) => ({ status: i.status, createdAt: i.createdAt })),
-    });
+    const items = detail.items
+      .filter((i) => i.status !== "cancelled")
+      .map((i) => ({ status: i.status, createdAt: i.createdAt }));
+    const existing = orderByTable.get(view.order.tableId);
+    if (!existing) {
+      orderByTable.set(view.order.tableId, {
+        openedAt: detail.order.openedAt,
+        billRequestedAt: detail.order.billRequestedAt,
+        items,
+      });
+    } else {
+      existing.openedAt = existing.openedAt <= detail.order.openedAt
+        ? existing.openedAt : detail.order.openedAt;
+      const bill = detail.order.billRequestedAt;
+      if (bill && (!existing.billRequestedAt ||
+          bill < existing.billRequestedAt))
+        existing.billRequestedAt = bill;
+      existing.items.push(...items);
+    }
   }
 
   const desired: DesiredAlert[] = [];

@@ -17,7 +17,7 @@ import {
   TenantAvatar,
 } from "../components";
 import { Icon } from "../icons";
-import { copyText, formatPrice, formatTime } from "../lib";
+import { copyText, formatPrice, formatTime, parsePriceToCents } from "../lib";
 import {
   getPublicDelivery,
   getPublicDeliveryTracking,
@@ -86,6 +86,23 @@ export function PublicDeliveryPage({
     }
   });
   const [sentWithoutCode, setSentWithoutCode] = useState(false);
+  const [search, setSearch] = useState("");
+  const [otherNeighborhood, setOtherNeighborhood] = useState("");
+  const [changeFor, setChangeFor] = useState("");
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try {
+      const saved = localStorage.getItem("olho-certo.publicTheme");
+      if (saved === "light" || saved === "dark") return saved;
+    } catch { /* sem storage */ }
+    return window.matchMedia?.("(prefers-color-scheme: dark)").matches
+      ? "dark" : "light";
+  });
+  function toggleTheme() {
+    const next = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    try { localStorage.setItem("olho-certo.publicTheme", next); }
+    catch { /* ok */ }
+  }
 
   const load = useCallback(async () => {
     setError(null);
@@ -122,11 +139,15 @@ export function PublicDeliveryPage({
   const cartCount = cartLines.reduce((sum, line) => sum + line.quantity, 0);
 
   const config = menu?.config;
+  // "Outro bairro" no seletor: o nome real vai no campo ao lado —
+  // nunca mandar o literal "Outro" como bairro para a loja.
+  const effectiveNeighborhood =
+    neighborhood === "__outro__" ? otherNeighborhood : neighborhood;
   // Taxa do bairro como a API calcula: lista (sem acento/caixa) ou
   // defaultFeeCents; null = bairro não atendido.
   const neighborhoodFee = useMemo((): number | null => {
     if (!config || fulfillment === "pickup") return 0;
-    if (!neighborhood.trim()) return config.defaultFeeCents;
+    if (!effectiveNeighborhood.trim()) return config.defaultFeeCents;
     const normalize = (value: string) =>
       value
         .normalize("NFD")
@@ -135,10 +156,10 @@ export function PublicDeliveryPage({
         .toLowerCase()
         .replace(/\s+/g, " ");
     const match = config.deliveryFees.find(
-      (fee) => normalize(fee.neighborhood) === normalize(neighborhood),
+      (fee) => normalize(fee.neighborhood) === normalize(effectiveNeighborhood),
     );
     return match ? match.feeCents : config.defaultFeeCents;
-  }, [config, fulfillment, neighborhood]);
+  }, [config, fulfillment, effectiveNeighborhood]);
   const total = subtotal + (neighborhoodFee ?? 0);
   const belowMinimum =
     config !== undefined && config.minOrderCents > 0 && subtotal < config.minOrderCents;
@@ -168,12 +189,19 @@ export function PublicDeliveryPage({
       return `Pedido mínimo de ${formatPrice(config.minOrderCents)} — faltam ${formatPrice(missingForMinimum)} em itens.`;
     }
     if (!name.trim()) return "Conta seu nome pra gente te chamar na entrega.";
-    if (phone.replace(/\D/g, "").length < 10) {
+    const phoneDigits = phone.replace(/\D/g, "");
+    if (phoneDigits.length < 10 || phoneDigits.length > 13) {
       return "Informe um telefone/WhatsApp válido com DDD.";
+    }
+    if (paymentMethod === "cash" && changeFor.trim()) {
+      const changeCents = parsePriceToCents(changeFor);
+      if (changeCents === null || changeCents < total) {
+        return `O troco precisa ser para um valor igual ou maior que o total (${formatPrice(total)}).`;
+      }
     }
     if (fulfillment === "delivery") {
       if (!street.trim() || !number.trim()) return "Informe rua e número da entrega.";
-      if (!neighborhood.trim()) return "Informe o bairro da entrega.";
+      if (!effectiveNeighborhood.trim()) return "Informe o bairro da entrega.";
       if (neighborhoodFee === null) {
         return "Esse bairro ainda não é atendido pelo delivery da loja.";
       }
@@ -201,12 +229,17 @@ export function PublicDeliveryPage({
                 street: street.trim(),
                 number: number.trim(),
                 complement: complement.trim() || undefined,
-                neighborhood: neighborhood.trim(),
+                neighborhood: effectiveNeighborhood.trim(),
                 reference: reference.trim() || undefined,
               }
             : null,
         paymentMethod,
-        note: orderNote.trim() || undefined,
+        note: [
+          orderNote.trim(),
+          paymentMethod === "cash" && changeFor.trim()
+            ? `Troco para ${formatPrice(parsePriceToCents(changeFor) ?? 0)}`
+            : "",
+        ].filter(Boolean).join(" · ") || undefined,
         items: cartLines.map((line) => ({
           productId: line.product!.id,
           quantity: line.quantity,
@@ -244,7 +277,7 @@ export function PublicDeliveryPage({
 
   if (error) {
     return (
-      <main className="public-menu" data-accent="verde">
+      <main className="public-menu" data-theme={theme} data-accent="verde">
         <header className="public-hero">
           <Brand compact />
         </header>
@@ -260,7 +293,7 @@ export function PublicDeliveryPage({
 
   if (!menu || !config) {
     return (
-      <main className="public-menu" data-accent="verde">
+      <main className="public-menu" data-theme={theme} data-accent="verde">
         <header className="public-hero">
           <Brand compact />
         </header>
@@ -272,26 +305,48 @@ export function PublicDeliveryPage({
   }
 
   const displayName = menu.settings?.displayName ?? menu.tenant.name;
+  const term = search.trim().normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "").toLowerCase();
+  const matchesSearch = (p: PublicDelivery["products"][number]) =>
+    !term || `${p.name} ${p.description ?? ""}`.normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "").toLowerCase().includes(term);
   const visibleCategories = menu.categories
     .map((category) => ({
       category,
-      products: menu.products.filter((p) => p.active && p.categoryId === category.id),
+      products: menu.products.filter(
+        (p) => p.active && p.categoryId === category.id && matchesSearch(p)),
     }))
     .filter((group) => group.products.length > 0);
   const uncategorized = menu.products.filter(
-    (p) => p.active && !menu.categories.some((c) => c.id === p.categoryId),
+    (p) => p.active && matchesSearch(p) &&
+      !menu.categories.some((c) => c.id === p.categoryId),
   );
   const closed = !config.enabled || !config.acceptingOrders;
 
   return (
     <main
       className="public-menu"
+      data-theme={theme}
       data-accent={menu.settings?.accentColor ?? "verde"}
     >
       <header className="public-hero">
-        <Brand compact />
-        <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-          <TenantAvatar name={displayName} size={56} />
+        <div className="public-hero-top">
+          <Brand compact />
+          <button
+            type="button"
+            className="button button-ghost public-theme-toggle"
+            onClick={toggleTheme}
+            aria-label={theme === "dark" ? "Usar tema claro" : "Usar tema escuro"}
+          >
+            <Icon name={theme === "dark" ? "sun" : "moon"} size={19} />
+          </button>
+        </div>
+        <div className="public-hero-identity">
+          <TenantAvatar
+            name={displayName}
+            logoUrl={menu.settings?.logoUrl}
+            size={56}
+          />
           <h1>{displayName}</h1>
         </div>
         <p>
@@ -372,13 +427,39 @@ export function PublicDeliveryPage({
         </div>
       ) : (
         <>
-          {visibleCategories.length > 1 && (
+          <div className="public-body">
+            <div className="public-search">
+              <Icon name="search" size={19} />
+              <input
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Buscar no cardápio…"
+                aria-label="Buscar no cardápio"
+                type="search"
+              />
+              {search && (
+                <button
+                  type="button"
+                  className="button button-ghost public-search-clear"
+                  onClick={() => setSearch("")}
+                  aria-label="Limpar busca"
+                >
+                  <Icon name="x" size={17} />
+                </button>
+              )}
+            </div>
+          </div>
+          {(visibleCategories.length > 1 || uncategorized.length > 0) &&
+            !term && (
             <nav className="public-category-nav" aria-label="Categorias do cardápio">
               {visibleCategories.map(({ category }) => (
                 <a key={category.id} href={`#categoria-${category.id}`}>
                   {category.name}
                 </a>
               ))}
+              {uncategorized.length > 0 && (
+                <a href="#categoria-outros">Outros</a>
+              )}
             </nav>
           )}
 
@@ -386,8 +467,10 @@ export function PublicDeliveryPage({
             {visibleCategories.length === 0 && uncategorized.length === 0 ? (
               <EmptyState
                 icon="catalog"
-                title="Cardápio em preparo"
-                message="Ainda não há itens disponíveis por aqui. Tente de novo daqui a pouco."
+                title={term ? "Nada por aqui" : "Cardápio em preparo"}
+                message={term
+                  ? `Nenhum item combina com “${search.trim()}”. Tente outro nome.`
+                  : "Ainda não há itens disponíveis por aqui. Tente de novo daqui a pouco."}
               />
             ) : (
               <>
@@ -400,49 +483,27 @@ export function PublicDeliveryPage({
                     <h2>{category.name}</h2>
                     <ul className="public-products">
                       {products.map((product) => (
-                        <li key={product.id} className="public-product">
-                          <div className="item-main">
-                            <strong>{product.name}</strong>
-                            {product.description && (
-                              <span className="item-meta">{product.description}</span>
-                            )}
-                            <span className="price">
-                              {formatPrice(product.priceCents)}
-                            </span>
-                          </div>
-                          <QtyStepper
-                            value={cart[product.id]?.quantity ?? 0}
-                            onChange={(q) => setQuantity(product.id, q)}
-                            min={0}
-                            label={product.name}
-                          />
-                        </li>
+                        <DeliveryProduct
+                          key={product.id}
+                          product={product}
+                          quantity={cart[product.id]?.quantity ?? 0}
+                          onQuantity={(q) => setQuantity(product.id, q)}
+                        />
                       ))}
                     </ul>
                   </section>
                 ))}
                 {uncategorized.length > 0 && (
-                  <section className="public-category">
-                    <h2>Cardápio</h2>
+                  <section id="categoria-outros" className="public-category">
+                    <h2>Outros</h2>
                     <ul className="public-products">
                       {uncategorized.map((product) => (
-                        <li key={product.id} className="public-product">
-                          <div className="item-main">
-                            <strong>{product.name}</strong>
-                            {product.description && (
-                              <span className="item-meta">{product.description}</span>
-                            )}
-                            <span className="price">
-                              {formatPrice(product.priceCents)}
-                            </span>
-                          </div>
-                          <QtyStepper
-                            value={cart[product.id]?.quantity ?? 0}
-                            onChange={(q) => setQuantity(product.id, q)}
-                            min={0}
-                            label={product.name}
-                          />
-                        </li>
+                        <DeliveryProduct
+                          key={product.id}
+                          product={product}
+                          quantity={cart[product.id]?.quantity ?? 0}
+                          onQuantity={(q) => setQuantity(product.id, q)}
+                        />
                       ))}
                     </ul>
                   </section>
@@ -468,6 +529,7 @@ export function PublicDeliveryPage({
                         value={line.note}
                         onChange={(e) => setNote(line.product!.id, e.target.value)}
                         placeholder="Observação (ex.: sem cebola)"
+                        maxLength={500}
                         aria-label={`Observação para ${line.product!.name}`}
                       />
                     </li>
@@ -517,6 +579,7 @@ export function PublicDeliveryPage({
                       onChange={(e) => setName(e.target.value)}
                       autoComplete="name"
                       placeholder="Como te chamamos?"
+                      maxLength={120}
                       required
                     />
                   </label>
@@ -528,6 +591,7 @@ export function PublicDeliveryPage({
                       autoComplete="tel"
                       inputMode="tel"
                       placeholder="(11) 99999-9999"
+                      maxLength={20}
                       required
                     />
                   </label>
@@ -543,6 +607,7 @@ export function PublicDeliveryPage({
                           onChange={(e) => setStreet(e.target.value)}
                           autoComplete="street-address"
                           placeholder="Nome da rua"
+                          maxLength={200}
                           required
                         />
                       </label>
@@ -553,6 +618,7 @@ export function PublicDeliveryPage({
                           onChange={(e) => setNumber(e.target.value)}
                           inputMode="numeric"
                           placeholder="123"
+                          maxLength={20}
                           required
                         />
                       </label>
@@ -574,7 +640,7 @@ export function PublicDeliveryPage({
                               </option>
                             ))}
                             {config.defaultFeeCents !== null && (
-                              <option value="Outro">
+                              <option value="__outro__">
                                 Outro bairro — taxa{" "}
                                 {formatPrice(config.defaultFeeCents)}
                               </option>
@@ -585,16 +651,30 @@ export function PublicDeliveryPage({
                             value={neighborhood}
                             onChange={(e) => setNeighborhood(e.target.value)}
                             placeholder="Seu bairro"
+                            maxLength={120}
                             required
                           />
                         )}
                       </label>
+                      {neighborhood === "__outro__" && (
+                        <label className="field">
+                          <span>Qual é o seu bairro?</span>
+                          <input
+                            value={otherNeighborhood}
+                            onChange={(e) => setOtherNeighborhood(e.target.value)}
+                            placeholder="Nome do bairro"
+                            maxLength={120}
+                            required
+                          />
+                        </label>
+                      )}
                       <label className="field">
                         <span>Complemento</span>
                         <input
                           value={complement}
                           onChange={(e) => setComplement(e.target.value)}
                           placeholder="Apto, bloco, casa…"
+                          maxLength={120}
                         />
                       </label>
                     </div>
@@ -604,6 +684,7 @@ export function PublicDeliveryPage({
                         value={reference}
                         onChange={(e) => setReference(e.target.value)}
                         placeholder="Perto da praça, portão azul…"
+                      maxLength={200}
                       />
                     </label>
                   </>
@@ -623,12 +704,25 @@ export function PublicDeliveryPage({
                     ))}
                   </select>
                 </label>
+                {paymentMethod === "cash" && (
+                  <label className="field">
+                    <span>Troco para quanto? (opcional)</span>
+                    <input
+                      value={changeFor}
+                      onChange={(e) => setChangeFor(e.target.value)}
+                      inputMode="decimal"
+                      placeholder="Ex.: 100,00"
+                    />
+                    <small>Deixe vazio se for pagar o valor exato.</small>
+                  </label>
+                )}
                 <label className="field">
                   <span>Observação do pedido</span>
                   <input
                     value={orderNote}
                     onChange={(e) => setOrderNote(e.target.value)}
                     placeholder="Algum recado para a loja?"
+                    maxLength={500}
                   />
                 </label>
 
@@ -640,7 +734,7 @@ export function PublicDeliveryPage({
                   <div>
                     <dt>
                       {fulfillment === "delivery"
-                        ? `Taxa de entrega${neighborhood ? ` (${neighborhood})` : ""}`
+                        ? `Taxa de entrega${effectiveNeighborhood ? ` (${effectiveNeighborhood})` : ""}`
                         : "Retirada"}
                     </dt>
                     <dd>
@@ -744,6 +838,7 @@ function TrackingView({
 }) {
   const [tracking, setTracking] = useState<PublicDeliveryTracking | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -754,11 +849,16 @@ function TrackingView({
     }
   }, [token, trackingToken]);
 
+  const finishedEarly =
+    tracking?.status === "delivered" || tracking?.status === "cancelled";
   useEffect(() => {
     void load();
-    const timer = window.setInterval(() => void load(), 10_000);
+    if (finishedEarly) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible") void load();
+    }, 10_000);
     return () => window.clearInterval(timer);
-  }, [load]);
+  }, [load, finishedEarly]);
 
   if (error && !tracking) {
     return (
@@ -887,13 +987,14 @@ function TrackingView({
         <button
           type="button"
           className="button button-ghost"
-          onClick={() =>
+          onClick={() => {
             void copyText(
               `${window.location.origin}/delivery/${encodeURIComponent(token)}/orders/${encodeURIComponent(trackingToken)}`,
-            )
-          }
+            ).then((ok) => setCopied(ok));
+          }}
         >
-          <Icon name="copy" size={16} /> Copiar link de acompanhamento
+          <Icon name={copied ? "check" : "copy"} size={16} />
+          {copied ? "Link copiado!" : "Copiar link de acompanhamento"}
         </button>
         {onNewOrder && (
           <button
@@ -911,5 +1012,54 @@ function TrackingView({
         </p>
       )}
     </section>
+  );
+}
+
+function DeliveryProduct({
+  product,
+  quantity,
+  onQuantity,
+}: {
+  product: PublicDelivery["products"][number];
+  quantity: number;
+  onQuantity: (quantity: number) => void;
+}) {
+  const [imageFailed, setImageFailed] = useState(false);
+  const showImage = Boolean(product.imageUrl) && !imageFailed;
+  return (
+    <li className={quantity > 0
+      ? "public-product public-product-selected" : "public-product"}>
+      {showImage ? (
+        <img
+          className="public-product-photo"
+          src={product.imageUrl!}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          width={84}
+          height={84}
+          onError={() => setImageFailed(true)}
+        />
+      ) : (
+        <span className="public-product-photo public-product-placeholder"
+          aria-hidden="true">
+          <Icon name="catalog" size={30} />
+          <span>{product.name.slice(0, 1).toUpperCase()}</span>
+        </span>
+      )}
+      <div className="item-main public-product-main">
+        <strong>{product.name}</strong>
+        {product.description && (
+          <span className="item-meta">{product.description}</span>
+        )}
+        <span className="price">{formatPrice(product.priceCents)}</span>
+      </div>
+      <QtyStepper
+        value={quantity}
+        onChange={onQuantity}
+        min={0}
+        label={product.name}
+      />
+    </li>
   );
 }

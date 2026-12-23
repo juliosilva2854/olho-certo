@@ -38,8 +38,7 @@ import {
   elapsedSecondsSince,
   formatDateTime,
   formatElapsed,
-  formatTime,
-} from "../lib";
+  formatTime, formatPercent } from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
 import {
   ackAlert,
@@ -766,7 +765,7 @@ function OccupancySection({
                       {people === 0
                         ? "ninguém detectado"
                         : `${people} ${people === 1 ? "pessoa" : "pessoas"}`}
-                      {confidencePct > 0 ? ` · confiança ${confidencePct}%` : ""}
+                      {confidencePct > 0 ? ` · confiança ${formatPercent(confidencePct)}` : ""}
                     </span>
                     <span className="item-meta">
                       {reading.updatedAt
@@ -1653,6 +1652,7 @@ function ZoneEditorSection({
                 className="zone-snapshot"
                 src={snapshotUrl}
                 alt=""
+                decoding="async"
                 draggable={false}
                 onError={() => setSnapshotFailed(true)}
               />
@@ -2431,7 +2431,7 @@ function RulesSection({
   );
 }
 
-// ---- Simulador sandbox ----
+// ---- Simulador de teste ----
 
 function SimulatorSection({
   tenantId,
@@ -2478,7 +2478,7 @@ function SimulatorSection({
     <section
       className="card cameras-section simulator-section"
       id="cameras-simulador"
-      aria-label="Simulador sandbox"
+      aria-label="Simulador de teste"
     >
       <div className="card-head-row">
         <div>

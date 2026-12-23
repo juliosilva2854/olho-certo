@@ -1,7 +1,8 @@
 // Estoque (fase 6): insumos com saldo/custo/mínimo e alerta de estoque
 // baixo, entrada de mercadoria, ajuste/perda com motivo, ficha técnica
 // por produto com CMV e margem, movimentações recentes e CMV do período.
-// Só dono/gerente (custo é informação sensível).
+// Leitura: dono/gerente/caixa/cozinha (como a API); escrita e
+// CMV/movimentações: só dono/gerente. Garçom não entra.
 
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { errorMessage } from "../api";
@@ -19,7 +20,10 @@ import {
   useToast,
 } from "../components";
 import { Icon } from "../icons";
-import { centsToInput, formatDateTime, formatPrice, parsePriceToCents } from "../lib";
+import {
+  centsToInput, formatDateTime, formatPercent, formatPrice,
+  parsePriceToCents,
+} from "../lib";
 import { useTenantEvents } from "../realtime";
 import {
   createIngredient,
@@ -98,7 +102,9 @@ export function StockPage() {
   const { activeTenant } = useAuth();
   const toast = useToast();
   const tenantId = activeTenant?.id;
-  const allowed = canManageStock(activeTenant?.role);
+  const writable = canManageStock(activeTenant?.role);
+  const allowed = writable ||
+    activeTenant?.role === "cashier" || activeTenant?.role === "kitchen";
 
   const [tab, setTab] = useState<Tab>("ingredients");
   const [ingredients, setIngredients] = useState<Ingredient[] | null>(null);
@@ -127,7 +133,9 @@ export function StockPage() {
     try {
       const [loadedIngredients, loadedMovements] = await Promise.all([
         listIngredients(tenantId),
-        listStockMovements(tenantId).catch(() => [] as StockMovement[]),
+        writable
+          ? listStockMovements(tenantId).catch(() => [] as StockMovement[])
+          : Promise.resolve([] as StockMovement[]),
       ]);
       setIngredients(loadedIngredients);
       setMovements(loadedMovements);
@@ -135,16 +143,16 @@ export function StockPage() {
     } catch (err) {
       setError(errorMessage(err));
     }
-  }, [tenantId, allowed]);
+  }, [tenantId, allowed, writable]);
 
   const loadCmv = useCallback(async () => {
-    if (!tenantId || !allowed) return;
+    if (!tenantId || !writable) return;
     try {
       setCmv(await getStockCmv(tenantId, range));
     } catch {
       setCmv(null);
     }
-  }, [tenantId, allowed, range]);
+  }, [tenantId, writable, range]);
 
   useEffect(() => {
     void load();
@@ -209,13 +217,15 @@ export function StockPage() {
           >
             <Icon name="refresh" size={17} /> Atualizar
           </button>
-          <button
-            type="button"
-            className="button button-primary"
-            onClick={() => setEditing("new")}
-          >
-            <Icon name="plus" size={17} /> Novo insumo
-          </button>
+          {writable && (
+            <button
+              type="button"
+              className="button button-primary"
+              onClick={() => setEditing("new")}
+            >
+              <Icon name="plus" size={17} /> Novo insumo
+            </button>
+          )}
         </div>
       )}
     </header>
@@ -227,8 +237,8 @@ export function StockPage() {
         {header}
         <EmptyState
           icon="lock"
-          title="Estoque é para dono e gerente"
-          message="Custos e CMV são informações sensíveis da loja, então esta tela fica restrita. Se você precisa de acesso, peça ao dono para ajustar seu papel em Equipe."
+          title="Estoque não é para o papel garçom"
+          message="Saldos e ficha técnica ficam com dono, gerente, caixa e cozinha. Se você precisa de acesso, peça ao dono para ajustar seu papel em Equipe."
         />
       </div>
     );
@@ -237,7 +247,9 @@ export function StockPage() {
   const tabs: { value: Tab; label: string }[] = [
     { value: "ingredients", label: `Insumos${lowCount > 0 ? ` · ${lowCount} em alerta` : ""}` },
     { value: "recipes", label: "Ficha técnica" },
-    { value: "movements", label: "Movimentações" },
+    ...(writable
+      ? [{ value: "movements" as Tab, label: "Movimentações" }]
+      : []),
   ];
 
   return (
@@ -290,6 +302,7 @@ export function StockPage() {
             </span>
             <span className="kpi-hint">saldo × custo de cada insumo</span>
           </div>
+          {writable && (
           <div className="kpi-card kpi-card-main">
             <span className="kpi-label">
               <Icon name="trend" size={16} /> CMV do período
@@ -299,7 +312,7 @@ export function StockPage() {
             </span>
             <span className="kpi-hint">
               {cmv?.cmvPercent !== null && cmv?.cmvPercent !== undefined
-                ? `${cmv.cmvPercent.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}% da receita`
+                ? `${formatPercent(cmv.cmvPercent)} da receita`
                 : "sem receita no período para comparar"}
             </span>
             <div className="segmented stock-range" role="group" aria-label="Período do CMV">
@@ -316,7 +329,14 @@ export function StockPage() {
               ))}
             </div>
           </div>
+          )}
         </div>
+      )}
+      {!writable && (
+        <p className="muted">
+          Modo leitura: você vê saldos e ficha técnica. Entradas,
+          ajustes, perdas e CMV são de dono e gerente.
+        </p>
       )}
 
       <div className="tabs" role="tablist" aria-label="Seções do estoque">
@@ -344,7 +364,7 @@ export function StockPage() {
             icon="box"
             title="Nenhum insumo cadastrado"
             message="Cadastre o que a cozinha consome (pão, carne, queijo, óleo…) com custo e estoque mínimo. Depois monte a ficha técnica de cada produto para enxergar o CMV."
-            action={
+            action={writable ? (
               <button
                 type="button"
                 className="button button-primary"
@@ -352,7 +372,7 @@ export function StockPage() {
               >
                 <Icon name="plus" size={17} /> Cadastrar primeiro insumo
               </button>
-            }
+            ) : undefined}
           />
         ) : (
           <section className="card" aria-label="Insumos">
@@ -384,14 +404,14 @@ export function StockPage() {
               </p>
             ) : (
               <div className="table-wrap">
-                <table className="data-table stock-table">
+                <table className="data-table stock-table" aria-label="Insumos">
                   <thead>
                     <tr>
-                      <th>Insumo</th>
-                      <th className="num">Saldo</th>
-                      <th className="num">Mínimo</th>
-                      <th className="num">Custo</th>
-                      <th className="num">Valor</th>
+                      <th scope="col">Insumo</th>
+                      <th scope="col" className="num">Saldo</th>
+                      <th scope="col" className="num">Mínimo</th>
+                      <th scope="col" className="num">Custo</th>
+                      <th scope="col" className="num">Valor</th>
                       <th aria-label="Ações" />
                     </tr>
                   </thead>
@@ -404,7 +424,7 @@ export function StockPage() {
                           key={ingredient.id}
                           className={`${low ? "stock-row-low" : ""}${ingredient.active ? "" : " item-inactive"}`}
                         >
-                          <td>
+                          <td data-label="Insumo">
                             <strong>{ingredient.name}</strong>
                             {!ingredient.active && (
                               <span className="badge badge-off"> inativo</span>
@@ -418,20 +438,21 @@ export function StockPage() {
                               </span>
                             )}
                           </td>
-                          <td className="num">
+                          <td className="num" data-label="Saldo">
                             <strong>
                               {formatQuantity(ingredient.stockQuantity)}
                             </strong>{" "}
                             {ingredient.unit}
                           </td>
-                          <td className="num">
+                          <td className="num" data-label="Mínimo">
                             {formatQuantity(ingredient.minStock)} {ingredient.unit}
                           </td>
-                          <td className="num">{formatUnitCost(ingredient)}</td>
-                          <td className="num">
+                          <td className="num" data-label="Custo">{formatUnitCost(ingredient)}</td>
+                          <td className="num" data-label="Valor">
                             {formatPrice(ingredient.stockValueCents)}
                           </td>
-                          <td>
+                          <td className="data-actions">
+                            {writable && (
                             <div className="stock-row-actions">
                               <button
                                 type="button"
@@ -475,6 +496,7 @@ export function StockPage() {
                                 <Icon name="trash" size={17} />
                               </button>
                             </div>
+                            )}
                           </td>
                         </tr>
                       );
@@ -486,7 +508,7 @@ export function StockPage() {
           </section>
         )
       ) : tab === "recipes" ? (
-        <RecipesTab tenantId={tenantId} ingredients={ingredients ?? []} />
+        <RecipesTab tenantId={tenantId} ingredients={ingredients ?? []} writable={writable} />
       ) : (
         <MovementsTab movements={movements} cmv={cmv} />
       )}
@@ -891,9 +913,11 @@ interface RecipeLine {
 function RecipesTab({
   tenantId,
   ingredients,
+  writable,
 }: {
   tenantId: string;
   ingredients: Ingredient[];
+  writable: boolean;
 }) {
   const toast = useToast();
   const [products, setProducts] = useState<Product[] | null>(null);
@@ -1066,6 +1090,7 @@ function RecipesTab({
                           <span className="sr-only">Insumo</span>
                           <select
                             value={line.ingredientId}
+                            disabled={!writable}
                             aria-label={`Insumo da linha ${index + 1}`}
                             onChange={(e) => {
                               const next = [...lines];
@@ -1091,6 +1116,7 @@ function RecipesTab({
                           </span>
                           <input
                             value={line.quantity}
+                            disabled={!writable}
                             inputMode="decimal"
                             aria-label={`Quantidade${ingredient ? ` em ${ingredient.unit}` : ""}`}
                             placeholder="0,150"
@@ -1107,6 +1133,7 @@ function RecipesTab({
                         <strong className="recipe-line-cost">
                           {formatPrice(lineCost)}
                         </strong>
+                        {writable && (
                         <button
                           type="button"
                           className="icon-button stock-icon-action"
@@ -1117,12 +1144,14 @@ function RecipesTab({
                         >
                           <Icon name="trash" size={17} />
                         </button>
+                        )}
                       </li>
                     );
                   })}
                 </ul>
               )}
 
+              {writable && (
               <div className="page-actions">
                 <button
                   type="button"
@@ -1134,6 +1163,7 @@ function RecipesTab({
                   <Icon name="plus" size={16} /> Adicionar insumo
                 </button>
               </div>
+              )}
 
               <dl className="totals-list recipe-totals">
                 <div>
@@ -1145,7 +1175,7 @@ function RecipesTab({
                   <dd>
                     {formatPrice(cmvCents)}
                     {product.priceCents > 0 &&
-                      ` (${((cmvCents / product.priceCents) * 100).toLocaleString("pt-BR", { maximumFractionDigits: 1 })}% do preço)`}
+                      ` (${formatPercent((cmvCents / product.priceCents) * 100)} do preço)`}
                   </dd>
                 </div>
                 <div className="totals-strong">
@@ -1153,7 +1183,7 @@ function RecipesTab({
                   <dd>
                     {formatPrice(product.priceCents - cmvCents)}
                     {marginPercent !== null &&
-                      ` (${marginPercent.toLocaleString("pt-BR", { maximumFractionDigits: 1 })}%)`}
+                      ` (${formatPercent(marginPercent)})`}
                   </dd>
                 </div>
               </dl>
@@ -1167,6 +1197,7 @@ function RecipesTab({
                 </div>
               )}
 
+              {writable && (
               <div className="page-actions">
                 <button
                   type="button"
@@ -1178,6 +1209,7 @@ function RecipesTab({
                   {saving ? "Salvando…" : "Salvar ficha técnica"}
                 </button>
               </div>
+              )}
             </>
           )}
         </>

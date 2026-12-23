@@ -83,6 +83,8 @@ export function TenantAvatar({
         alt=""
         width={size}
         height={size}
+        loading="lazy"
+        decoding="async"
         style={{ width: size, height: size }}
         onError={() => setFailed(true)}
       />
@@ -134,7 +136,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     (kind: Toast["kind"], message: string) => {
       const id = nextId.current++;
       setToasts((current) => [...current.slice(-3), { id, kind, message }]);
-      window.setTimeout(() => dismiss(id), 5000);
+      window.setTimeout(() => dismiss(id), kind === "error" || kind === "warning" ? 9000 : 5000);
     },
     [dismiss],
   );
@@ -144,7 +146,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
       {children}
       <div className="toast-stack" aria-live="polite">
         {toasts.map((toast) => (
-          <div key={toast.id} className={`toast toast-${toast.kind}`} role="status">
+          <div key={toast.id} className={`toast toast-${toast.kind}`} role={toast.kind === "error" ? "alert" : "status"}>
             <span className="toast-icon" aria-hidden="true">
               <Icon name={TOAST_ICONS[toast.kind]} size={17} />
             </span>
@@ -166,6 +168,99 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
 // ---- Modal / drawer ----
 
+// Pilha de diálogos abertos: Esc fecha só o de cima (modal dentro de
+// modal não fecha os dois), Tab fica preso no diálogo do topo, o
+// foco entra ao abrir e volta para quem abriu ao fechar, e o fundo
+// não rola enquanto há diálogo aberto.
+const dialogStack: object[] = [];
+let scrollLockCount = 0;
+let previousBodyOverflow = "";
+
+export function useDialogFocus<T extends HTMLElement>(
+  onClose: () => void,
+  options?: { initialFocusSelector?: string },
+) {
+  const ref = useRef<T | null>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const selectorRef = useRef(options?.initialFocusSelector);
+  selectorRef.current = options?.initialFocusSelector;
+
+  useEffect(() => {
+    const token = {};
+    dialogStack.push(token);
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+    if (scrollLockCount === 0) {
+      previousBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
+    scrollLockCount += 1;
+
+    const container = ref.current;
+    if (container && !container.contains(document.activeElement)) {
+      const preferred = selectorRef.current
+        ? container.querySelector<HTMLElement>(selectorRef.current)
+        : null;
+      const first = preferred ??
+        container.querySelector<HTMLElement>("[autofocus]") ??
+        container.querySelector<HTMLElement>(
+          "input:not([type=hidden]), select, textarea, " +
+            "button:not([disabled]), [href], [tabindex]:not([tabindex='-1'])",
+        );
+      (first ?? container).focus();
+    }
+
+    const onKey = (e: KeyboardEvent) => {
+      if (dialogStack[dialogStack.length - 1] !== token) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeRef.current();
+        return;
+      }
+      if (e.key !== "Tab" || !ref.current) return;
+      const focusable = Array.from(
+        ref.current.querySelectorAll<HTMLElement>(
+          "a[href], button:not([disabled]), input:not([disabled])" +
+            ":not([type=hidden]), select:not([disabled]), " +
+            "textarea:not([disabled]), [tabindex]:not([tabindex='-1'])",
+        ),
+      ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+      if (focusable.length === 0) {
+        e.preventDefault();
+        ref.current.focus();
+        return;
+      }
+      const first = focusable[0]!;
+      const last = focusable[focusable.length - 1]!;
+      const active = document.activeElement;
+      if (e.shiftKey && (active === first || !ref.current.contains(active))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey &&
+          (active === last || !ref.current.contains(active))) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("keydown", onKey, true);
+      const index = dialogStack.indexOf(token);
+      if (index >= 0) dialogStack.splice(index, 1);
+      scrollLockCount = Math.max(0, scrollLockCount - 1);
+      if (scrollLockCount === 0)
+        document.body.style.overflow = previousBodyOverflow;
+      if (previouslyFocused && document.contains(previouslyFocused))
+        previouslyFocused.focus();
+    };
+  }, []);
+
+  return ref;
+}
+
 export function Modal({
   title,
   onClose,
@@ -183,13 +278,7 @@ export function Modal({
   /** Painel lateral deslizante em vez de diálogo central. */
   drawer?: boolean;
 }) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [onClose]);
+  const dialogRef = useDialogFocus<HTMLDivElement>(onClose);
 
   return (
     <div
@@ -199,6 +288,8 @@ export function Modal({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className={[
           "modal",
           wide ? "modal-wide" : "",

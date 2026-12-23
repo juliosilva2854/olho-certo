@@ -5,6 +5,8 @@
 // Os fluxos e papéis são os mesmos das fases anteriores.
 
 import {
+  Suspense,
+  lazy,
   useEffect,
   useMemo,
   useRef,
@@ -21,24 +23,45 @@ import {
   ShortcutsDialog,
   type PaletteAction,
 } from "./CommandPalette";
-import { Brand, Loading, Logo, Modal, TenantAvatar, useToast } from "./components";
+import {
+  Brand, Loading, Logo, Modal, TenantAvatar, useDialogFocus, useToast,
+} from "./components";
 import { Icon, type IconName } from "./icons";
 import { initials } from "./lib";
-import { AdminPage } from "./pages/AdminPage";
 import { AuthPage } from "./pages/AuthPage";
-import { CamerasPage } from "./pages/CamerasPage";
-import { CashPage } from "./pages/CashPage";
-import { CatalogPage } from "./pages/CatalogPage";
-import { DeliveryPage } from "./pages/DeliveryPage";
-import { FinancialPage } from "./pages/FinancialPage";
-import { HomePage } from "./pages/HomePage";
-import { IntegrationsPage } from "./pages/IntegrationsPage";
-import { KdsPage } from "./pages/KdsPage";
-import { PdvPage } from "./pages/PdvPage";
-import { SalonPage } from "./pages/SalonPage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { StockPage } from "./pages/StockPage";
-import { TeamPage } from "./pages/TeamPage";
+
+// Telas pesadas sob demanda (code-splitting por rota): quem abre o
+// PDV não baixa Câmeras/Admin/Financeiro junto, e o chunk inicial
+// fica bem abaixo do aviso de 500 kB do Vite.
+const AdminPage = lazy(() =>
+  import("./pages/AdminPage").then((m) => ({ default: m.AdminPage })));
+const CamerasPage = lazy(() =>
+  import("./pages/CamerasPage").then((m) => ({ default: m.CamerasPage })));
+const CashPage = lazy(() =>
+  import("./pages/CashPage").then((m) => ({ default: m.CashPage })));
+const CatalogPage = lazy(() =>
+  import("./pages/CatalogPage").then((m) => ({ default: m.CatalogPage })));
+const DeliveryPage = lazy(() =>
+  import("./pages/DeliveryPage").then((m) => ({ default: m.DeliveryPage })));
+const FinancialPage = lazy(() =>
+  import("./pages/FinancialPage").then((m) => ({ default: m.FinancialPage })));
+const HomePage = lazy(() =>
+  import("./pages/HomePage").then((m) => ({ default: m.HomePage })));
+const IntegrationsPage = lazy(() =>
+  import("./pages/IntegrationsPage").then(
+    (m) => ({ default: m.IntegrationsPage })));
+const KdsPage = lazy(() =>
+  import("./pages/KdsPage").then((m) => ({ default: m.KdsPage })));
+const PdvPage = lazy(() =>
+  import("./pages/PdvPage").then((m) => ({ default: m.PdvPage })));
+const SalonPage = lazy(() =>
+  import("./pages/SalonPage").then((m) => ({ default: m.SalonPage })));
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
+const StockPage = lazy(() =>
+  import("./pages/StockPage").then((m) => ({ default: m.StockPage })));
+const TeamPage = lazy(() =>
+  import("./pages/TeamPage").then((m) => ({ default: m.TeamPage })));
 import { useAppearance } from "./theme";
 import {
   ROLE_LABELS,
@@ -186,7 +209,9 @@ export function App() {
           >
             <Icon name="chevron-left" size={17} /> Voltar aos estabelecimentos
           </button>
-          <AdminPage />
+          <Suspense fallback={<Loading label="Abrindo a plataforma…" />}>
+            <AdminPage />
+          </Suspense>
         </main>
       );
     }
@@ -195,6 +220,15 @@ export function App() {
 
   const cashLocked = !canOperateCash(activeTenant.role);
   const managementLocked = !canWrite(activeTenant.role);
+  // Estoque: leitura p/ caixa/cozinha (API), escrita dono/gerente;
+  // garçom não entra. Delivery: cozinha não opera (só KDS).
+  const stockLocked = activeTenant.role === "waiter";
+  const deliveryLocked = activeTenant.role === "kitchen";
+  const isLockedPage = (pageId: Page) =>
+    (pageId === "cash" && cashLocked) ||
+    (pageId === "financial" && managementLocked) ||
+    (pageId === "stock" && stockLocked) ||
+    (pageId === "delivery" && deliveryLocked);
   const displayName = settings?.displayName ?? activeTenant.name;
 
   function navBadge(item: NavItem): ReactNode {
@@ -204,10 +238,7 @@ export function App() {
     if (item.page === "cash" && cashLocked) {
       return <span className="nav-badge nav-badge-locked">restrito</span>;
     }
-    if (
-      (item.page === "stock" || item.page === "financial") &&
-      managementLocked
-    ) {
+    if (isLockedPage(item.page) && item.page !== "cash") {
       return <span className="nav-badge nav-badge-locked">restrito</span>;
     }
     if (item.page === "delivery" && activeDelivery > 0) {
@@ -249,11 +280,12 @@ export function App() {
 
   function navTitle(item: NavItem): string | undefined {
     if (item.page === "cash" && cashLocked) return "Caixa é para dono, gerente e caixa";
-    if (
-      (item.page === "stock" || item.page === "financial") &&
-      managementLocked
-    )
-      return "Estoque e financeiro são para dono e gerente";
+    if (item.page === "financial" && managementLocked)
+      return "Financeiro é para dono e gerente";
+    if (item.page === "stock" && stockLocked)
+      return "Estoque não é para o papel garçom";
+    if (item.page === "delivery" && deliveryLocked)
+      return "Delivery não é para o papel cozinha (sua tela é o KDS)";
     if (item.page === "kds" && activeTenant!.role === "kitchen") return "Sua tela principal";
     return sidebarCollapsed ? item.label : undefined;
   }
@@ -270,9 +302,7 @@ export function App() {
         group: group.label,
         label: `Ir para ${item.label}`,
         hint:
-          (item.page === "cash" && cashLocked) ||
-            ((item.page === "stock" || item.page === "financial") &&
-              managementLocked)
+          isLockedPage(item.page)
             ? "Restrito ao seu papel"
             : item.page === "delivery" && activeDelivery > 0
               ? `${activeDelivery} ${activeDelivery === 1 ? "pedido ativo" : "pedidos ativos"}${receivedDelivery > 0 ? ` · ${receivedDelivery} esperando aceite` : ""}`
@@ -390,11 +420,7 @@ export function App() {
                     item.page === "kds" && activeTenant.role === "kitchen"
                       ? "nav-highlight"
                       : "",
-                    (item.page === "cash" && cashLocked) ||
-                    ((item.page === "stock" || item.page === "financial") &&
-                      managementLocked)
-                      ? "nav-locked"
-                      : "",
+                    isLockedPage(item.page) ? "nav-locked" : "",
                   ]
                     .filter(Boolean)
                     .join(" ")}
@@ -461,6 +487,7 @@ export function App() {
             />
           ) : (
             <div className="page-enter" key={page}>
+              <Suspense fallback={<Loading label="Abrindo a tela…" />}>
               {page === "home" && <HomePage onNavigate={setPage} />}
               {page === "pdv" && <PdvPage onNavigate={setPage} />}
               {page === "kds" && <KdsPage />}
@@ -480,6 +507,7 @@ export function App() {
                 ) : (
                   <HomePage onNavigate={setPage} />
                 ))}
+              </Suspense>
             </div>
           )}
         </main>
@@ -547,14 +575,7 @@ export function App() {
       </div>
 
       {mobileSheetOpen && (
-        <div
-          className="mobile-sheet-backdrop"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setMobileSheetOpen(false);
-          }}
-        >
-          <div className="mobile-sheet" role="dialog" aria-modal="true" aria-label="Todas as telas">
-            <div className="mobile-sheet-grip" aria-hidden="true" />
+        <MobileSheet onClose={() => setMobileSheetOpen(false)}>
             {navGroups.map((group) => (
               <div key={group.label}>
                 <div className="nav-group-label">{group.label}</div>
@@ -593,8 +614,7 @@ export function App() {
               <Icon name="x" size={22} />
               <span className="nav-label">Fechar</span>
             </button>
-          </div>
-        </div>
+        </MobileSheet>
       )}
 
       {paletteOpen && (
@@ -604,6 +624,37 @@ export function App() {
       {creatingTenant && (
         <CreateTenantModal onClose={() => setCreatingTenant(false)} />
       )}
+    </div>
+  );
+}
+
+/** Folha "Mais" do mobile: diálogo com Esc, foco preso e retorno. */
+function MobileSheet({
+  onClose,
+  children,
+}: {
+  onClose: () => void;
+  children: ReactNode;
+}) {
+  const dialogRef = useDialogFocus<HTMLDivElement>(onClose);
+  return (
+    <div
+      className="mobile-sheet-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="mobile-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Todas as telas"
+      >
+        <div className="mobile-sheet-grip" aria-hidden="true" />
+        {children}
+      </div>
     </div>
   );
 }

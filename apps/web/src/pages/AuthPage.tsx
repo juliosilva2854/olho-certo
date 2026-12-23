@@ -18,16 +18,16 @@ export function AuthPage() {
         <Brand />
         <h1>Nenhuma mesa esperando à toa.</h1>
         <p>
-          Catálogo, mapa do salão e equipe num lugar só — e, em breve, a câmera
-          de olho nas mesas vagas e nos pedidos parados.
+          PDV, cardápio QR, delivery e a câmera de olho nas mesas vagas
+          e nos pedidos parados — num lugar só.
         </p>
         <ul className="auth-hero-points">
           {(
             [
-              ["catalog", "Cardápio e praças organizados"],
-              ["salon", "Mapa do salão do seu jeito"],
-              ["team", "Equipe com papéis por estabelecimento"],
-              ["qr", "Cardápio QR na mesa, com a sua cor"],
+              ["pdv", "PDV e mapa do salão ao vivo"],
+              ["qr", "Cardápio QR coletivo ou individual"],
+              ["delivery", "Delivery próprio e canais num quadro só"],
+              ["camera", "Alertas de mesa vaga e pedido parado"],
             ] as [IconName, string][]
           ).map(([icon, label]) => (
             <li key={label}>
@@ -64,6 +64,7 @@ export function AuthForm({
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [forgotSent, setForgotSent] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
   const [busy, setBusy] = useState(false);
 
   async function handleSubmit(e: FormEvent) {
@@ -131,6 +132,7 @@ export function AuthForm({
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="voce@exemplo.com"
+            maxLength={254}
                 required
                 readOnly={lockEmail}
                 autoComplete="email"
@@ -197,6 +199,7 @@ export function AuthForm({
                 value={tenantName}
                 onChange={(e) => setTenantName(e.target.value)}
                 placeholder="Ex.: Bar do Julio"
+                maxLength={120}
                 required
                 autoComplete="organization"
               />
@@ -207,6 +210,7 @@ export function AuthForm({
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 placeholder="Como a equipe te conhece"
+                maxLength={120}
                 required
                 autoComplete="name"
               />
@@ -220,6 +224,7 @@ export function AuthForm({
             value={email}
             onChange={(e) => setEmail(e.target.value)}
             placeholder="voce@exemplo.com"
+            maxLength={254}
             required
             readOnly={lockEmail}
             autoComplete="email"
@@ -228,15 +233,27 @@ export function AuthForm({
         </label>
         <label className="field">
           <span>Senha</span>
+          <span className="password-field">
           <input
-            type="password"
+            type={showPassword ? "text" : "password"}
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder={mode === "register" ? "Mínimo de 8 caracteres" : "Sua senha"}
             required
             minLength={mode === "register" ? 8 : undefined}
             autoComplete={mode === "register" ? "new-password" : "current-password"}
+            maxLength={200}
           />
+              <button
+                type="button"
+                className="password-toggle"
+                aria-label={showPassword ? "Ocultar senha" : "Mostrar senha"}
+                aria-pressed={showPassword}
+                onClick={() => setShowPassword((v) => !v)}
+              >
+                <Icon name="eye" size={19} />
+              </button>
+              </span>
         </label>
 
         {mode === "login" && (

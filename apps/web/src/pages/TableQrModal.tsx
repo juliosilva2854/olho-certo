@@ -113,6 +113,7 @@ export function TableQrModal({
                   className="qr-image"
                   src={qrImage}
                   alt={`QR code do cardápio da ${table.label}`}
+                  decoding="async"
                   width={240}
                   height={240}
                 />

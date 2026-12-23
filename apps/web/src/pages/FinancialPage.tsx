@@ -18,7 +18,10 @@ import {
   useToast,
 } from "../components";
 import { Icon } from "../icons";
-import { centsToInput, formatDate, formatPrice, parsePriceToCents } from "../lib";
+import {
+  businessToday, centsToInput, formatDate, formatPercent, formatPrice,
+  parsePriceToCents,
+} from "../lib";
 import { useTenantEvents } from "../realtime";
 import {
   createFinancialEntry,
@@ -59,12 +62,9 @@ const CATEGORY_SUGGESTIONS: Record<FinancialEntryType, string[]> = {
   ],
 };
 
-/** Hoje em YYYY-MM-DD local (para vencimento/pagamento). */
+/** Hoje em YYYY-MM-DD no fuso da casa (vencimento/pagamento). */
 function todayInputValue(): string {
-  const now = new Date();
-  const month = String(now.getMonth() + 1).padStart(2, "0");
-  const day = String(now.getDate()).padStart(2, "0");
-  return `${now.getFullYear()}-${month}-${day}`;
+  return businessToday();
 }
 
 function dateOnly(iso: string | null | undefined): string | null {
@@ -306,7 +306,7 @@ export function FinancialPage() {
               </span>
               <span className="kpi-hint">
                 {summary.revenueCents > 0
-                  ? `${((summary.cmvCents / summary.revenueCents) * 100).toLocaleString("pt-BR", { maximumFractionDigits: 1 })}% da receita`
+                  ? `${formatPercent((summary.cmvCents / summary.revenueCents) * 100)} da receita`
                   : "custo da mercadoria vendida"}
               </span>
             </div>
@@ -342,7 +342,7 @@ export function FinancialPage() {
               </span>
               <span className="kpi-hint">
                 {summary.revenueCents > 0
-                  ? `${((summary.resultCents / summary.revenueCents) * 100).toLocaleString("pt-BR", { maximumFractionDigits: 1 })}% de margem sobre a receita`
+                  ? `${formatPercent((summary.resultCents / summary.revenueCents) * 100)} de margem sobre a receita`
                   : "receita − CMV − taxas − despesas"}
               </span>
             </div>
@@ -409,37 +409,34 @@ export function FinancialPage() {
                 </p>
               ) : (
                 <div className="table-wrap">
-                  <table className="data-table">
+                  <table className="data-table" aria-label="Vendas por canal">
                     <thead>
                       <tr>
-                        <th>Canal</th>
-                        <th className="num">Pedidos</th>
-                        <th className="num">Vendas</th>
-                        <th className="num">Taxa estimada</th>
-                        <th className="num">Líquido</th>
+                        <th scope="col">Canal</th>
+                        <th scope="col" className="num">Pedidos</th>
+                        <th scope="col" className="num">Vendas</th>
+                        <th scope="col" className="num">Taxa estimada</th>
+                        <th scope="col" className="num">Líquido</th>
                       </tr>
                     </thead>
                     <tbody>
                       {summary.salesByChannel.map((row) => (
                         <tr key={row.channelType}>
-                          <td>
+                          <td data-label="Canal">
                             <strong>{row.label}</strong>
                             {row.feePercent !== null && row.feePercent > 0 && (
                               <span className="item-meta block">
                                 taxa de{" "}
-                                {row.feePercent.toLocaleString("pt-BR", {
-                                  maximumFractionDigits: 2,
-                                })}
-                                %
+                                {formatPercent(row.feePercent)}
                               </span>
                             )}
                           </td>
-                          <td className="num">{row.orders}</td>
-                          <td className="num">{formatPrice(row.totalCents)}</td>
-                          <td className="num">
+                          <td className="num" data-label="Pedidos">{row.orders}</td>
+                          <td className="num" data-label="Vendas">{formatPrice(row.totalCents)}</td>
+                          <td className="num" data-label="Taxa estimada">
                             {row.feeCents > 0 ? `−${formatPrice(row.feeCents)}` : "—"}
                           </td>
-                          <td className="num">
+                          <td className="num" data-label="Líquido">
                             <strong>{formatPrice(row.totalCents - row.feeCents)}</strong>
                           </td>
                         </tr>
@@ -552,14 +549,14 @@ export function FinancialPage() {
               />
             ) : (
               <div className="table-wrap">
-                <table className="data-table">
+                <table className="data-table" aria-label="Lançamentos">
                   <thead>
                     <tr>
-                      <th>Descrição</th>
-                      <th>Tipo</th>
-                      <th>Vencimento</th>
-                      <th>Situação</th>
-                      <th className="num">Valor</th>
+                      <th scope="col">Descrição</th>
+                      <th scope="col">Tipo</th>
+                      <th scope="col">Vencimento</th>
+                      <th scope="col">Situação</th>
+                      <th scope="col" className="num">Valor</th>
                       <th aria-label="Ações" />
                     </tr>
                   </thead>
@@ -569,21 +566,21 @@ export function FinancialPage() {
                         key={entry.id}
                         className={isOverdue(entry) ? "financial-row-overdue" : undefined}
                       >
-                        <td>
+                        <td data-label="Descrição">
                           <strong>{entry.description}</strong>
                           {entry.category && (
                             <span className="item-meta block">{entry.category}</span>
                           )}
                         </td>
-                        <td>
+                        <td data-label="Tipo">
                           <span
                             className={`badge ${entry.type === "income" ? "badge-on" : "badge-stock-low"}`}
                           >
                             {FINANCIAL_ENTRY_TYPE_LABELS[entry.type]}
                           </span>
                         </td>
-                        <td>{formatDate(entry.dueDate)}</td>
-                        <td>
+                        <td data-label="Vencimento">{formatDate(entry.dueDate)}</td>
+                        <td data-label="Situação">
                           {entry.paidAt ? (
                             <span className="badge badge-on">
                               {entry.type === "expense" ? "Pago" : "Recebido"}
@@ -595,6 +592,7 @@ export function FinancialPage() {
                           )}
                         </td>
                         <td
+                          data-label="Valor"
                           className={`num ${entry.type === "expense" ? "financial-negative" : "financial-positive"}`}
                         >
                           <strong>
@@ -602,7 +600,7 @@ export function FinancialPage() {
                             {formatPrice(entry.amountCents)}
                           </strong>
                         </td>
-                        <td>
+                        <td className="data-actions">
                           <div className="stock-row-actions">
                             {!entry.paidAt && (
                               <button

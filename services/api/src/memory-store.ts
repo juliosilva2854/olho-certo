@@ -28,7 +28,8 @@ import type {
   IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberInvite,
   MemberView, Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
   PasswordReset, PlatformRole,
-  OrderStatus, OrderType, OrderView, Payment, PaymentInput,
+  OrderParticipant, OrderStatus, OrderType, OrderView, ParticipantMode,
+  Payment, PaymentInput, TableSessionView,
   PaymentIntent, PaymentIntentInput, PaymentMethod, PrintJob,
   PrintJobInput, PrintJobStatus, Product, ProductFilters, ProductInput,
   ProductPatch, RefreshTokenRecord, Role, Station, Store, TableFilters,
@@ -70,6 +71,7 @@ export class MemoryStore implements Store {
   areas: Area[] = [];
   tables: DiningTable[] = [];
   orders: Order[] = [];
+  orderParticipants: OrderParticipant[] = [];
   orderItems: OrderItem[] = [];
   payments: Payment[] = [];
   cashSessions: CashSession[] = [];
@@ -556,9 +558,58 @@ export class MemoryStore implements Store {
     return this.orders.find(
       (o) => o.tenantId === tenantId && o.id === id) ?? null;
   }
+  /** Comanda raiz (sessão) aberta da mesa — filhas individuais não contam. */
   private openOrderOnTable(tenantId: string, tableId: string) {
     return this.orders.find((o) => o.tenantId === tenantId &&
-      o.tableId === tableId && o.status === "open") ?? null;
+      o.tableId === tableId && o.status === "open" &&
+      o.parentOrderId === null) ?? null;
+  }
+  private openOrdersOnTable(tenantId: string, tableId: string) {
+    return this.orders.filter((o) => o.tenantId === tenantId &&
+      o.tableId === tableId && o.status === "open");
+  }
+  /**
+   * Status da mesa após fechar/cancelar comanda: livre só sem nenhuma
+   * comanda aberta; conta pedida se alguma aberta pediu; senão ocupada.
+   */
+  private refreshTableStatusSync(tenantId: string, tableId: string | null) {
+    if (!tableId) return;
+    const open = this.openOrdersOnTable(tenantId, tableId);
+    this.setTableStatusSync(tenantId, tableId,
+      open.length === 0 ? "free"
+        : open.some((o) => o.billRequestedAt) ? "bill_requested"
+        : "occupied");
+  }
+  /**
+   * Raiz sem itens fecha sozinha (total zero) quando a última comanda
+   * individual fecha/cancela — a sessão da mesa termina junto.
+   */
+  private assertNoOpenChildren(order: Order) {
+    const openChildren = this.orders.filter((o) =>
+      o.tenantId === order.tenantId && o.parentOrderId === order.id &&
+      o.status === "open");
+    if (openChildren.length > 0)
+      throw conflict(
+        "A mesa tem comandas individuais abertas; feche cada uma ou " +
+        "use fechar a mesa inteira",
+        { orderIds: openChildren.map((o) => o.id) });
+  }
+  private maybeAutoCloseRootSync(order: Order) {
+    if (!order.parentOrderId) return;
+    const root = this.findOrder(order.tenantId, order.parentOrderId);
+    if (!root || root.status !== "open") return;
+    const openSiblings = this.orders.some((o) =>
+      o.tenantId === order.tenantId && o.parentOrderId === root.id &&
+      o.status === "open");
+    const rootHasItems = this.orderItems.some((i) =>
+      i.tenantId === order.tenantId && i.orderId === root.id &&
+      i.status !== "cancelled");
+    if (openSiblings || rootHasItems) return;
+    const now = new Date();
+    Object.assign(root, {
+      status: "closed" as const, closedAt: now, subtotalCents: 0,
+      totalCents: 0, updatedAt: touch(root.updatedAt),
+    });
   }
   private setTableStatusSync(
     tenantId: string, tableId: string | null, status: TableStatus,
@@ -571,11 +622,15 @@ export class MemoryStore implements Store {
   private newOrder(tenantId: string, input: {
     type: OrderType; tableId: string | null;
     customerName: string | null; waiterId: string | null;
+    parentOrderId?: string | null; participantName?: string | null;
   }): Order {
     const now = new Date();
     const order: Order = {
       id: randomUUID(), tenantId, type: input.type, status: "open",
-      tableId: input.tableId, customerName: input.customerName,
+      tableId: input.tableId,
+      parentOrderId: input.parentOrderId ?? null,
+      participantName: input.participantName ?? null,
+      customerName: input.customerName,
       waiterId: input.waiterId, cashSessionId: null, billRequestedAt: null,
       discountCents: 0, discountPercent: null, serviceFeePercent: 0,
       serviceFeeCents: 0, subtotalCents: 0, totalCents: 0, splitCount: 1,
@@ -598,6 +653,8 @@ export class MemoryStore implements Store {
       productName: input.productName, unitPriceCents: input.unitPriceCents,
       quantity: input.quantity, note: input.note, station: input.station,
       status: delivered ? "delivered" : "pending", source: input.source,
+      authorName: input.authorName ?? null,
+      authorParticipantId: input.authorParticipantId ?? null,
       ncm: input.ncm, cfop: input.cfop, csosn: input.csosn,
       createdAt: now, startedAt: null, readyAt: null,
       deliveredAt: delivered ? now : null, cancelledAt: null,
@@ -666,6 +723,10 @@ export class MemoryStore implements Store {
     const order = this.findOrder(tenantId, orderId);
     if (!order) return null;
     if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    if (order.parentOrderId)
+      throw conflict(
+        "Comanda individual não transfere sozinha; transfira a mesa " +
+        "(comanda principal) que as individuais vão junto");
     if (order.tableId === tableId) return this.orderDetail(order);
     const existing = this.openOrderOnTable(tenantId, tableId);
     if (existing)
@@ -674,17 +735,25 @@ export class MemoryStore implements Store {
     order.tableId = tableId;
     order.type = "table";
     order.updatedAt = touch(order.updatedAt);
-    this.setTableStatusSync(tenantId, oldTableId, "free");
+    // Comandas individuais e participantes acompanham a sessão.
+    for (const child of this.orders)
+      if (child.tenantId === tenantId && child.parentOrderId === order.id)
+        child.tableId = tableId;
+    for (const part of this.orderParticipants)
+      if (part.tenantId === tenantId && part.rootOrderId === order.id)
+        part.tableId = tableId;
+    this.refreshTableStatusSync(tenantId, oldTableId);
     this.setTableStatusSync(tenantId, tableId,
       order.billRequestedAt ? "bill_requested" : "occupied");
     return this.orderDetail(order);
   }
 
-  async requestBill(tenantId: string, orderId: string) {
+  async requestBill(tenantId: string, orderId: string, splitCount?: number) {
     const order = this.findOrder(tenantId, orderId);
     if (!order) return null;
     if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
     if (!order.billRequestedAt) order.billRequestedAt = new Date();
+    if (splitCount !== undefined) order.splitCount = splitCount;
     order.updatedAt = touch(order.updatedAt);
     this.setTableStatusSync(tenantId, order.tableId, "bill_requested");
     return this.orderDetail(order);
@@ -700,6 +769,7 @@ export class MemoryStore implements Store {
     const order = this.findOrder(tenantId, orderId);
     if (!order) return null;
     if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    this.assertNoOpenChildren(order);
     const pending = this.orderItems.filter((i) =>
       i.tenantId === tenantId && i.orderId === orderId &&
       (i.status === "pending" || i.status === "preparing" ||
@@ -754,8 +824,9 @@ export class MemoryStore implements Store {
       cashSessionId: session?.id ?? null,
       updatedAt: touch(order.updatedAt),
     });
-    this.setTableStatusSync(tenantId, order.tableId, "free");
     this.consumeStockSync(tenantId, order, now);
+    this.maybeAutoCloseRootSync(order);
+    this.refreshTableStatusSync(tenantId, order.tableId);
     return this.orderDetail(order);
   }
 
@@ -803,6 +874,7 @@ export class MemoryStore implements Store {
     const order = this.findOrder(tenantId, orderId);
     if (!order) return null;
     if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    this.assertNoOpenChildren(order);
     return this.cancelOrderSync(order, reason);
   }
 
@@ -822,7 +894,8 @@ export class MemoryStore implements Store {
     order.cancelledAt = now;
     order.cancelReason = reason;
     order.updatedAt = touch(order.updatedAt);
-    this.setTableStatusSync(order.tenantId, order.tableId, "free");
+    this.maybeAutoCloseRootSync(order);
+    this.refreshTableStatusSync(order.tenantId, order.tableId);
     return this.orderDetail(order);
   }
 
@@ -838,6 +911,7 @@ export class MemoryStore implements Store {
         if (!order || order.status !== "open") return [];
         return [{
           item: { ...item },
+          participantName: order.participantName ?? item.authorName,
           tableLabel: order.tableId
             ? this.tables.find((t) => t.tenantId === tenantId &&
                 t.id === order.tableId)?.label ?? null
@@ -985,11 +1059,21 @@ export class MemoryStore implements Store {
 
   async addQrOrderItems(
     tenantId: string, tableId: string, items: OrderItemInput[],
+    targetOrderId?: string,
   ) {
-    const order = this.openOrderOnTable(tenantId, tableId) ??
-      this.newOrder(tenantId, {
-        type: "table", tableId, customerName: null, waiterId: null,
-      });
+    let order: Order;
+    if (targetOrderId) {
+      const target = this.findOrder(tenantId, targetOrderId);
+      if (!target || target.tableId !== tableId)
+        throw notFound("Comanda não encontrada");
+      if (target.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+      order = target;
+    } else {
+      order = this.openOrderOnTable(tenantId, tableId) ??
+        this.newOrder(tenantId, {
+          type: "table", tableId, customerName: null, waiterId: null,
+        });
+    }
     const created = items.map((input) =>
       this.newItem(tenantId, order.id, input));
     order.updatedAt = touch(order.updatedAt);
@@ -1001,6 +1085,131 @@ export class MemoryStore implements Store {
     };
   }
 
+
+  // ---- Cardápio interativo: participantes/sessão da mesa (0011) ----
+
+  private sessionView(root: Order): TableSessionView {
+    return {
+      root: this.orderDetail(root),
+      participants: this.orderParticipants
+        .filter((x) => x.tenantId === root.tenantId &&
+          x.rootOrderId === root.id)
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+        .map((x) => ({ ...x })),
+      participantOrders: this.orders
+        .filter((o) => o.tenantId === root.tenantId &&
+          o.parentOrderId === root.id)
+        .sort((a, b) => a.openedAt.getTime() - b.openedAt.getTime())
+        .map((o) => this.orderDetail(o)),
+    };
+  }
+
+  async joinTableSession(tenantId: string, tableId: string, input: {
+    name: string | null; mode: ParticipantMode; tokenHash: string;
+  }) {
+    const root = this.openOrderOnTable(tenantId, tableId) ??
+      this.newOrder(tenantId, {
+        type: "table", tableId, customerName: null, waiterId: null,
+      });
+    const order = input.mode === "individual"
+      ? this.newOrder(tenantId, {
+          type: "table", tableId, customerName: input.name,
+          waiterId: null, parentOrderId: root.id,
+          participantName: input.name,
+        })
+      : root;
+    const now = new Date();
+    const participant: OrderParticipant = {
+      id: randomUUID(), tenantId, tableId, rootOrderId: root.id,
+      orderId: order.id, mode: input.mode, name: input.name,
+      tokenHash: input.tokenHash, createdAt: now, updatedAt: now,
+    };
+    this.orderParticipants.push(participant);
+    this.refreshTableStatusSync(tenantId, tableId);
+    return {
+      participant: { ...participant },
+      rootOrder: this.orderDetail(root),
+      order: this.orderDetail(order),
+    };
+  }
+
+  async findParticipantByTokenHash(hash: string) {
+    const participant = this.orderParticipants.find(
+      (x) => x.tokenHash === hash);
+    if (!participant) return null;
+    const table = this.tables.find((t) =>
+      t.tenantId === participant.tenantId && t.id === participant.tableId);
+    const tenant = this.tenants.get(participant.tenantId);
+    if (!table || !table.active || !tenant) return null;
+    return {
+      participant: { ...participant }, tenant, table: { ...table },
+    };
+  }
+
+  async getTableSession(tenantId: string, tableId: string) {
+    const root = this.openOrderOnTable(tenantId, tableId);
+    return root ? this.sessionView(root) : null;
+  }
+
+  async getSessionByRootOrder(tenantId: string, rootOrderId: string) {
+    const root = this.findOrder(tenantId, rootOrderId);
+    if (!root || root.parentOrderId !== null) return null;
+    return this.sessionView(root);
+  }
+
+  async closeTableSession(tenantId: string, tableId: string, input: {
+    method: PaymentMethod; serviceFeePercent: number;
+  }) {
+    const root = this.openOrderOnTable(tenantId, tableId);
+    if (!root) return null;
+    const children = this.orders.filter((o) =>
+      o.tenantId === tenantId && o.parentOrderId === root.id &&
+      o.status === "open");
+    const targets = [...children, root];
+    // Valida tudo antes de fechar qualquer uma (tudo ou nada).
+    const plans = targets.map((order) => {
+      const pending = this.orderItems.filter((i) =>
+        i.tenantId === tenantId && i.orderId === order.id &&
+        (i.status === "pending" || i.status === "preparing" ||
+         i.status === "ready"));
+      if (pending.length > 0)
+        throw conflict(
+          "Há itens não entregues; entregue ou cancele antes de " +
+          "fechar a mesa",
+          { orderId: order.id, itemIds: pending.map((i) => i.id) });
+      const subtotalCents = this.orderView(order).itemsSubtotalCents;
+      const serviceFeeCents = Math.round(
+        subtotalCents * input.serviceFeePercent / 100);
+      const totalCents = subtotalCents + serviceFeeCents;
+      const paidCents = this.payments
+        .filter((x) => x.tenantId === tenantId &&
+          x.orderId === order.id && x.reversedAt === null)
+        .reduce((sum, x) => sum + x.amountCents, 0);
+      if (paidCents > totalCents)
+        throw conflict(
+          "Uma comanda da mesa já foi paga acima do total; confira " +
+          "antes de fechar a mesa inteira",
+          { orderId: order.id, totalCents, paidCents });
+      return { order, subtotalCents, serviceFeeCents, totalCents,
+        remainingCents: totalCents - paidCents };
+    });
+    const closed: OrderDetailView[] = [];
+    for (const plan of plans) {
+      // A raiz pode ter fechado sozinha ao fechar a última filha.
+      if (plan.order.status !== "open") continue;
+      closed.push(this.closeOrderSync(tenantId, plan.order, {
+        discountCents: 0, discountPercent: null,
+        serviceFeePercent: input.serviceFeePercent,
+        serviceFeeCents: plan.serviceFeeCents,
+        subtotalCents: plan.subtotalCents, totalCents: plan.totalCents,
+        splitCount: plan.order.splitCount, changeCents: 0,
+        payments: plan.remainingCents > 0
+          ? [{ method: input.method, amountCents: plan.remainingCents }]
+          : [],
+      }));
+    }
+    return { closed };
+  }
 
   // ---- Pagamentos/fiscal/impressão (fase 4) ----
 
@@ -1297,12 +1506,18 @@ export class MemoryStore implements Store {
         .filter((i) => i.tenantId === tenantId && i.readyAt &&
           i.readyAt >= period.from && i.readyAt < period.to)
         .map((i) => ({ startedAt: i.startedAt, readyAt: i.readyAt })),
-      openOrders: openOrders.map((o) => ({
-        totalCents: this.orderItems
+      // Uma entrada por sessão de mesa (raiz + individuais somadas);
+      // balcão/delivery contam sozinhos.
+      openOrders: [...openOrders.reduce((groups, o) => {
+        const key = o.parentOrderId ?? o.id;
+        const subtotal = this.orderItems
           .filter((i) => i.tenantId === tenantId && i.orderId === o.id &&
             i.status !== "cancelled")
-          .reduce((s, i) => s + i.quantity * i.unitPriceCents, 0),
-      })),
+          .reduce((s, i) => s + i.quantity * i.unitPriceCents, 0);
+        groups.set(key, (groups.get(key) ?? 0) + subtotal);
+        return groups;
+      }, new Map<string, number>()).values()]
+        .map((totalCents) => ({ totalCents })),
       tables: this.tables
         .filter((t) => t.tenantId === tenantId)
         .map((t) => ({ status: t.status, active: t.active })),
@@ -1534,6 +1749,7 @@ export class MemoryStore implements Store {
       tenantId, displayName: null, logoUrl: null, accentColor: "verde",
       defaultTheme: "auto", density: "comfortable", serviceFeePercent: 10,
       qrMessage: null, showServiceFee: true, suggestedTipPercent: null,
+      menuMode: "collective" as const,
       ...existing, ...cleanPatch(patch), updatedAt: now,
     };
     this.tenantSettings.set(tenantId, settings);

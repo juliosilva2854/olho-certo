@@ -53,6 +53,7 @@ const DEFAULT_SETTINGS = {
   displayName: "Bar do Julio", logoUrl: null, accentColor: "verde",
   defaultTheme: "auto", density: "comfortable", serviceFeePercent: 10,
   qrMessage: null, showServiceFee: true, suggestedTipPercent: null,
+  menuMode: "collective",
 };
 
 test("settings: defaults sem linha (displayName = nome do tenant)", async () => {
@@ -285,9 +286,9 @@ test("menu público QR traz settings públicas (defaults e customizadas)", async
   const before = await get(app, `/public/menu/${token}`);
   assert.equal(before.statusCode, 200, before.body);
   assert.deepEqual(before.json().settings, {
-    displayName: "Bar do Julio", accentColor: "verde", qrMessage: null,
-    showServiceFee: true, serviceFeePercent: 10,
-    suggestedTipPercent: null,
+    displayName: "Bar do Julio", logoUrl: null, accentColor: "verde",
+    qrMessage: null, showServiceFee: true, serviceFeePercent: 10,
+    suggestedTipPercent: null, menuMode: "collective",
   });
   assert.equal(before.json().tenant.name, "Bar do Julio");
   assert.equal(before.json().table.label, "Mesa 1");
@@ -303,9 +304,9 @@ test("menu público QR traz settings públicas (defaults e customizadas)", async
   assert.equal(after.statusCode, 200, after.body);
   // Exatamente o subconjunto público — nada além disso vaza.
   assert.deepEqual(after.json().settings, {
-    displayName: "Julio's Bar", accentColor: "ambar",
-    qrMessage: "Bem-vindo! Peça pelo QR.",
+    displayName: "Julio's Bar", logoUrl: "https://exemplo.com/logo.png",
+    accentColor: "ambar", qrMessage: "Bem-vindo! Peça pelo QR.",
     showServiceFee: false, serviceFeePercent: 12.5,
-    suggestedTipPercent: 10,
+    suggestedTipPercent: 10, menuMode: "collective",
   });
 });

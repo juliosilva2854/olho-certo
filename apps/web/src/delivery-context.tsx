@@ -44,8 +44,11 @@ export function useDeliveryBadge(): DeliveryState {
 export function DeliveryProvider({ children }: { children: ReactNode }) {
   const { activeTenant, activeTenantSuspended } = useAuth();
   const toast = useToast();
+  // Cozinha não opera delivery (API recusa): nem badge nem polling.
   const tenantId =
-    activeTenant && !activeTenantSuspended ? activeTenant.id : undefined;
+    activeTenant && !activeTenantSuspended &&
+    activeTenant.role !== "kitchen"
+      ? activeTenant.id : undefined;
 
   const [activeCount, setActiveCount] = useState(0);
   const [receivedCount, setReceivedCount] = useState(0);

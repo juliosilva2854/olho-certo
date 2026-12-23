@@ -261,6 +261,7 @@ export function CashPage() {
                 <button
                   type="button"
                   className={movementKind === "withdrawal" ? "segmented-active" : ""}
+                  aria-pressed={movementKind === "withdrawal"}
                   onClick={() => setMovementKind("withdrawal")}
                 >
                   Sangria (retirar)
@@ -268,6 +269,7 @@ export function CashPage() {
                 <button
                   type="button"
                   className={movementKind === "supply" ? "segmented-active" : ""}
+                  aria-pressed={movementKind === "supply"}
                   onClick={() => setMovementKind("supply")}
                 >
                   Suprimento (colocar)

@@ -1,5 +1,5 @@
 // Integrações (fase 4): Pix, TEF, fiscal e impressoras por praça.
-// MODO SIMULADO (sandbox): nenhum provedor real é conectado nesta fase —
+// MODO SIMULADO (ambiente de teste): nenhum provedor real é conectado nesta fase —
 // Pix real exige conta PSP, TEF exige contrato com adquirente e NFC-e
 // exige certificado A1/CSC/SEFAZ. Os cartões já guardam a configuração
 // que esses provedores vão usar depois. Só dono/gerente edita.
@@ -56,7 +56,7 @@ import {
 } from "../types";
 
 const SANDBOX_NOTICE =
-  "Modo simulado (sandbox) — nenhum provedor real conectado; Pix real exige conta PSP, TEF exige contrato, NFC-e exige certificado A1/CSC/SEFAZ.";
+  "Modo simulado (ambiente de teste) — nenhum provedor real conectado; Pix real exige conta PSP, TEF exige contrato, NFC-e exige certificado A1/CSC/SEFAZ.";
 
 const UFS = [
   "AC", "AL", "AP", "AM", "BA", "CE", "DF", "ES", "GO", "MA", "MT", "MS",
@@ -226,6 +226,7 @@ export function IntegrationsPage() {
                 key={value}
                 type="button"
                 className={jobFilter === value ? "segmented-active" : ""}
+                aria-pressed={jobFilter === value}
                 onClick={() => setJobFilter(value)}
               >
                 {label}
@@ -235,7 +236,7 @@ export function IntegrationsPage() {
         </div>
         <p className="muted">
           Sem um agente local conectado às impressoras, os trabalhos ficam{" "}
-          <strong>na fila</strong> (sandbox). Quando o agente existir, ele
+          <strong>na fila</strong> (ambiente de teste). Quando o agente existir, ele
           consome esta fila e marca cada trabalho como impresso ou falho.
         </p>
         {jobsError && !jobs ? (
@@ -277,7 +278,7 @@ export function IntegrationsPage() {
                           type="button"
                           className="button button-small button-ghost"
                           disabled={jobBusyId !== null}
-                          title="Simula o agente local imprimindo (sandbox)"
+                          title="Simula o agente local imprimindo (ambiente de teste)"
                           onClick={() =>
                             void runJobAction(
                               job,
@@ -499,7 +500,7 @@ function PixCard(props: CardProps) {
     <IntegrationCard
       title="Pix"
       icon="pix"
-      description="QR code e copia-e-cola no fechamento. No sandbox, a confirmação é simulada pelo botão na comanda — nenhum banco é acionado."
+      description="QR code e copia-e-cola no fechamento. No ambiente de teste, a confirmação é simulada pelo botão na comanda — nenhum banco é acionado."
       enabled={enabled}
       onToggleEnabled={setEnabled}
       writable={props.writable}
@@ -582,7 +583,7 @@ function TefCard(props: CardProps) {
     <IntegrationCard
       title="TEF (cartão)"
       icon="card"
-      description="Cartão de crédito/débito no fechamento, com NSU e código de autorização. No sandbox a maquininha é simulada — TEF real exige contrato com adquirente."
+      description="Cartão de crédito/débito no fechamento, com NSU e código de autorização. No ambiente de teste a maquininha é simulada — TEF real exige contrato com adquirente."
       enabled={enabled}
       onToggleEnabled={setEnabled}
       writable={props.writable}
@@ -594,7 +595,7 @@ function TefCard(props: CardProps) {
       <label className="field">
         <span>Provedor</span>
         <select value="simulated" disabled aria-label="Provedor TEF">
-          <option value="simulated">Simulado (sandbox)</option>
+          <option value="simulated">Simulado (ambiente de teste)</option>
         </select>
         <small>Adquirentes reais entram depois do contrato de TEF.</small>
       </label>
@@ -683,7 +684,7 @@ function FiscalCard(props: CardProps) {
     <IntegrationCard
       title="Fiscal"
       icon="receipt"
-      description="Emissão de NFC-e/SAT/MFE após fechar a comanda, com DANFE para ver e imprimir. No sandbox a autorização é simulada — emissão real exige certificado A1, CSC e SEFAZ."
+      description="Emissão de NFC-e/SAT/MFE após fechar a comanda, com DANFE para ver e imprimir. No ambiente de teste a autorização é simulada — emissão real exige certificado A1, CSC e SEFAZ."
       enabled={enabled}
       onToggleEnabled={setEnabled}
       writable={props.writable}
@@ -899,7 +900,7 @@ function PrinterCard(props: CardProps) {
     <IntegrationCard
       title="Impressoras"
       icon="printer"
-      description="Uma impressora térmica por praça. Sem agente local, os trabalhos ficam na fila abaixo (sandbox) — nada sai no papel ainda."
+      description="Uma impressora térmica por praça. Sem agente local, os trabalhos ficam na fila abaixo (ambiente de teste) — nada sai no papel ainda."
       enabled={enabled}
       onToggleEnabled={setEnabled}
       writable={props.writable}

@@ -232,9 +232,9 @@ function Dashboard({
                 key={item.value}
                 type="button"
                 className={range === item.value ? "segmented-active" : undefined}
+                aria-pressed={range === item.value}
                 disabled={locked}
                 title={locked ? "Caixa vê só o movimento de hoje" : undefined}
-                aria-pressed={range === item.value}
                 onClick={() => setRange(item.value)}
               >
                 {item.label}

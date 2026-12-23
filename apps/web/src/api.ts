@@ -106,10 +106,12 @@ interface RequestOptions {
   body?: unknown;
   /** false para rotas públicas (login/cadastro/refresh/logout). */
   auth?: boolean;
+  /** Headers extras (ex.: x-participant-token do cardápio QR). */
+  headers?: Record<string, string>;
 }
 
 async function rawRequest<T>(path: string, opts: RequestOptions): Promise<T> {
-  const headers: Record<string, string> = {};
+  const headers: Record<string, string> = { ...(opts.headers ?? {}) };
   if (opts.body !== undefined) headers["content-type"] = "application/json";
   if (opts.auth !== false) {
     const token = getAccessToken();

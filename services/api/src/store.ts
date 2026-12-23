@@ -72,6 +72,16 @@ export const TABLE_STATUSES: TableStatus[] = [
   "bill_requested", "reserved", "cleaning",
 ];
 
+/**
+ * Modo do cardápio digital (migration 0011): 'collective' = comanda
+ * compartilhada da mesa; 'individual' = comanda por pessoa;
+ * 'both' = o cliente escolhe ao entrar pelo QR.
+ */
+export type MenuMode = "collective" | "individual" | "both";
+export const MENU_MODES: MenuMode[] = ["collective", "individual", "both"];
+/** Modo efetivo de um participante (em 'both', o que ele escolheu). */
+export type ParticipantMode = "collective" | "individual";
+
 export interface Category {
   id: string;
   tenantId: string;
@@ -105,6 +115,8 @@ export interface Product {
   priceCents: number;
   station: Station;
   active: boolean;
+  /** Foto do produto no cardápio QR (URL http(s)); null = placeholder. */
+  imageUrl: string | null;
   /** Classificação fiscal do produto (fase 4); null = herda categoria. */
   ncm: string | null;
   cfop: string | null;
@@ -119,6 +131,7 @@ export interface ProductInput {
   priceCents: number;
   station: Station;
   active: boolean;
+  imageUrl: string | null;
   ncm: string | null;
   cfop: string | null;
   csosn: string | null;
@@ -156,6 +169,8 @@ export interface DiningTable {
   posY: number;
   status: TableStatus;
   active: boolean;
+  /** Override do modo do cardápio nesta mesa; null = herda o tenant. */
+  menuMode: MenuMode | null;
   /** Hash do token QR (interno; nunca exposto na API de mesas). */
   qrTokenHash?: string | null;
   createdAt: Date;
@@ -170,6 +185,7 @@ export interface TableInput {
   posY: number;
   status: TableStatus;
   active: boolean;
+  menuMode: MenuMode | null;
 }
 export type TablePatch = Partial<TableInput>;
 export interface TableFilters {
@@ -204,6 +220,13 @@ export interface Order {
   type: OrderType;
   status: OrderStatus;
   tableId: string | null;
+  /**
+   * Comanda individual de participante (0011): parentOrderId aponta p/
+   * a comanda raiz (sessão) da mesa; null = comanda comum/raiz.
+   */
+  parentOrderId: string | null;
+  /** Nome da pessoa dona da comanda individual (snapshot). */
+  participantName: string | null;
   customerName: string | null;
   waiterId: string | null;
   cashSessionId: string | null;
@@ -237,6 +260,9 @@ export interface OrderItem {
   station: Station;
   status: ItemStatus;
   source: ItemSource;
+  /** Quem pediu pelo QR (snapshot do nome; null = equipe/sem nome). */
+  authorName: string | null;
+  authorParticipantId: string | null;
   /** Snapshot fiscal (produto ?? categoria) do lançamento (fase 4). */
   ncm: string | null;
   cfop: string | null;
@@ -299,6 +325,9 @@ export interface OrderItemInput {
   note: string;
   station: Station;
   source: ItemSource;
+  /** Autor pelo QR (0011); ausente/null = equipe ou QR legado. */
+  authorName?: string | null;
+  authorParticipantId?: string | null;
   /** Snapshot fiscal já resolvido pela rota (produto ?? categoria). */
   ncm: string | null;
   cfop: string | null;
@@ -309,6 +338,31 @@ export interface KdsItemView {
   item: OrderItem;
   tableLabel: string | null;
   orderType: OrderType;
+  /** Pessoa que pediu (individual/coletivo com nome); null = sem nome. */
+  participantName: string | null;
+}
+
+/** Quem entrou na mesa pelo QR (0011). tokenHash nunca sai na API. */
+export interface OrderParticipant {
+  id: string;
+  tenantId: string;
+  tableId: string;
+  rootOrderId: string;
+  /** Onde os pedidos caem: raiz (coletivo) ou filha (individual). */
+  orderId: string;
+  mode: ParticipantMode;
+  name: string | null;
+  tokenHash: string;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** Sessão da mesa: raiz + participantes + comandas individuais. */
+export interface TableSessionView {
+  root: OrderDetailView;
+  participants: OrderParticipant[];
+  /** Comandas-filhas (individuais), qualquer status, mais antiga 1º. */
+  participantOrders: OrderDetailView[];
 }
 
 // ---- Pagamentos/fiscal/impressão (fase 4, adaptadores simulados) ----
@@ -888,6 +942,8 @@ export interface TenantSettings {
   qrMessage: string | null;
   showServiceFee: boolean;
   suggestedTipPercent: number | null;
+  /** Modo do cardápio digital da casa (0011). */
+  menuMode: MenuMode;
   updatedAt: Date;
 }
 /** Patch parcial: undefined não mexe; null limpa (onde aceito). */
@@ -915,7 +971,7 @@ export const tenantSettingsDefaults = (
   tenantId, displayName: tenantName, logoUrl: null,
   accentColor: "verde", defaultTheme: "auto", density: "comfortable",
   serviceFeePercent: 10, qrMessage: null, showServiceFee: true,
-  suggestedTipPercent: null,
+  suggestedTipPercent: null, menuMode: "collective",
 });
 export const userPreferencesDefaults = (
   userId: string,
@@ -1586,8 +1642,9 @@ export interface Store {
   transferOrder(
     tenantId: string, orderId: string, tableId: string,
   ): Promise<OrderDetailView | null>;
+  /** splitCount (0011): divisão igualitária registrada ao pedir conta. */
   requestBill(
-    tenantId: string, orderId: string,
+    tenantId: string, orderId: string, splitCount?: number,
   ): Promise<OrderDetailView | null>;
   /**
    * Fecha a comanda com valores já calculados pela rota, grava os
@@ -1656,7 +1713,48 @@ export interface Store {
    */
   addQrOrderItems(
     tenantId: string, tableId: string, items: OrderItemInput[],
+    /** Comanda de destino (participante); ausente = raiz da mesa. */
+    targetOrderId?: string,
   ): Promise<{ order: Order; items: OrderItem[] }>;
+
+  /**
+   * Entrada pelo QR (0011), atômica: usa/cria a comanda raiz da mesa,
+   * cria a comanda-filha se individual e grava o participante (só o
+   * hash do token). Mesa inativa/inexistente = 404/409 da rota antes.
+   */
+  joinTableSession(tenantId: string, tableId: string, input: {
+    name: string | null;
+    mode: ParticipantMode;
+    tokenHash: string;
+  }): Promise<{
+    participant: OrderParticipant;
+    rootOrder: OrderDetailView;
+    order: OrderDetailView;
+  }>;
+  /** Resolve o token do participante (hash): pessoa + tenant + mesa. */
+  findParticipantByTokenHash(
+    hash: string,
+  ): Promise<{
+    participant: OrderParticipant; tenant: Tenant; table: DiningTable;
+  } | null>;
+  /** Sessão aberta da mesa (raiz aberta); null = mesa sem sessão. */
+  getTableSession(
+    tenantId: string, tableId: string,
+  ): Promise<TableSessionView | null>;
+  /** Sessão pela raiz (mesmo já fechada — ex.: participante pagou). */
+  getSessionByRootOrder(
+    tenantId: string, rootOrderId: string,
+  ): Promise<TableSessionView | null>;
+  /**
+   * Fecha a mesa inteira (0011): comandas individuais abertas + raiz,
+   * cobrando o restante de cada uma na forma informada (+ taxa de
+   * serviço %). 409 se houver item não entregue ou pago a maior.
+   * null = mesa sem sessão aberta.
+   */
+  closeTableSession(tenantId: string, tableId: string, input: {
+    method: PaymentMethod;
+    serviceFeePercent: number;
+  }): Promise<{ closed: OrderDetailView[] } | null>;
 
   // Pagamentos/fiscal/impressão (fase 4). Intent pending vencida vira
   // expired ao ser lida/confirmada (expirePaymentIntentIfNeeded

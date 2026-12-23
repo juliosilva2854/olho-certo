@@ -34,11 +34,13 @@ import {
 } from "../resources";
 import {
   SHAPE_LABELS,
+  MENU_MODE_LABELS,
   STATUS_LABELS,
   STATUS_ORDER,
   canWrite,
   type Area,
   type DiningTable,
+  type MenuMode,
   type TableShape,
   type TableStatus,
 } from "../types";
@@ -240,6 +242,7 @@ export function SalonPage() {
             <button
               type="button"
               className={`chip${areaFilter === "all" ? " chip-active" : ""}`}
+              aria-pressed={areaFilter === "all"}
               onClick={() => setAreaFilter("all")}
             >
               Todas ({tables.length})
@@ -249,6 +252,7 @@ export function SalonPage() {
                 <button
                   type="button"
                   className={`chip${areaFilter === area.id ? " chip-active" : ""}`}
+                  aria-pressed={areaFilter === area.id}
                   onClick={() => setAreaFilter(area.id)}
                 >
                   {area.name} ({tablesInArea(area.id)})
@@ -529,6 +533,7 @@ function TableForm({
   const [areaId, setAreaId] = useState(table?.areaId ?? defaultAreaId);
   const [status, setStatus] = useState<TableStatus>(table?.status ?? "free");
   const [active, setActive] = useState(table?.active ?? true);
+  const [menuMode, setMenuMode] = useState<string>(table?.menuMode ?? "");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -551,6 +556,7 @@ function TableForm({
           shape,
           status,
           active,
+          menuMode: (menuMode || null) as MenuMode | null,
         });
         toast("success", "Mesa atualizada.");
       } else {
@@ -565,6 +571,7 @@ function TableForm({
           posY: 18 + Math.floor(slot / 4) * 30,
           status,
           active,
+          menuMode: (menuMode || null) as MenuMode | null,
         });
         toast("success", "Mesa criada. Arraste no mapa para posicionar.");
       }
@@ -607,6 +614,16 @@ function TableForm({
             </select>
           </label>
         </div>
+        <label className="field">
+          <span>Cardápio digital nesta mesa</span>
+          <select value={menuMode} onChange={(e) => setMenuMode(e.target.value)}>
+            <option value="">Padrão da casa (Configurações)</option>
+            {(Object.keys(MENU_MODE_LABELS) as MenuMode[]).map((mode) => (
+              <option key={mode} value={mode}>{MENU_MODE_LABELS[mode]}</option>
+            ))}
+          </select>
+          <small>Só mude se esta mesa funcionar diferente das outras.</small>
+        </label>
         <label className="field">
           <span>Status</span>
           <select value={status} onChange={(e) => setStatus(e.target.value as TableStatus)}>

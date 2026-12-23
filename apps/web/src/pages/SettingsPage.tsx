@@ -14,16 +14,20 @@ import {
   useToast,
 } from "../components";
 import { Icon, type IconName } from "../icons";
-import { parsePercent } from "../lib";
+import { parsePercent, plural } from "../lib";
+import { printTableQrs } from "../resources";
 import { useAppearance } from "../theme";
 import {
   ACCENT_COLORS,
   ACCENT_LABELS,
   DENSITY_LABELS,
+  MENU_MODE_LABELS,
   THEME_LABELS,
   canWrite,
   type AccentColor,
   type Density,
+  type MenuMode,
+  type QrPrintResult,
   type ThemeMode,
 } from "../types";
 
@@ -65,6 +69,11 @@ export function SettingsPage() {
   const [serviceFee, setServiceFee] = useState("10");
   const [suggestedTip, setSuggestedTip] = useState("0");
   const [operationError, setOperationError] = useState<string | null>(null);
+
+  // Folha de QRs das mesas p/ imprimir (0011).
+  const [qrPrint, setQrPrint] = useState<QrPrintResult | null>(null);
+  const [qrImages, setQrImages] = useState<Record<string, string>>({});
+  const [qrBusy, setQrBusy] = useState(false);
 
   // Sincroniza o formulário só na primeira carga/troca de tenant:
   // salvar a cor (PUT devolve tudo) não pode apagar o que está digitado.
@@ -154,6 +163,32 @@ export function SettingsPage() {
       { serviceFeePercent: fee, suggestedTipPercent: tip },
       "Operação atualizada. A taxa padrão já vale no próximo fechamento.",
     );
+  }
+
+  async function handleQrPrint(rotateExisting: boolean) {
+    if (!activeTenant) return;
+    setQrBusy(true);
+    try {
+      const result = await printTableQrs(activeTenant.id, rotateExisting);
+      setQrPrint(result);
+      const mod = await import("qrcode");
+      const images: Record<string, string> = {};
+      for (const entry of result.tables) {
+        if (!entry.path) continue;
+        images[entry.tableId] = await mod.default.toDataURL(
+          `${window.location.origin}${entry.path}`,
+          { width: 480, margin: 2,
+            color: { dark: "#2e2a24", light: "#ffffff" } });
+      }
+      setQrImages(images);
+      toast("success", rotateExisting
+        ? "Novos QRs gerados para todas as mesas — troque os impressos antigos."
+        : "Folha de QRs pronta para imprimir.");
+    } catch (err) {
+      toast("error", errorMessage(err));
+    } finally {
+      setQrBusy(false);
+    }
   }
 
   const previewName = displayName.trim() || activeTenant.name;
@@ -278,13 +313,14 @@ export function SettingsPage() {
                   {ACCENT_LABELS[settings.accentColor]}
                 </span>
               </div>
-              <div className="settings-preview-row">
-                <button type="button" className="button button-primary button-small">
+              {/* Prévia visual: spans, não botões — nada aqui é clicável. */}
+              <div className="settings-preview-row" aria-hidden="true">
+                <span className="button button-primary button-small">
                   Fechar a conta
-                </button>
-                <button type="button" className="button button-secondary button-small">
+                </span>
+                <span className="button button-secondary button-small">
                   Chamar garçom
-                </button>
+                </span>
                 <span className="badge badge-on">Mesa livre</span>
                 <span className="badge badge-bill">Conta pedida</span>
               </div>
@@ -427,6 +463,186 @@ export function SettingsPage() {
                 </div>
               )}
             </form>
+          </section>
+          {/* Cardápio digital (0011) */}
+          <section className="card settings-card settings-card-wide" aria-label="Cardápio digital">
+            <h2>
+              <Icon name="qr" size={21} /> Cardápio digital da mesa
+            </h2>
+            <p className="muted">
+              Como o cliente pede pelo QR da mesa. Vale para todas as mesas
+              (uma mesa específica pode ter modo próprio no Salão) e muda
+              na hora para quem escanear o QR.
+            </p>
+            <div className="menu-mode-choices" role="radiogroup"
+              aria-label="Modo do cardápio digital">
+              {([
+                {
+                  value: "collective" as MenuMode, icon: "users" as IconName,
+                  title: "Coletivo (mesa)",
+                  text: "Um QR por mesa e uma comanda compartilhada: todo mundo vê os pedidos e o total ao vivo, com quem pediu cada item. Pedir a conta fecha a mesa toda, com divisão igualitária opcional.",
+                },
+                {
+                  value: "individual" as MenuMode, icon: "user" as IconName,
+                  title: "Individual (pessoa)",
+                  text: "Cada cliente entra com nome/apelido e tem sua comanda vinculada à mesa: pede, acompanha, pede a conta e paga separado (inclusive Pix pelo celular). No PDV as comandas aparecem agrupadas por mesa.",
+                },
+                {
+                  value: "both" as MenuMode, icon: "sparkle" as IconName,
+                  title: "Ambos (cliente escolhe)",
+                  text: "Ao escanear o QR, cada pessoa escolhe entre a comanda da mesa toda ou a sua individual. Os dois jeitos coexistem na mesma mesa.",
+                },
+              ]).map((option) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={settings.menuMode === option.value}
+                  className={settings.menuMode === option.value
+                    ? "menu-mode-card menu-mode-card-active"
+                    : "menu-mode-card"}
+                  disabled={!writable || savingKey !== null}
+                  onClick={() => {
+                    if (settings.menuMode !== option.value)
+                      void saveTenant(
+                        "menu-mode",
+                        { menuMode: option.value },
+                        `Cardápio digital: ${MENU_MODE_LABELS[option.value].toLowerCase()}.`,
+                      );
+                  }}
+                >
+                  <strong>
+                    <Icon name={option.icon} size={18} /> {option.title}
+                    {settings.menuMode === option.value &&
+                      <Icon name="check" size={16} />}
+                  </strong>
+                  <span>{option.text}</span>
+                </button>
+              ))}
+            </div>
+
+            <div className="settings-preview" aria-label="Prévia do cardápio">
+              <div className="settings-preview-head">
+                <TenantAvatar name={previewName} logoUrl={logoUrl.trim() || null} size={44} />
+                <div>
+                  <strong>{previewName} · Mesa 7</strong>
+                  <span>
+                    {settings.menuMode === "individual"
+                      ? "Prévia — “Minha conta · Ana”, só os itens dela"
+                      : settings.menuMode === "both"
+                        ? "Prévia — o cliente escolhe coletiva ou individual ao entrar"
+                        : "Prévia — “Comanda da mesa”, itens de todos com autor"}
+                  </span>
+                </div>
+                <span className="badge badge-plan" style={{ marginLeft: "auto" }}>
+                  {MENU_MODE_LABELS[settings.menuMode]}
+                </span>
+              </div>
+              <div className="settings-preview-row">
+                <span className="badge badge-on">
+                  {settings.menuMode === "individual"
+                    ? "1× Burger · Ana · Preparando"
+                    : "1× Burger · pedido por Ana · Preparando"}
+                </span>
+                <span className="badge badge-bill">
+                  {settings.menuMode === "individual"
+                    ? "Pedir minha conta · Pix"
+                    : "Pedir conta · dividir por 2"}
+                </span>
+              </div>
+            </div>
+
+            <div className="order-actions-row">
+              <button
+                type="button"
+                className="button button-secondary"
+                disabled={!writable || qrBusy}
+                onClick={() => void handleQrPrint(false)}
+              >
+                <Icon name="printer" size={17} />
+                {qrBusy ? "Gerando…" : "Gerar folha de QRs das mesas"}
+              </button>
+              {qrPrint && qrPrint.tables.some((t) => t.token) && (
+                <button
+                  type="button"
+                  className="button button-primary"
+                  onClick={() => window.print()}
+                >
+                  <Icon name="printer" size={17} /> Imprimir QRs
+                </button>
+              )}
+            </div>
+            {qrPrint && qrPrint.tables.some((t) => !t.token) && (
+              <div className="alert alert-warning">
+                <span>
+                  {plural(
+                    qrPrint.tables.filter((t) => !t.token).length,
+                    "mesa já tem", "mesas já têm",
+                  )}{" "}
+                  QR ativo e, por segurança, o link atual não pode ser
+                  exibido de novo. Para imprimir todas de uma vez, gere QRs
+                  novos para todas — os impressos antigos param de funcionar.
+                </span>
+                <button
+                  type="button"
+                  className="button button-secondary button-small"
+                  disabled={!writable || qrBusy}
+                  onClick={() => void handleQrPrint(true)}
+                >
+                  Gerar novos QRs para todas as mesas
+                </button>
+              </div>
+            )}
+            {qrPrint && (
+              <div className="qr-print-grid" aria-label="QRs das mesas">
+                {qrPrint.tables.map((entry) => (
+                  <div key={entry.tableId} className="qr-print-card">
+                    <strong>{qrPrint.settings.displayName}</strong>
+                    <h3>{entry.label}</h3>
+                    {entry.token && qrImages[entry.tableId] ? (
+                      <img
+                        src={qrImages[entry.tableId]}
+                        alt={`QR do cardápio da ${entry.label}`}
+                        loading="lazy"
+                        decoding="async"
+                        width={190}
+                        height={190}
+                      />
+                    ) : entry.token ? (
+                      <p>Gerando imagem…</p>
+                    ) : (
+                      <p className="qr-print-missing">
+                        Já tem QR ativo (não exibível). Gere um novo para
+                        imprimir.
+                      </p>
+                    )}
+                    <p>
+                      Aponte a câmera e peça pelo celular
+                      {entry.menuMode
+                        ? ` · modo ${MENU_MODE_LABELS[entry.menuMode].toLowerCase()} nesta mesa`
+                        : ""}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
+            {/* Folha que vai para a impressora (CSS @media print). */}
+            {qrPrint && (
+              <div className="qr-print-sheet" aria-hidden="true">
+                <div className="qr-print-grid">
+                  {qrPrint.tables.filter((t) => t.token).map((entry) => (
+                    <div key={entry.tableId} className="qr-print-card">
+                      <strong>{qrPrint.settings.displayName}</strong>
+                      <h3>{entry.label}</h3>
+                      {qrImages[entry.tableId] && (
+                        <img src={qrImages[entry.tableId]} alt="" />
+                      )}
+                      <p>Aponte a câmera e peça pelo celular</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </section>
         </div>
       )}

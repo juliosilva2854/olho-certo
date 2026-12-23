@@ -44,7 +44,7 @@ import {
   CAMERA_STATUSES, DASHBOARD_RANGES, DELIVERY_CHANNEL_TYPES,
   DELIVERY_STATUSES, DENSITIES, FISCAL_DOCUMENT_TYPES, INGREDIENT_UNITS,
   MAX_CENTS, STOCK_MOVEMENT_TYPES, SUBSCRIPTION_STATUSES,
-  INTEGRATION_TYPES, ITEM_STATUSES,
+  INTEGRATION_TYPES, ITEM_STATUSES, MENU_MODES,
   ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, PRINT_JOB_KINDS,
   PRINT_JOB_STATUSES, ROLES, STATIONS, TABLE_SHAPES,
   TABLE_STATUSES, TENANT_STATUSES, THEME_PREFERENCES,
@@ -53,7 +53,8 @@ import {
   type Category, type DashboardRange, type MemberInvite,
   type DiningTable, type FiscalDocument, type FiscalDocumentType,
   type IntegrationType, type ItemStatus, type OrderDetailView,
-  type OrderItem, type OrderType, type OrderView, type Payment,
+  type MenuMode, type OrderItem, type OrderParticipant,
+  type OrderType, type OrderView, type ParticipantMode, type Payment,
   type PaymentIntent, type PaymentMethod, type PrintJob,
   type PrintJobKind, type PrintJobStatus, type Product, type Role,
   type AccentColor, type Density, type Station, type Store,
@@ -201,6 +202,15 @@ const patchCategorySchema = nonEmptyPatch({
   ncm: ncmSchema, cfop: cfopSchema, csosn: csosnSchema,
 });
 
+const imageUrlSchema = z.string().trim().max(500)
+  .refine((v) => {
+    try {
+      const url = new URL(v);
+      return url.protocol === "http:" || url.protocol === "https:";
+    } catch { return false; }
+  }, "imageUrl deve ser uma URL http(s) válida")
+  .nullable().optional();
+const menuModeSchema = z.enum(MENU_MODES as [MenuMode, ...MenuMode[]]);
 const createProductSchema = z.object({
   name: productNameSchema,
   description: z.string().trim().max(2000).nullable().optional(),
@@ -209,6 +219,7 @@ const createProductSchema = z.object({
   categoryId: uuidSchema.nullable().optional(),
   station: stationSchema.optional(),
   active: z.boolean().optional(),
+  imageUrl: imageUrlSchema,
   ncm: ncmSchema, cfop: cfopSchema, csosn: csosnSchema,
 });
 const patchProductSchema = nonEmptyPatch({
@@ -218,6 +229,7 @@ const patchProductSchema = nonEmptyPatch({
   categoryId: uuidSchema.nullable().optional(),
   station: stationSchema.optional(),
   active: z.boolean().optional(),
+  imageUrl: imageUrlSchema,
   ncm: ncmSchema, cfop: cfopSchema, csosn: csosnSchema,
 });
 const listProductsQuerySchema = z.object({
@@ -245,6 +257,8 @@ const createTableSchema = z.object({
   posY: posSchema.optional(),
   status: tableStatusSchema.optional(),
   active: z.boolean().optional(),
+  // Override do modo do cardápio nesta mesa; null = herda o tenant.
+  menuMode: menuModeSchema.nullable().optional(),
 });
 const patchTableSchema = nonEmptyPatch({
   label: tableLabelSchema.optional(),
@@ -255,6 +269,7 @@ const patchTableSchema = nonEmptyPatch({
   posY: posSchema.optional(),
   status: tableStatusSchema.optional(),
   active: z.boolean().optional(),
+  menuMode: menuModeSchema.nullable().optional(),
 });
 const listTablesQuerySchema = z.object({
   areaId: uuidSchema.optional(),
@@ -319,13 +334,33 @@ const closeCashSchema = z.object({
   countedCents: moneyCentsSchema.nullable().optional(),
 });
 const publicOrderSchema = z.object({
+  // Nome opcional no QR legado coletivo (autor dos itens).
+  name: z.string().trim().min(1).max(60).nullable().optional(),
   items: z.array(z.object({
     productId: uuidSchema,
     quantity: quantitySchema,
     note: noteSchema,
   })).min(1).max(50),
 });
-const publicCallSchema = z.object({ kind: z.enum(["waiter", "bill"]) });
+const publicCallSchema = z.object({
+  kind: z.enum(["waiter", "bill"]),
+  splitCount: z.number().int().min(1).max(100).optional(),
+});
+// Cardápio interativo (0011): entrar na mesa, pedir conta, Pix.
+const publicJoinSchema = z.object({
+  name: z.string().trim().min(1).max(60).nullable().optional(),
+  mode: z.enum(["collective", "individual"]).optional(),
+}).strict();
+const publicBillSchema = z.object({
+  splitCount: z.number().int().min(1).max(100).optional(),
+}).strict();
+const closeTableSessionSchema = z.object({
+  method: paymentMethodSchema,
+  serviceFeePercent: percentSchema.optional(),
+}).strict();
+const qrPrintSchema = z.object({
+  rotateExisting: z.boolean().optional(),
+}).strict();
 const eventsQuerySchema = z.object({ ticket: z.string().min(1).max(1000) });
 
 // ---- Integrações/pagamentos/fiscal/impressão (fase 4) ----
@@ -553,6 +588,7 @@ const putTenantSettingsSchema = z.object({
   showServiceFee: z.boolean().optional(),
   suggestedTipPercent: z.number().int().min(0).max(50)
     .nullable().optional(),
+  menuMode: menuModeSchema.optional(),
 }).strict();
 const putUserPreferencesSchema = z.object({
   theme: themeSchema.optional(),
@@ -653,7 +689,7 @@ const publicOrderItem = (i: OrderItem) => ({
   id: i.id, orderId: i.orderId, productId: i.productId,
   productName: i.productName, unitPriceCents: i.unitPriceCents,
   quantity: i.quantity, note: i.note, station: i.station,
-  status: i.status, source: i.source,
+  status: i.status, source: i.source, authorName: i.authorName,
   ncm: i.ncm, cfop: i.cfop, csosn: i.csosn,
   createdAt: i.createdAt.toISOString(), startedAt: iso(i.startedAt),
   readyAt: iso(i.readyAt), deliveredAt: iso(i.deliveredAt),
@@ -665,6 +701,12 @@ const publicPayment = (p: Payment) => ({
   externalId: p.externalId, nsu: p.nsu, authCode: p.authCode,
   paymentIntentId: p.paymentIntentId, reversedAt: iso(p.reversedAt),
   createdAt: p.createdAt.toISOString(),
+});
+/** Participante do QR sem token/hash (0011). */
+const publicParticipant = (part: OrderParticipant) => ({
+  id: part.id, name: part.name, mode: part.mode,
+  orderId: part.orderId, rootOrderId: part.rootOrderId,
+  createdAt: part.createdAt.toISOString(),
 });
 /** secretRef nunca volta em claro: só "***" quando presente. */
 const publicIntegration = (i: TenantIntegration) => ({
@@ -707,6 +749,8 @@ const publicPrintJob = (j: PrintJob) => ({
 const publicOrderSummary = (v: OrderView) => ({
   id: v.order.id, type: v.order.type, status: v.order.status,
   tableId: v.order.tableId, tableLabel: v.tableLabel,
+  parentOrderId: v.order.parentOrderId,
+  participantName: v.order.participantName,
   customerName: v.order.customerName, waiterId: v.order.waiterId,
   openedAt: v.order.openedAt.toISOString(), closedAt: iso(v.order.closedAt),
   itemCount: v.itemCount,
@@ -783,6 +827,7 @@ const publicTenantSettings = (
   serviceFeePercent: s.serviceFeePercent, qrMessage: s.qrMessage,
   showServiceFee: s.showServiceFee,
   suggestedTipPercent: s.suggestedTipPercent,
+  menuMode: s.menuMode,
 });
 const publicUserPreferences = (
   p: Omit<UserPreferences, "updatedAt">,
@@ -799,7 +844,8 @@ const publicCategory = (c: Category) => ({
 const publicProduct = (p: Product) => ({
   id: p.id, categoryId: p.categoryId, name: p.name,
   description: p.description, priceCents: p.priceCents, station: p.station,
-  active: p.active, ncm: p.ncm, cfop: p.cfop, csosn: p.csosn,
+  active: p.active, imageUrl: p.imageUrl,
+  ncm: p.ncm, cfop: p.cfop, csosn: p.csosn,
   createdAt: p.createdAt.toISOString(), updatedAt: p.updatedAt.toISOString(),
 });
 const publicArea = (a: Area) => ({
@@ -809,7 +855,8 @@ const publicArea = (a: Area) => ({
 const publicTable = (t: DiningTable) => ({
   id: t.id, areaId: t.areaId, label: t.label, seats: t.seats,
   shape: t.shape, posX: t.posX, posY: t.posY, status: t.status,
-  active: t.active,
+  active: t.active, menuMode: t.menuMode,
+  hasQrToken: Boolean(t.qrTokenHash),
   createdAt: t.createdAt.toISOString(), updatedAt: t.updatedAt.toISOString(),
 });
 /** secretRef nunca volta em claro: só "***" quando presente. */
@@ -1311,7 +1358,26 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // Só origens da lista (CORS_ORIGINS) recebem os headers; preflight
   // (OPTIONS) responde 204 sem exigir autenticação.
   const corsOrigins = config.corsOrigins ?? ["http://localhost:5173"];
+  const isProduction =
+    (config.nodeEnv ?? process.env.NODE_ENV) === "production";
+  // Em produção, confirmação simulada de pagamento NÃO existe: sem
+  // provedor real, ninguém fecha conta "como se tivesse pago" e os
+  // segredos sandbox conhecidos não assinam webhook nenhum.
+  function forbidSimulatedPaymentConfirmation() {
+    if (isProduction)
+      throw new ApiError(403, "simulated_disabled",
+        "Confirmação simulada de pagamento está desligada em " +
+        "produção; conecte um provedor real para receber");
+  }
   app.addHook("onRequest", async (req, reply) => {
+    // Headers de segurança em toda resposta (API JSON/DANFE/CSV):
+    // sem sniffing de conteúdo, sem embutir em iframe de terceiros,
+    // sem vazar URL (com token público) no Referer e sem cache de
+    // dados sensíveis/tokenizados em proxy ou navegador.
+    reply.header("X-Content-Type-Options", "nosniff");
+    reply.header("X-Frame-Options", "DENY");
+    reply.header("Referrer-Policy", "no-referrer");
+    reply.header("Cache-Control", "no-store");
     const origin = req.headers.origin;
     if (origin && corsOrigins.includes(origin)) {
       reply.header("Access-Control-Allow-Origin", origin);
@@ -1322,7 +1388,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       );
       reply.header(
         "Access-Control-Allow-Headers",
-        "Authorization, Content-Type, X-Signature, X-Edge-Token",
+        "Authorization, Content-Type, X-Signature, X-Edge-Token, " +
+        "X-Participant-Token",
       );
       reply.header("Access-Control-Max-Age", "86400");
     }
@@ -1471,8 +1538,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     const resource = segments[2];
     if (resource === "simulator")
       return segments[3] === "delivery" ? "delivery" : "cameras";
-    if (["cameras", "camera-zones", "alert-rules", "edge-devices",
-         "occupancy"].includes(resource ?? ""))
+    if (["cameras", "camera-zones", "alert-rules", "alerts",
+         "edge-devices", "occupancy"].includes(resource ?? ""))
       return "cameras";
     if (["delivery", "delivery-orders", "customers"].includes(resource ?? ""))
       return "delivery";
@@ -1480,7 +1547,10 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         (resource === "products" && segments[4] === "recipe"))
       return "estoque";
     if (resource === "finance") return "financeiro";
-    if (resource === "tables" && segments[4] === "qr-token") return "qr";
+    // qr-token: /tables/:tableId/qr-token; qr-print: /tables/qr-print
+    if (resource === "tables" &&
+        (segments[4] === "qr-token" || segments[3] === "qr-print"))
+      return "qr";
     return null;
   }
 
@@ -1578,7 +1648,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   async function requireWriter(req: FastifyRequest, tenantId: string) {
     const { user, membership } = await requireMembership(req, tenantId);
     if (membership.role !== "owner" && membership.role !== "manager")
-      throw forbidden("Só owner ou manager pode fazer alterações");
+      throw forbidden("Só dono ou gerente pode fazer alterações");
     return { user, membership };
   }
 
@@ -1770,10 +1840,10 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   app.post<{ Params: { id: string } }>("/tenants/:id/members", async (req, reply) => {
     const { user, membership } = await requireMembership(req, req.params.id);
     if (membership.role !== "owner" && membership.role !== "manager")
-      throw forbidden("Só owner ou manager gerencia membros");
+      throw forbidden("Só dono ou gerente gerencia membros");
     const body = addMemberSchema.parse(req.body);
     if (body.role === "owner" && membership.role !== "owner")
-      throw forbidden("Só owner pode conceder o papel owner");
+      throw forbidden("Só o dono pode conceder o papel de dono");
     await enforcePlanLimit(user, req.params.id, "users");
     const member = await store.addMemberByEmail(req.params.id, body.email, body.role);
     if (!member)
@@ -1792,16 +1862,16 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     "/tenants/:id/members/:userId", async (req) => {
       const { user, membership } = await requireMembership(req, req.params.id);
       if (membership.role !== "owner" && membership.role !== "manager")
-        throw forbidden("Só owner ou manager gerencia membros");
+        throw forbidden("Só dono ou gerente gerencia membros");
       const body = patchMemberSchema.parse(req.body);
       const target = await store.getMembership(req.params.id, req.params.userId);
       if (!target) throw notFound("Membro não encontrado");
       if ((target.role === "owner" || body.role === "owner") &&
           membership.role !== "owner")
-        throw forbidden("Só owner pode alterar o papel owner");
+        throw forbidden("Só o dono pode alterar o papel de dono");
       if (target.role === "owner" && body.role !== "owner" &&
           (await store.countOwners(req.params.id)) <= 1)
-        throw conflict("O último owner não pode ser rebaixado");
+        throw conflict("O último dono não pode ser rebaixado");
       await store.updateMemberRole(req.params.id, req.params.userId, body.role);
       await store.audit(req.params.id, user.id, "member.role_update",
         { memberUserId: req.params.userId, from: target.role, to: body.role });
@@ -1817,14 +1887,14 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       const { user, membership } = await requireMembership(req, req.params.id);
       const isSelf = req.params.userId === user.id;
       if (!isSelf && membership.role !== "owner" && membership.role !== "manager")
-        throw forbidden("Só owner ou manager remove membros");
+        throw forbidden("Só dono ou gerente remove membros");
       const target = await store.getMembership(req.params.id, req.params.userId);
       if (!target) throw notFound("Membro não encontrado");
       if (target.role === "owner" && membership.role !== "owner")
-        throw forbidden("Só owner pode remover um owner");
+        throw forbidden("Só o dono pode remover um dono");
       if (target.role === "owner" &&
           (await store.countOwners(req.params.id)) <= 1)
-        throw conflict("O último owner não pode ser removido");
+        throw conflict("O último dono não pode ser removido");
       await store.removeMember(req.params.id, req.params.userId);
       await store.audit(req.params.id, user.id, "member.remove",
         { memberUserId: req.params.userId });
@@ -1855,7 +1925,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         await requireMembership(req, req.params.tenantId);
       if (membership.role !== "owner" && membership.role !== "manager")
         throw forbidden(
-          "Só owner ou manager altera as configurações do estabelecimento");
+          "Só dono ou gerente altera as configurações do estabelecimento");
       const body = putTenantSettingsSchema.parse(req.body ?? {});
       if (body.serviceFeePercent !== undefined)
         body.serviceFeePercent =
@@ -1963,6 +2033,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         priceCents: body.priceCents,
         station: body.station ?? "kitchen",
         active: body.active ?? true,
+        imageUrl: body.imageUrl ?? null,
         ncm: body.ncm ?? null, cfop: body.cfop ?? null,
         csosn: body.csosn ?? null,
       });
@@ -2090,6 +2161,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         posY: body.posY ?? 0,
         status: body.status ?? "free",
         active: body.active ?? true,
+        menuMode: body.menuMode ?? null,
       });
       await store.audit(req.params.tenantId, user.id, "table.create",
         { tableId: table.id, label: table.label });
@@ -2313,6 +2385,17 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       if (!view) throw notFound("Comanda não encontrada");
       if (view.order.status !== "open")
         throw conflict("Comanda não está aberta");
+      if (view.order.parentOrderId === null) {
+        const session = await store.getSessionByRootOrder(
+          req.params.tenantId, req.params.id);
+        const openChildren = session?.participantOrders
+          .filter((o) => o.order.status === "open") ?? [];
+        if (openChildren.length > 0)
+          throw conflict(
+            "A mesa tem comandas individuais abertas; feche cada uma " +
+            "ou use fechar a mesa inteira",
+            { orderIds: openChildren.map((o) => o.order.id) });
+      }
       const pending = view.items.filter((i) =>
         i.status === "pending" || i.status === "preparing" ||
         i.status === "ready");
@@ -2435,6 +2518,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         items: items.map((v) => ({
           ...publicOrderItem(v.item),
           tableLabel: v.tableLabel, orderType: v.orderType,
+          participantName: v.participantName,
           elapsedSeconds: Math.max(0, Math.floor(
             (now - v.item.createdAt.getTime()) / 1000)),
         })),
@@ -2465,7 +2549,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // ---- Caixa ----
   app.get<{ Params: TenantParams }>(
     "/tenants/:tenantId/cash/current", async (req) => {
-      await requireMembership(req, req.params.tenantId);
+      await requireRoles(req, req.params.tenantId, CASH_STAFF);
       const session = await store.getCurrentCashSession(req.params.tenantId);
       if (!session) return { session: null, summary: null };
       return {
@@ -2561,8 +2645,119 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     },
   );
 
+  // ---- Sessão da mesa no PDV + impressão de QRs (0011) ----
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/tables/:id/session", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Mesa não encontrada");
+      const table = await store.getTable(req.params.tenantId, req.params.id);
+      if (!table) throw notFound("Mesa não encontrada");
+      const session = await store.getTableSession(
+        req.params.tenantId, req.params.id);
+      if (!session) return { session: null };
+      const openOrders = [session.root, ...session.participantOrders]
+        .filter((o) => o.order.status === "open");
+      return {
+        session: {
+          root: publicOrderDetail(session.root),
+          participants: session.participants.map(publicParticipant),
+          participantOrders: session.participantOrders
+            .map(publicOrderDetail),
+          openTotalCents: openOrders
+            .reduce((sum, o) => sum + o.itemsSubtotalCents, 0),
+        },
+      };
+    },
+  );
+
+  // Fecha a mesa inteira: individuais abertas + raiz, cobrando o
+  // restante de cada uma na forma informada.
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/tables/:id/close-session", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, CASH_STAFF);
+      requireUuidId(req.params.id, "Mesa não encontrada");
+      const body = closeTableSessionSchema.parse(req.body ?? {});
+      const table = await store.getTable(req.params.tenantId, req.params.id);
+      if (!table) throw notFound("Mesa não encontrada");
+      const stored = await store.getTenantSettings(req.params.tenantId);
+      const settings = stored ?? tenantSettingsDefaults(
+        req.params.tenantId, table.label);
+      const serviceFeePercent = body.serviceFeePercent ??
+        (settings.showServiceFee ? settings.serviceFeePercent : 0);
+      const result = await store.closeTableSession(
+        req.params.tenantId, req.params.id,
+        { method: body.method, serviceFeePercent });
+      if (!result) throw conflict("Mesa sem comanda aberta");
+      await store.audit(req.params.tenantId, user.id,
+        "order.close_table_session",
+        { tableId: req.params.id, method: body.method,
+          orderIds: result.closed.map((o) => o.order.id),
+          totalCents: result.closed
+            .reduce((sum, o) => sum + o.order.totalCents, 0) });
+      for (const closed of result.closed)
+        events.emit("order.closed", req.params.tenantId,
+          { orderId: closed.order.id, tableId: req.params.id });
+      events.emit("table.updated", req.params.tenantId,
+        { tableId: req.params.id });
+      events.emit("cash.updated", req.params.tenantId);
+      return { closed: result.closed.map(publicOrderDetail) };
+    },
+  );
+
+  // QRs de todas as mesas p/ imprimir. Token existente não é
+  // recuperável (só hash): sem rotateExisting, mesas que já têm QR
+  // voltam com token null; com rotateExisting, todos são gerados de
+  // novo (os impressos antigos param de funcionar).
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/tables/qr-print", async (req) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      const tenant = await store.getTenant(req.params.tenantId);
+      if (!tenant) throw notFound("Estabelecimento não encontrado");
+      const body = qrPrintSchema.parse(req.body ?? {});
+      const tables = (await store.listTables(req.params.tenantId, {}))
+        .filter((t) => t.active);
+      const entries = [];
+      for (const table of tables) {
+        if (table.qrTokenHash && !body.rotateExisting) {
+          entries.push({
+            tableId: table.id, label: table.label, menuMode: table.menuMode,
+            token: null, path: null, exists: true, rotated: false,
+          });
+          continue;
+        }
+        const token = newOpaqueToken();
+        await store.setTableQrTokenHash(
+          req.params.tenantId, table.id, hashOpaqueToken(token));
+        entries.push({
+          tableId: table.id, label: table.label, menuMode: table.menuMode,
+          token, path: `/menu/${token}`, exists: true,
+          rotated: Boolean(table.qrTokenHash),
+        });
+      }
+      const stored = await store.getTenantSettings(req.params.tenantId);
+      const settings = stored ??
+        tenantSettingsDefaults(tenant.id, tenant.name);
+      await store.audit(req.params.tenantId, user.id, "table.qr_print",
+        { count: entries.length, rotateExisting: Boolean(body.rotateExisting),
+          generated: entries.filter((e) => e.token).length });
+      return {
+        tenant: { name: tenant.name },
+        settings: {
+          displayName: settings.displayName ?? tenant.name,
+          logoUrl: settings.logoUrl, accentColor: settings.accentColor,
+          menuMode: settings.menuMode,
+        },
+        tables: entries,
+      };
+    },
+  );
+
   // ---- Público (QR do cliente, sem autenticação) ----
-  // Token inválido = 404 genérico. Rate-limit por IP+token nos POST.
+  // Token da mesa inválido = 404 genérico. Rate-limit por IP+token nos
+  // POST. Participante (0011) se identifica pelo header
+  // x-participant-token (opaco; no banco só o hash) — token de outra
+  // mesa/pessoa não acessa esta sessão (404).
   const publicAttempts = new Map<string, { count: number; resetAt: number }>();
   function checkPublicRate(req: FastifyRequest, token: string) {
     const key = `${req.ip}:${hashOpaqueToken(token)}`;
@@ -2585,49 +2780,211 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     await assertPublicPlanFeature(found.tenant.id, "qr");
     return found;
   }
+  /** Mesa + settings + modo efetivo (override da mesa vence o tenant). */
+  async function menuContext(token: string) {
+    const { tenant, table } = await resolveQrTable(token);
+    const stored = await store.getTenantSettings(tenant.id);
+    const settings = stored ?? tenantSettingsDefaults(tenant.id, tenant.name);
+    const menuMode: MenuMode = table.menuMode ?? settings.menuMode;
+    return { tenant, table, settings, menuMode };
+  }
+  type MenuContext = Awaited<ReturnType<typeof menuContext>>;
+
+  function participantTokenOf(req: FastifyRequest): string | null {
+    const raw = req.headers["x-participant-token"];
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    return value && value.length >= 10 && value.length <= 200
+      ? value : null;
+  }
+  async function requireParticipant(req: FastifyRequest, ctx: MenuContext) {
+    const raw = participantTokenOf(req);
+    if (!raw)
+      throw unauthorized(
+        "Entre na mesa pelo cardápio para ver e pedir na sua comanda");
+    const found = await store.findParticipantByTokenHash(
+      hashOpaqueToken(raw));
+    // Token de outra mesa/tenant: 404 genérico (isolamento).
+    if (!found || found.tenant.id !== ctx.tenant.id ||
+        found.table.id !== ctx.table.id)
+      throw notFound();
+    return found.participant;
+  }
+
+  /** Totais da comanda p/ o cliente (taxa da casa quando exibida). */
+  function clientTotals(
+    view: OrderDetailView, settings: Omit<TenantSettings, "updatedAt">,
+  ) {
+    const o = view.order;
+    const subtotalCents = o.status === "closed"
+      ? o.subtotalCents : view.itemsSubtotalCents;
+    const serviceFeePercent = o.status === "closed"
+      ? o.serviceFeePercent
+      : settings.showServiceFee ? settings.serviceFeePercent : 0;
+    const serviceFeeCents = o.status === "closed"
+      ? o.serviceFeeCents
+      : Math.round(subtotalCents * serviceFeePercent / 100);
+    const totalCents = o.status === "closed"
+      ? o.totalCents : subtotalCents + serviceFeeCents;
+    const paidCents = view.payments
+      .filter((x) => x.reversedAt === null)
+      .reduce((sum, x) => sum + x.amountCents, 0);
+    return {
+      subtotalCents, serviceFeePercent, serviceFeeCents, totalCents,
+      paidCents, remainingCents: Math.max(totalCents - paidCents, 0),
+      perPersonCents: Math.ceil(totalCents / Math.max(o.splitCount, 1)),
+    };
+  }
+  const clientOrder = (
+    view: OrderDetailView, settings: Omit<TenantSettings, "updatedAt">,
+  ) => ({
+    id: view.order.id, status: view.order.status,
+    parentOrderId: view.order.parentOrderId,
+    participantName: view.order.participantName,
+    billRequestedAt: iso(view.order.billRequestedAt),
+    splitCount: view.order.splitCount,
+    items: view.items.map((i) => ({
+      id: i.id, productName: i.productName, quantity: i.quantity,
+      unitPriceCents: i.unitPriceCents, note: i.note, status: i.status,
+      authorName: i.authorName, createdAt: i.createdAt.toISOString(),
+    })),
+    ...clientTotals(view, settings),
+  });
+
+  /**
+   * Visão da sessão p/ o participante: coletivo vê a comanda da mesa
+   * (itens de todos, com autor); individual vê só a sua. A lista de
+   * pessoas da mesa (nome/modo) aparece nos dois modos.
+   */
+  async function sessionPayload(
+    ctx: MenuContext, participant: OrderParticipant,
+  ) {
+    const session = await store.getSessionByRootOrder(
+      ctx.tenant.id, participant.rootOrderId);
+    if (!session) throw notFound();
+    const mine = participant.mode === "individual"
+      ? session.participantOrders
+          .find((o) => o.order.id === participant.orderId)
+      : session.root;
+    if (!mine) throw notFound();
+    return {
+      menuMode: ctx.menuMode,
+      mode: participant.mode,
+      table: { label: ctx.table.label },
+      me: {
+        id: participant.id, name: participant.name,
+        mode: participant.mode, orderId: participant.orderId,
+      },
+      participants: session.participants.map((part) => ({
+        ...publicParticipant(part), isMe: part.id === participant.id,
+      })),
+      order: clientOrder(mine, ctx.settings),
+      // No coletivo, a comanda da mesa é a própria `order`.
+      tableOrder: participant.mode === "collective"
+        ? clientOrder(session.root, ctx.settings) : null,
+    };
+  }
 
   app.get<{ Params: { token: string } }>(
     "/public/menu/:token", async (req) => {
-      const { tenant, table } = await resolveQrTable(req.params.token);
-      const [categories, products, storedSettings] = await Promise.all([
-        store.listCategories(tenant.id),
-        store.listProducts(tenant.id, { active: true }),
-        store.getTenantSettings(tenant.id),
+      const ctx = await menuContext(req.params.token);
+      const [categories, products] = await Promise.all([
+        store.listCategories(ctx.tenant.id),
+        store.listProducts(ctx.tenant.id, { active: true }),
       ]);
-      const settings = storedSettings ??
-        tenantSettingsDefaults(tenant.id, tenant.name);
+      const { settings } = ctx;
       return {
-        tenant: { name: tenant.name },
+        tenant: { name: ctx.tenant.name },
         // Só o subconjunto público da customização (identidade +
-        // taxa/gorjeta/mensagem); nada além do subconjunto contratado.
+        // taxa/gorjeta/mensagem/modo do cardápio).
         settings: {
-          displayName: settings.displayName ?? tenant.name,
+          displayName: settings.displayName ?? ctx.tenant.name,
+          logoUrl: settings.logoUrl,
           accentColor: settings.accentColor,
           qrMessage: settings.qrMessage,
           showServiceFee: settings.showServiceFee,
           serviceFeePercent: settings.serviceFeePercent,
           suggestedTipPercent: settings.suggestedTipPercent,
+          menuMode: ctx.menuMode,
         },
-        table: { label: table.label },
+        table: { label: ctx.table.label, menuMode: ctx.menuMode },
         categories: categories.filter((c) => c.active)
-          .map((c) => ({ id: c.id, name: c.name })),
-        products: products.map((p) => ({
-          id: p.id, categoryId: p.categoryId, name: p.name,
-          description: p.description, priceCents: p.priceCents,
-          station: p.station,
+          .map((c) => ({ id: c.id, name: c.name, sortOrder: c.sortOrder })),
+        products: products.map((prod) => ({
+          id: prod.id, categoryId: prod.categoryId, name: prod.name,
+          description: prod.description, priceCents: prod.priceCents,
+          station: prod.station, imageUrl: prod.imageUrl, active: true,
         })),
       };
+    },
+  );
+
+  // Entrar na mesa: coletivo (nome opcional) ou individual (nome
+  // obrigatório). Em 'both', o cliente escolhe; omitido = coletivo.
+  app.post<{ Params: { token: string } }>(
+    "/public/menu/:token/join", async (req, reply) => {
+      checkPublicRate(req, req.params.token);
+      const ctx = await menuContext(req.params.token);
+      const body = publicJoinSchema.parse(req.body ?? {});
+      let mode: ParticipantMode;
+      if (ctx.menuMode === "both") {
+        mode = body.mode ?? "collective";
+      } else {
+        if (body.mode && body.mode !== ctx.menuMode)
+          throw conflict(ctx.menuMode === "collective"
+            ? "Nesta mesa a comanda é coletiva (compartilhada)"
+            : "Nesta mesa cada pessoa tem sua comanda individual");
+        mode = ctx.menuMode;
+      }
+      const name = body.name?.trim() || null;
+      if (mode === "individual" && !name)
+        throw badRequest(
+          "Informe seu nome ou apelido para abrir sua comanda individual");
+      const participantToken = newOpaqueToken();
+      const joined = await store.joinTableSession(
+        ctx.tenant.id, ctx.table.id,
+        { name, mode, tokenHash: hashOpaqueToken(participantToken) });
+      await store.audit(ctx.tenant.id, null, "order.participant_join",
+        { tableId: ctx.table.id, participantId: joined.participant.id,
+          mode, orderId: joined.order.order.id,
+          rootOrderId: joined.rootOrder.order.id });
+      events.emit("order.updated", ctx.tenant.id,
+        { orderId: joined.order.order.id, tableId: ctx.table.id });
+      events.emit("table.updated", ctx.tenant.id, { tableId: ctx.table.id });
+      await evaluateAlertsQuiet(ctx.tenant.id);
+      return reply.status(201).send({
+        participantToken,
+        participant: publicParticipant(joined.participant),
+        session: await sessionPayload(ctx, joined.participant),
+      });
+    },
+  );
+
+  // Minha comanda / comanda da mesa ao vivo (polling do cardápio).
+  app.get<{ Params: { token: string } }>(
+    "/public/menu/:token/session", async (req) => {
+      const ctx = await menuContext(req.params.token);
+      const participant = await requireParticipant(req, ctx);
+      return { session: await sessionPayload(ctx, participant) };
     },
   );
 
   app.post<{ Params: { token: string } }>(
     "/public/menu/:token/orders", async (req, reply) => {
       checkPublicRate(req, req.params.token);
-      const { tenant, table } = await resolveQrTable(req.params.token);
+      const ctx = await menuContext(req.params.token);
       const body = publicOrderSchema.parse(req.body);
+      // Com token de participante, cai na comanda dele (coletiva da
+      // mesa ou individual); sem token, QR legado coletivo.
+      const participant = participantTokenOf(req)
+        ? await requireParticipant(req, ctx) : null;
+      if (!participant && ctx.menuMode === "individual")
+        throw conflict(
+          "Nesta mesa cada pessoa tem sua comanda: entre com seu nome " +
+          "pelo cardápio para pedir");
+      const authorName = participant?.name ?? body.name?.trim() ?? null;
       const inputs = [];
       for (const line of body.items) {
-        const product = await store.getProduct(tenant.id, line.productId);
+        const product = await store.getProduct(ctx.tenant.id, line.productId);
         if (!product || !product.active)
           throw notFound("Produto não encontrado");
         inputs.push({
@@ -2635,54 +2992,269 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           unitPriceCents: product.priceCents, quantity: line.quantity,
           note: line.note ?? "", station: product.station,
           source: "qr" as const,
-          ...(await resolveItemFiscal(tenant.id, product)),
+          authorName, authorParticipantId: participant?.id ?? null,
+          ...(await resolveItemFiscal(ctx.tenant.id, product)),
         });
       }
       const { order, items } = await store.addQrOrderItems(
-        tenant.id, table.id, inputs);
-      await store.audit(tenant.id, null, "order.qr_items_add",
-        { orderId: order.id, tableId: table.id, itemCount: items.length });
+        ctx.tenant.id, ctx.table.id, inputs, participant?.orderId);
+      await store.audit(ctx.tenant.id, null, "order.qr_items_add",
+        { orderId: order.id, tableId: ctx.table.id,
+          itemCount: items.length, participantId: participant?.id ?? null });
       for (const item of items)
-        events.emit("item.updated", tenant.id,
-          { orderId: order.id, itemId: item.id, tableId: table.id });
-      events.emit("order.updated", tenant.id,
-        { orderId: order.id, tableId: table.id });
-      events.emit("table.updated", tenant.id, { tableId: table.id });
-      await evaluateAlertsQuiet(tenant.id);
+        events.emit("item.updated", ctx.tenant.id,
+          { orderId: order.id, itemId: item.id, tableId: ctx.table.id });
+      events.emit("order.updated", ctx.tenant.id,
+        { orderId: order.id, tableId: ctx.table.id });
+      events.emit("table.updated", ctx.tenant.id, { tableId: ctx.table.id });
+      await evaluateAlertsQuiet(ctx.tenant.id);
       return reply.status(201).send({
         orderId: order.id, items: items.map(publicOrderItem),
+        session: participant
+          ? await sessionPayload(ctx, participant) : null,
       });
+    },
+  );
+
+  // Pedir minha conta (individual) ou a conta da mesa (coletivo, com
+  // divisão igualitária opcional registrada).
+  app.post<{ Params: { token: string } }>(
+    "/public/menu/:token/bill", async (req) => {
+      checkPublicRate(req, req.params.token);
+      const ctx = await menuContext(req.params.token);
+      const participant = await requireParticipant(req, ctx);
+      const body = publicBillSchema.parse(req.body ?? {});
+      const view = await store.requestBill(
+        ctx.tenant.id, participant.orderId, body.splitCount);
+      if (!view) throw notFound();
+      await store.audit(ctx.tenant.id, null, "alert.bill_requested",
+        { tableId: ctx.table.id, orderId: participant.orderId,
+          participantId: participant.id, splitCount: view.order.splitCount });
+      events.emit("alert.bill_requested", ctx.tenant.id,
+        { tableId: ctx.table.id, orderId: participant.orderId });
+      events.emit("order.updated", ctx.tenant.id,
+        { orderId: participant.orderId, tableId: ctx.table.id });
+      events.emit("table.updated", ctx.tenant.id, { tableId: ctx.table.id });
+      await evaluateAlertsQuiet(ctx.tenant.id);
+      const totals = clientTotals(view, ctx.settings);
+      return {
+        ok: true,
+        split: {
+          splitCount: view.order.splitCount,
+          totalCents: totals.totalCents,
+          perPersonCents: totals.perPersonCents,
+        },
+        session: await sessionPayload(ctx, participant),
+      };
     },
   );
 
   app.post<{ Params: { token: string } }>(
     "/public/menu/:token/call", async (req, reply) => {
       checkPublicRate(req, req.params.token);
-      const { tenant, table } = await resolveQrTable(req.params.token);
+      const ctx = await menuContext(req.params.token);
+      const { tenant, table } = ctx;
       const body = publicCallSchema.parse(req.body);
+      const participant = participantTokenOf(req)
+        ? await requireParticipant(req, ctx) : null;
       if (body.kind === "bill") {
-        const open = await store.getOpenOrderForTable(tenant.id, table.id);
-        if (open) await store.requestBill(tenant.id, open.order.id);
+        if (!participant && ctx.menuMode === "individual")
+          throw conflict(
+            "Nesta mesa cada pessoa pede sua conta: entre com seu nome " +
+            "pelo cardápio");
+        const targetOrderId = participant?.orderId ??
+          (await store.getOpenOrderForTable(tenant.id, table.id))
+            ?.order.id ?? null;
+        if (targetOrderId)
+          await store.requestBill(tenant.id, targetOrderId, body.splitCount);
         else await store.setTableStatus(tenant.id, table.id, "bill_requested");
         await store.audit(tenant.id, null, "alert.bill_requested",
-          { tableId: table.id, orderId: open?.order.id ?? null });
+          { tableId: table.id, orderId: targetOrderId,
+            participantId: participant?.id ?? null });
         events.emit("alert.bill_requested", tenant.id,
-          { tableId: table.id, orderId: open?.order.id });
-        if (open)
+          { tableId: table.id, orderId: targetOrderId ?? undefined });
+        if (targetOrderId)
           events.emit("order.updated", tenant.id,
-            { orderId: open.order.id, tableId: table.id });
+            { orderId: targetOrderId, tableId: table.id });
         events.emit("table.updated", tenant.id, { tableId: table.id });
       } else {
         if (table.status === "occupied")
           await store.setTableStatus(tenant.id, table.id, "waiting_service");
         await store.audit(tenant.id, null, "alert.call_waiter",
-          { tableId: table.id });
+          { tableId: table.id, participantId: participant?.id ?? null });
         events.emit("alert.call_waiter", tenant.id, { tableId: table.id });
         if (table.status === "occupied")
           events.emit("table.updated", tenant.id, { tableId: table.id });
       }
       await evaluateAlertsQuiet(tenant.id);
       return reply.status(202).send({ ok: true });
+    },
+  );
+
+  // ---- Pix pelo celular (adaptador simulado existente) ----
+  // Cria a cobrança do restante da comanda do participante (individual
+  // ou coletiva). Confirmação: webhook assinado (provedor real) ou
+  // simulate-pay (sandbox). Pago + itens entregues = comanda fecha.
+  async function createPixIntentForOrder(
+    tenantId: string, orderId: string, amountCents: number,
+  ) {
+    const integration = await requireIntegration(tenantId, "pix");
+    requireSimulatedProvider(integration, "Pix");
+    const config = integration.config as {
+      pixKey?: string; merchantName?: string; merchantCity?: string;
+      expiresInSeconds?: number;
+    };
+    const tenant = await store.getTenant(tenantId);
+    const merchantName = config.merchantName ?? tenant?.name ?? "Loja";
+    const merchantCity = config.merchantCity ?? "Cidade";
+    const expiresInSeconds = config.expiresInSeconds ?? 900;
+    const txid = newTxid();
+    let charge: { externalId: string; payload: string; expiresAt: Date };
+    if (integration.provider === "static") {
+      if (!config.pixKey)
+        throw conflict(
+          "Integração Pix estática sem pixKey configurada; " +
+          "informe config.pixKey em PUT .../integrations/pix");
+      let payload: string;
+      try {
+        payload = buildStaticPixBrCode({
+          pixKey: config.pixKey, merchantName, merchantCity,
+          amountCents, txid,
+        });
+      } catch {
+        throw conflict(
+          "Chave Pix longa demais para o QR Code; confira a chave " +
+          "configurada na integração Pix");
+      }
+      charge = {
+        externalId: txid, payload,
+        expiresAt: new Date(Date.now() + expiresInSeconds * 1000),
+      };
+    } else {
+      charge = await new SimulatedPixProvider().createDynamicCharge({
+        amountCents, expiresInSeconds, merchantName, merchantCity,
+        txid, orderId,
+      });
+    }
+    const intent = await store.createPaymentIntent(tenantId, {
+      orderId, method: "pix", amountCents,
+      provider: integration.provider, externalId: charge.externalId,
+      txid, payload: charge.payload, expiresAt: charge.expiresAt,
+    });
+    if (!intent) throw notFound("Comanda não encontrada");
+    return intent;
+  }
+
+  /** Fecha a comanda do participante se paga e sem item pendente. */
+  async function maybeAutoClosePaidOrder(
+    ctx: MenuContext, orderId: string,
+  ): Promise<boolean> {
+    const view = await store.getOrder(ctx.tenant.id, orderId);
+    if (!view || view.order.status !== "open") return false;
+    const pending = view.items.some((i) =>
+      i.status === "pending" || i.status === "preparing" ||
+      i.status === "ready");
+    if (pending) return false;
+    const totals = clientTotals(view, ctx.settings);
+    if (totals.paidCents < totals.totalCents) return false;
+    if (totals.paidCents > totals.totalCents) return false;
+    try {
+      await store.closeOrder(ctx.tenant.id, orderId, {
+        discountCents: 0, discountPercent: null,
+        serviceFeePercent: totals.serviceFeePercent,
+        serviceFeeCents: totals.serviceFeeCents,
+        subtotalCents: totals.subtotalCents,
+        totalCents: totals.totalCents,
+        splitCount: view.order.splitCount, changeCents: 0, payments: [],
+      });
+    } catch {
+      // Ex.: raiz coletiva com individuais abertas — fica paga/aberta
+      // p/ o caixa fechar; não é erro do cliente.
+      return false;
+    }
+    events.emit("order.closed", ctx.tenant.id,
+      { orderId, tableId: ctx.table.id });
+    events.emit("table.updated", ctx.tenant.id, { tableId: ctx.table.id });
+    events.emit("cash.updated", ctx.tenant.id, { orderId });
+    return true;
+  }
+
+  app.post<{ Params: { token: string } }>(
+    "/public/menu/:token/pix", async (req, reply) => {
+      checkPublicRate(req, req.params.token);
+      const ctx = await menuContext(req.params.token);
+      const participant = await requireParticipant(req, ctx);
+      const view = await store.getOrder(ctx.tenant.id, participant.orderId);
+      if (!view) throw notFound();
+      if (view.order.status !== "open")
+        throw conflict("Esta comanda já foi fechada");
+      const totals = clientTotals(view, ctx.settings);
+      if (totals.remainingCents <= 0)
+        throw conflict("Não há nada a pagar nesta comanda");
+      const intent = await createPixIntentForOrder(
+        ctx.tenant.id, participant.orderId, totals.remainingCents);
+      await store.audit(ctx.tenant.id, null, "payment.pix_intent_create",
+        { orderId: participant.orderId, intentId: intent.id,
+          amountCents: totals.remainingCents,
+          participantId: participant.id });
+      events.emit("payment.updated", ctx.tenant.id,
+        { orderId: participant.orderId, paymentIntentId: intent.id });
+      return reply.status(201).send({
+        intent: publicPaymentIntent(intent),
+        session: await sessionPayload(ctx, participant),
+      });
+    },
+  );
+
+  app.get<{ Params: { token: string; intentId: string } }>(
+    "/public/menu/:token/pix/:intentId", async (req) => {
+      const ctx = await menuContext(req.params.token);
+      const participant = await requireParticipant(req, ctx);
+      requireUuidId(req.params.intentId, "Cobrança não encontrada");
+      const intent = await store.getPaymentIntent(
+        ctx.tenant.id, req.params.intentId);
+      if (!intent || intent.orderId !== participant.orderId)
+        throw notFound("Cobrança não encontrada");
+      return {
+        intent: publicPaymentIntent(intent),
+        session: await sessionPayload(ctx, participant),
+      };
+    },
+  );
+
+  // Sandbox: confirma como se o webhook tivesse chegado (só provedor
+  // simulado), marcando a comanda da pessoa como paga.
+  app.post<{ Params: { token: string; intentId: string } }>(
+    "/public/menu/:token/pix/:intentId/simulate-pay", async (req) => {
+      forbidSimulatedPaymentConfirmation();
+      checkPublicRate(req, req.params.token);
+      const ctx = await menuContext(req.params.token);
+      const participant = await requireParticipant(req, ctx);
+      requireUuidId(req.params.intentId, "Cobrança não encontrada");
+      const existing = await store.getPaymentIntent(
+        ctx.tenant.id, req.params.intentId);
+      if (!existing || existing.orderId !== participant.orderId)
+        throw notFound("Cobrança não encontrada");
+      if (!isSimulatedProvider(existing.provider))
+        throw conflict(
+          "simulate-pay só existe para provedor simulado (sandbox)");
+      const result = await store.confirmPaymentIntent(
+        ctx.tenant.id, req.params.intentId);
+      if (!result) throw notFound("Cobrança não encontrada");
+      await store.audit(ctx.tenant.id, null, "payment.simulate_pay",
+        { orderId: participant.orderId, intentId: result.intent.id,
+          duplicate: result.alreadyPaid, participantId: participant.id });
+      events.emit("payment.updated", ctx.tenant.id,
+        { orderId: participant.orderId, paymentIntentId: result.intent.id });
+      events.emit("order.updated", ctx.tenant.id,
+        { orderId: participant.orderId, tableId: ctx.table.id });
+      const closed = await maybeAutoClosePaidOrder(
+        ctx, participant.orderId);
+      return {
+        intent: publicPaymentIntent(result.intent),
+        duplicate: result.alreadyPaid, paid: true, closed,
+        session: await sessionPayload(ctx, participant),
+      };
     },
   );
 
@@ -2953,6 +3525,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // simulado — em provedor real, quem confirma é o webhook assinado.
   app.post<{ Params: TenantResourceParams }>(
     "/tenants/:tenantId/payment-intents/:id/simulate-pay", async (req) => {
+      forbidSimulatedPaymentConfirmation();
       const { user } = await requireRoles(
         req, req.params.tenantId, CASH_STAFF);
       requireUuidId(req.params.id, "Cobrança não encontrada");
@@ -3003,6 +3576,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // ---- TEF (simulado) ----
   app.post<{ Params: TenantResourceParams }>(
     "/tenants/:tenantId/orders/:id/tef", async (req, reply) => {
+      forbidSimulatedPaymentConfirmation();
       const { user } = await requireRoles(
         req, req.params.tenantId, CASH_STAFF);
       const body = createTefSchema.parse(req.body ?? {});
@@ -3058,7 +3632,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     "/webhooks/pix/:provider", async (req) => {
       const provider = req.params.provider;
       const secret = config.pixWebhookSecret ??
-        (provider === "simulated" ? SANDBOX_WEBHOOK_SECRET : null);
+        (provider === "simulated" && !isProduction
+          ? SANDBOX_WEBHOOK_SECRET : null);
       if (!secret)
         throw new ApiError(503, "webhook_not_configured",
           "Webhook Pix sem segredo configurado (PIX_WEBHOOK_SECRET)");
@@ -3978,7 +4553,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     "/webhooks/billing/:provider", async (req) => {
       const provider = req.params.provider;
       const secret = config.billingWebhookSecret ??
-        (provider === "simulated"
+        (provider === "simulated" && !isProduction
           ? SANDBOX_BILLING_WEBHOOK_SECRET : undefined);
       if (!secret)
         throw new ApiError(503, "webhook_not_configured",
@@ -4996,7 +5571,11 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           channelType === "proprio")
         throw notFound();
       const secret = config.deliveryWebhookSecret ??
-        SANDBOX_DELIVERY_WEBHOOK_SECRET;
+        (isProduction ? null : SANDBOX_DELIVERY_WEBHOOK_SECRET);
+      if (!secret)
+        throw new ApiError(503, "webhook_not_configured",
+          "Webhook de delivery sem segredo configurado " +
+          "(DELIVERY_WEBHOOK_SECRET)");
       const sandbox = !config.deliveryWebhookSecret;
       const rawBody =
         (req as FastifyRequest & { rawBody?: string }).rawBody ??
@@ -5140,7 +5719,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         products: products.map((p) => ({
           id: p.id, categoryId: p.categoryId, name: p.name,
           description: p.description, priceCents: p.priceCents,
-          station: p.station,
+          station: p.station, imageUrl: p.imageUrl,
         })),
       };
     },

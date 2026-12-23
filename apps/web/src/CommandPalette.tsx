@@ -3,6 +3,7 @@
 // App (que conhece navegação, tenants e tema); aqui só busca/teclado.
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useDialogFocus } from "./components";
 import { Icon, type IconName } from "./icons";
 
 export interface PaletteAction {
@@ -31,6 +32,9 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const dialogRef = useDialogFocus<HTMLDivElement>(onClose, {
+    initialFocusSelector: "input",
+  });
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLUListElement | null>(null);
 
@@ -90,6 +94,8 @@ export function CommandPalette({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="palette"
         role="dialog"
         aria-modal="true"
@@ -176,6 +182,7 @@ export function CommandPalette({
 
 /** Diálogo com os atalhos documentados na interface. */
 export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
+  const dialogRef = useDialogFocus<HTMLDivElement>(onClose);
   const rows: { label: string; keys: string[] }[] = [
     { label: "Buscar telas e ações", keys: ["Ctrl", "K"] },
     { label: "Navegar nos resultados da busca", keys: ["↑", "↓"] },
@@ -190,6 +197,8 @@ export function ShortcutsDialog({ onClose }: { onClose: () => void }) {
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="palette"
         role="dialog"
         aria-modal="true"

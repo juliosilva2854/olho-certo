@@ -354,17 +354,19 @@ export function TeamPage() {
                 ) : (
                   <span className="badge badge-role">{ROLE_LABELS[member.role]}</span>
                 )}
-                {canManage && !lockedForMe && (
+                {(canManage && !lockedForMe) || isMe ? (
                   <div className="item-actions">
                     <button
                       type="button"
                       className="button button-small button-ghost button-text-danger"
                       onClick={() => setRemoving(member)}
                     >
-                      <Icon name="trash" size={15} /> Remover
+                      <Icon name="trash" size={15} />
+                      {isMe && !canManage
+                        ? "Sair do estabelecimento" : "Remover"}
                     </button>
                   </div>
-                )}
+                ) : null}
               </li>
             );
           })}

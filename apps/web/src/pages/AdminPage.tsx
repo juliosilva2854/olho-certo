@@ -4,7 +4,7 @@
 // inadimplentes, churn, crescimento), clientes com ficha completa
 // (assinatura, faturas simuladas, uso x limites, notas, ações),
 // gestão de planos e auditoria da plataforma. Cobrança é SIMULADA
-// (sandbox) e marcada como tal em toda a tela.
+// (ambiente de teste) e marcada como tal em toda a tela.
 
 import {
   useCallback, useEffect, useRef, useState, type FormEvent,
@@ -18,8 +18,7 @@ import {
 import { Icon } from "../icons";
 import {
   centsToInput, formatDate, formatDateTime, formatPrice,
-  parsePriceToCents,
-} from "../lib";
+  parsePriceToCents, formatPercent, plural } from "../lib";
 import {
   addTenantNote, assignTenantPlan, cancelInvoice,
   cancelTenantSubscription, createPlatformPlan, createTenantInvoice,
@@ -78,9 +77,9 @@ export function AdminPage() {
     try {
       const result = await evaluateBillingNow();
       toast("success",
-        `Régua executada: ${result.invoicesCreated ?? 0} fatura(s) ` +
-        `gerada(s), ${result.invoicesOverdue ?? 0} vencida(s), ` +
-        `${result.subscriptionsSuspended ?? 0} suspensão(ões).`);
+        `Régua executada: ${plural(result.invoicesCreated ?? 0, "fatura gerada", "faturas geradas")}, ` +
+        `${plural(result.invoicesOverdue ?? 0, "vencida", "vencidas")}, ` +
+        `${plural(result.subscriptionsSuspended ?? 0, "suspensão", "suspensões")}.`);
       void loadOverview();
     } catch (err) {
       toast("error", errorMessage(err));
@@ -99,7 +98,7 @@ export function AdminPage() {
           </h1>
           <p className="page-subtitle">
             Painel do dono do Olho Certo: receita recorrente, clientes,
-            planos, cobrança (sandbox) e auditoria.
+            planos, cobrança simulada e auditoria.
           </p>
         </div>
         <div className="page-actions">
@@ -204,14 +203,14 @@ function OverviewTab({
             {formatPrice(overview.revenueMonthCents)}
           </strong>
           <span className="kpi-hint">
-            {overview.revenueMonthInvoices} fatura(s) paga(s) · simulado
+            {plural(overview.revenueMonthInvoices, "fatura paga", "faturas pagas")} · simulado
           </span>
         </article>
         <article className="kpi-card">
           <span className="kpi-label">Estabelecimentos</span>
           <strong className="kpi-value">{overview.tenantsTotal}</strong>
           <span className="kpi-hint">
-            {overview.tenantsSuspended} suspenso(s)
+            {plural(overview.tenantsSuspended, "suspenso", "suspensos")}
           </span>
         </article>
         <article className="kpi-card">
@@ -231,7 +230,7 @@ function OverviewTab({
             {formatPrice(overview.overdueInvoicesCents)}
           </strong>
           <span className="kpi-hint">
-            {overview.overdue.length} cliente(s) ·{" "}
+            {plural(overview.overdue.length, "cliente", "clientes")} ·{" "}
             {formatPrice(overview.openInvoicesCents)} em aberto
           </span>
         </article>
@@ -243,7 +242,7 @@ function OverviewTab({
           <span className="kpi-hint">
             {overview.churn30d.ratePct === null
               ? "sem base pagante no período"
-              : `${overview.churn30d.ratePct}% da base pagante`}
+              : `${formatPercent(overview.churn30d.ratePct)} da base pagante`}
           </span>
         </article>
       </div>
@@ -266,7 +265,7 @@ function OverviewTab({
                   height: `${Math.max(4,
                     (point.totalTenants / maxGrowth) * 100)}%`,
                 }}
-                title={`${point.month}: +${point.newTenants} novo(s), ` +
+                title={`${point.month}: +${plural(point.newTenants, "novo", "novos")}, ` +
                   `${point.totalTenants} no total`}
               />
               <span className="platform-growth-label">
@@ -461,16 +460,16 @@ function ClientsTab({
       ) : (
         <>
           <div className="table-wrap">
-            <table className="data-table">
+            <table className="data-table" aria-label="Clientes da plataforma">
               <thead>
                 <tr>
-                  <th>Estabelecimento</th>
-                  <th>Plano / assinatura</th>
-                  <th>Acesso</th>
-                  <th className="num">Equipe</th>
-                  <th className="num">Mesas</th>
-                  <th className="num">Vendas 30d</th>
-                  <th>Última atividade</th>
+                  <th scope="col">Estabelecimento</th>
+                  <th scope="col">Plano / assinatura</th>
+                  <th scope="col">Acesso</th>
+                  <th scope="col" className="num">Equipe</th>
+                  <th scope="col" className="num">Mesas</th>
+                  <th scope="col" className="num">Vendas 30d</th>
+                  <th scope="col">Última atividade</th>
                   <th><span className="sr-only">Ações</span></th>
                 </tr>
               </thead>
@@ -481,7 +480,7 @@ function ClientsTab({
                     className="data-row-clickable"
                     onClick={() => onOpenTenant(tenant.id)}
                   >
-                    <td>
+                    <td data-label="Estabelecimento">
                       <strong>{tenant.name}</strong>
                       <span className="item-meta block">
                         {tenant.owner
@@ -489,7 +488,7 @@ function ClientsTab({
                           : "sem dono"}
                       </span>
                     </td>
-                    <td>
+                    <td data-label="Plano / assinatura">
                       <span className="badge badge-plan">
                         {planLabel(tenant.plan, tenant.planName)}
                       </span>{" "}
@@ -498,14 +497,14 @@ function ClientsTab({
                           status={tenant.subscriptionStatus} />
                       )}
                     </td>
-                    <td><StatusBadge status={tenant.status} /></td>
-                    <td className="num">{tenant.membersCount}</td>
-                    <td className="num">{tenant.tablesCount}</td>
-                    <td className="num">
+                    <td data-label="Acesso"><StatusBadge status={tenant.status} /></td>
+                    <td className="num" data-label="Equipe">{tenant.membersCount}</td>
+                    <td className="num" data-label="Mesas">{tenant.tablesCount}</td>
+                    <td className="num" data-label="Vendas 30d">
                       {formatPrice(tenant.sales30dCents)}
                     </td>
-                    <td>{formatDateTime(tenant.lastActivityAt)}</td>
-                    <td>
+                    <td data-label="Última atividade">{formatDateTime(tenant.lastActivityAt)}</td>
+                    <td className="data-actions">
                       <button
                         type="button"
                         className="button button-small button-secondary"
@@ -524,7 +523,7 @@ function ClientsTab({
           </div>
           <div className="pagination">
             <span className="muted">
-              {result.total} cliente(s) · página {result.page} de{" "}
+              {plural(result.total, "cliente", "clientes")} · página {result.page} de{" "}
               {totalPages}{loading ? " · atualizando…" : ""}
             </span>
             <div className="page-actions">
@@ -718,7 +717,7 @@ function TenantDetailModal({
                       {detail.subscription.nextBillingAt
                         ? ` · próxima cobrança ${formatDate(
                             detail.subscription.nextBillingAt)}` : ""}
-                      {` · graça de ${detail.subscription.graceDays} dia(s)`}
+                      {` · graça de ${plural(detail.subscription.graceDays, "dia", "dias")}`}
                     </>
                   : "sem assinatura"}
               </dd>
@@ -1018,13 +1017,14 @@ function TenantDetailModal({
                 — token de 15 min, preso a este cliente, escrita bloqueada
                 no servidor e emissão registrada na auditoria.
                 <span className="item-meta block">
-                  {view.tables} mesa(s) · {view.products} produto(s) ·{" "}
-                  {view.members} pessoa(s) na equipe
+                  {plural(view.tables, "mesa", "mesas")} ·{" "}
+                  {plural(view.products, "produto", "produtos")} ·{" "}
+                  {plural(view.members, "pessoa", "pessoas")} na equipe
                   {view.salesTodayCents !== null
                     ? ` · vendas de hoje ${formatPrice(view.salesTodayCents)}`
                     : ""}
                   {view.openOrders !== null
-                    ? ` · ${view.openOrders} comanda(s) aberta(s)` : ""}
+                    ? ` · ${plural(view.openOrders, "comanda aberta", "comandas abertas")}` : ""}
                 </span>
               </div>
             )}
@@ -1122,7 +1122,7 @@ function PlansTab({
                   {plan.limits.tenantsPerOwner ?? "ilimitado"}
                 </li>
                 <li>Câmeras: {plan.limits.cameras ?? "ilimitado"}</li>
-                <li>Graça após vencimento: {plan.graceDays} dia(s)</li>
+                <li>Graça após vencimento: {plural(plan.graceDays, "dia", "dias")}</li>
                 <li>
                   Recursos: {FEATURES
                     .filter((f) => plan.features[f])
@@ -1391,7 +1391,7 @@ function AuditTab() {
             ))}
           </ul>
           <div className="pagination">
-            <span className="muted">{total} registro(s) · página {page}</span>
+            <span className="muted">{plural(total, "registro", "registros")} · página {page}</span>
             <div className="page-actions">
               <button
                 type="button"

@@ -29,7 +29,8 @@ import type {
   IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberInvite,
   MemberView, Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
   PasswordReset, PlatformRole,
-  OrderStatus, OrderType, OrderView, Payment, PaymentInput,
+  OrderParticipant, OrderStatus, OrderType, OrderView, ParticipantMode,
+  Payment, PaymentInput, TableSessionView,
   PaymentIntent, PaymentIntentInput, PaymentMethod, PrintJob,
   PrintJobInput, PrintJobStatus, Product, ProductFilters, ProductInput,
   ProductPatch, RefreshTokenRecord, Role, Station, Store, TableFilters,
@@ -96,6 +97,7 @@ const toProduct = (r: Row): Product => ({
   id: r.id, tenantId: r.tenant_id, categoryId: r.category_id,
   name: r.name, description: r.description, priceCents: r.price_cents,
   station: r.station, active: r.active,
+  imageUrl: r.image_url ?? null,
   ncm: r.ncm ?? null, cfop: r.cfop ?? null, csosn: r.csosn ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
@@ -107,12 +109,15 @@ const toArea = (r: Row): Area => ({
 const toTable = (r: Row): DiningTable => ({
   id: r.id, tenantId: r.tenant_id, areaId: r.area_id, label: r.label,
   seats: r.seats, shape: r.shape, posX: r.pos_x, posY: r.pos_y,
-  status: r.status, active: r.active, qrTokenHash: r.qr_token_hash ?? null,
+  status: r.status, active: r.active, menuMode: r.menu_mode ?? null,
+  qrTokenHash: r.qr_token_hash ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
 const toOrder = (r: Row): Order => ({
   id: r.id, tenantId: r.tenant_id, type: r.type, status: r.status,
-  tableId: r.table_id, customerName: r.customer_name,
+  tableId: r.table_id, parentOrderId: r.parent_order_id ?? null,
+  participantName: r.participant_name ?? null,
+  customerName: r.customer_name,
   waiterId: r.waiter_id, cashSessionId: r.cash_session_id,
   billRequestedAt: r.bill_requested_at,
   discountCents: r.discount_cents,
@@ -131,6 +136,8 @@ const toOrderItem = (r: Row): OrderItem => ({
   productId: r.product_id, productName: r.product_name,
   unitPriceCents: r.unit_price_cents, quantity: r.quantity, note: r.note,
   station: r.station, status: r.status, source: r.source,
+  authorName: r.author_name ?? null,
+  authorParticipantId: r.author_participant_id ?? null,
   ncm: r.ncm ?? null, cfop: r.cfop ?? null, csosn: r.csosn ?? null,
   createdAt: r.created_at, startedAt: r.started_at, readyAt: r.ready_at,
   deliveredAt: r.delivered_at, cancelledAt: r.cancelled_at,
@@ -187,7 +194,14 @@ const toTenantSettings = (r: Row): TenantSettings => ({
   serviceFeePercent: Number(r.service_fee_percent),
   qrMessage: r.qr_message, showServiceFee: r.show_service_fee,
   suggestedTipPercent: r.suggested_tip_percent,
+  menuMode: r.menu_mode ?? "collective",
   updatedAt: r.updated_at,
+});
+const toParticipant = (r: Row): OrderParticipant => ({
+  id: r.id, tenantId: r.tenant_id, tableId: r.table_id,
+  rootOrderId: r.root_order_id, orderId: r.order_id, mode: r.mode,
+  name: r.name, tokenHash: r.token_hash,
+  createdAt: r.created_at, updatedAt: r.updated_at,
 });
 const toUserPreferences = (r: Row): UserPreferences => ({
   userId: r.user_id, theme: r.theme, density: r.density,
@@ -798,10 +812,10 @@ export class PgStore implements Store {
       const { rows } = await this.pool.query(
         `INSERT INTO products
            (tenant_id, category_id, name, description, price_cents,
-            station, active, ncm, cfop, csosn)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+            station, active, image_url, ncm, cfop, csosn)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
         [tenantId, input.categoryId, input.name, input.description,
-         input.priceCents, input.station, input.active,
+         input.priceCents, input.station, input.active, input.imageUrl,
          input.ncm, input.cfop, input.csosn],
       );
       return toProduct(rows[0]);
@@ -815,7 +829,7 @@ export class PgStore implements Store {
       patch as Record<string, unknown>,
       { categoryId: "category_id", name: "name",
         description: "description", priceCents: "price_cents",
-        station: "station", active: "active",
+        station: "station", active: "active", imageUrl: "image_url",
         ncm: "ncm", cfop: "cfop", csosn: "csosn" }, 3,
     );
     if (!upd) {
@@ -938,10 +952,11 @@ export class PgStore implements Store {
       const { rows } = await this.pool.query(
         `INSERT INTO dining_tables
            (tenant_id, area_id, label, seats, shape, pos_x, pos_y,
-            status, active)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+            status, active, menu_mode)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
         [tenantId, input.areaId, input.label, input.seats, input.shape,
-         input.posX, input.posY, input.status, input.active],
+         input.posX, input.posY, input.status, input.active,
+         input.menuMode],
       );
       return toTable(rows[0]);
     } catch (err) {
@@ -954,7 +969,7 @@ export class PgStore implements Store {
       patch as Record<string, unknown>,
       { areaId: "area_id", label: "label", seats: "seats",
         shape: "shape", posX: "pos_x", posY: "pos_y",
-        status: "status", active: "active" }, 3,
+        status: "status", active: "active", menuMode: "menu_mode" }, 3,
     );
     if (!upd) {
       const { rows } = await this.pool.query(
@@ -1093,25 +1108,75 @@ export class PgStore implements Store {
     const { rows } = await c.query(
       `INSERT INTO order_items
          (tenant_id, order_id, product_id, product_name, unit_price_cents,
-          quantity, note, station, status, source, ncm, cfop, csosn,
-          delivered_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
+          quantity, note, station, status, source, author_name,
+          author_participant_id, ncm, cfop, csosn, delivered_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,
                CASE WHEN $9 = 'delivered' THEN now() END)
        RETURNING *`,
       [tenantId, orderId, input.productId, input.productName,
        input.unitPriceCents, input.quantity, input.note, input.station,
        delivered ? "delivered" : "pending", input.source,
+       input.authorName ?? null, input.authorParticipantId ?? null,
        input.ncm, input.cfop, input.csosn]);
     return toOrderItem(rows[0]);
   }
+  /** Comanda raiz (sessão) aberta da mesa — filhas não contam (0011). */
   private async openOrderOnTableTx(
     c: pg.PoolClient, tenantId: string, tableId: string,
   ): Promise<Order | null> {
     const { rows } = await c.query(
       `SELECT * FROM orders
-       WHERE tenant_id = $1 AND table_id = $2 AND status = 'open'`,
+       WHERE tenant_id = $1 AND table_id = $2 AND status = 'open'
+         AND parent_order_id IS NULL`,
       [tenantId, tableId]);
     return rows[0] ? toOrder(rows[0]) : null;
+  }
+  /** Livre só sem comanda aberta; conta pedida > ocupada (0011). */
+  private async refreshTableStatusTx(
+    c: pg.PoolClient, tenantId: string, tableId: string | null,
+  ) {
+    if (!tableId) return;
+    await c.query(
+      `UPDATE dining_tables SET updated_at = now(), status = CASE
+         WHEN NOT EXISTS (SELECT 1 FROM orders
+           WHERE tenant_id = $1 AND table_id = $2 AND status = 'open')
+           THEN 'free'
+         WHEN EXISTS (SELECT 1 FROM orders
+           WHERE tenant_id = $1 AND table_id = $2 AND status = 'open'
+             AND bill_requested_at IS NOT NULL)
+           THEN 'bill_requested'
+         ELSE 'occupied' END
+       WHERE tenant_id = $1 AND id = $2`, [tenantId, tableId]);
+  }
+  private async assertNoOpenChildrenTx(
+    c: pg.PoolClient, tenantId: string, orderId: string,
+  ) {
+    const { rows } = await c.query(
+      `SELECT id FROM orders
+       WHERE tenant_id = $1 AND parent_order_id = $2 AND status = 'open'`,
+      [tenantId, orderId]);
+    if (rows.length > 0)
+      throw conflict(
+        "A mesa tem comandas individuais abertas; feche cada uma ou " +
+        "use fechar a mesa inteira",
+        { orderIds: rows.map((r: Row) => r.id) });
+  }
+  /** Raiz sem itens fecha (zero) ao fechar a última filha (0011). */
+  private async maybeAutoCloseRootTx(
+    c: pg.PoolClient, tenantId: string, order: Order,
+  ) {
+    if (!order.parentOrderId) return;
+    await c.query(
+      `UPDATE orders SET status = 'closed', closed_at = now(),
+         subtotal_cents = 0, total_cents = 0, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2 AND status = 'open'
+         AND NOT EXISTS (SELECT 1 FROM orders
+           WHERE tenant_id = $1 AND parent_order_id = $2
+             AND status = 'open')
+         AND NOT EXISTS (SELECT 1 FROM order_items
+           WHERE tenant_id = $1 AND order_id = $2
+             AND status <> 'cancelled')`,
+      [tenantId, order.parentOrderId]);
   }
 
   async createOrder(tenantId: string, input: {
@@ -1170,7 +1235,8 @@ export class PgStore implements Store {
   async getOpenOrderForTable(tenantId: string, tableId: string) {
     const { rows } = await this.pool.query(
       `SELECT id FROM orders
-       WHERE tenant_id = $1 AND table_id = $2 AND status = 'open'`,
+       WHERE tenant_id = $1 AND table_id = $2 AND status = 'open'
+         AND parent_order_id IS NULL`,
       [tenantId, tableId]);
     return rows[0] ? this.orderDetail(this.pool, tenantId, rows[0].id) : null;
   }
@@ -1216,6 +1282,10 @@ export class PgStore implements Store {
       const order = await this.lockOrder(c, tenantId, orderId);
       if (!order) return null;
       if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+      if (order.parentOrderId)
+        throw conflict(
+          "Comanda individual não transfere sozinha; transfira a mesa " +
+          "(comanda principal) que as individuais vão junto");
       if (order.tableId === tableId)
         return this.orderDetail(c, tenantId, orderId);
       await c.query(
@@ -1228,14 +1298,23 @@ export class PgStore implements Store {
       await c.query(
         `UPDATE orders SET table_id = $3, type = 'table', updated_at = now()
          WHERE tenant_id = $1 AND id = $2`, [tenantId, orderId, tableId]);
-      await this.setTableStatusTx(c, tenantId, order.tableId, "free");
+      // Comandas individuais e participantes acompanham a sessão.
+      await c.query(
+        `UPDATE orders SET table_id = $3, updated_at = now()
+         WHERE tenant_id = $1 AND parent_order_id = $2`,
+        [tenantId, orderId, tableId]);
+      await c.query(
+        `UPDATE order_participants SET table_id = $3, updated_at = now()
+         WHERE tenant_id = $1 AND root_order_id = $2`,
+        [tenantId, orderId, tableId]);
+      await this.refreshTableStatusTx(c, tenantId, order.tableId);
       await this.setTableStatusTx(c, tenantId, tableId,
         order.billRequestedAt ? "bill_requested" : "occupied");
       return this.orderDetail(c, tenantId, orderId);
     });
   }
 
-  async requestBill(tenantId: string, orderId: string) {
+  async requestBill(tenantId: string, orderId: string, splitCount?: number) {
     return this.tx(async (c) => {
       const order = await this.lockOrder(c, tenantId, orderId);
       if (!order) return null;
@@ -1243,8 +1322,10 @@ export class PgStore implements Store {
       await c.query(
         `UPDATE orders
          SET bill_requested_at = COALESCE(bill_requested_at, now()),
+             split_count = COALESCE($3, split_count),
              updated_at = now()
-         WHERE tenant_id = $1 AND id = $2`, [tenantId, orderId]);
+         WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, orderId, splitCount ?? null]);
       await this.setTableStatusTx(
         c, tenantId, order.tableId, "bill_requested");
       return this.orderDetail(c, tenantId, orderId);
@@ -1262,6 +1343,7 @@ export class PgStore implements Store {
       const order = await this.lockOrder(c, tenantId, orderId);
       if (!order) return null;
       if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+      await this.assertNoOpenChildrenTx(c, tenantId, orderId);
       const pending = await c.query(
         `SELECT id FROM order_items
          WHERE tenant_id = $1 AND order_id = $2
@@ -1322,8 +1404,9 @@ export class PgStore implements Store {
        input.serviceFeePercent, input.serviceFeeCents,
        input.subtotalCents, input.totalCents, input.splitCount,
        input.changeCents, session.rows[0]?.id ?? null]);
-    await this.setTableStatusTx(c, tenantId, order.tableId, "free");
     await this.consumeStockTx(c, tenantId, orderId);
+    await this.maybeAutoCloseRootTx(c, tenantId, order);
+    await this.refreshTableStatusTx(c, tenantId, order.tableId);
     return (await this.orderDetail(c, tenantId, orderId))!;
   }
 
@@ -1369,6 +1452,7 @@ export class PgStore implements Store {
       const order = await this.lockOrder(c, tenantId, orderId);
       if (!order) return null;
       if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+      await this.assertNoOpenChildrenTx(c, tenantId, orderId);
       return this.cancelOrderTx(c, tenantId, order, reason);
     });
   }
@@ -1388,7 +1472,8 @@ export class PgStore implements Store {
        SET status = 'cancelled', cancelled_at = now(),
            cancel_reason = $3, updated_at = now()
        WHERE tenant_id = $1 AND id = $2`, [tenantId, order.id, reason]);
-    await this.setTableStatusTx(c, tenantId, order.tableId, "free");
+    await this.maybeAutoCloseRootTx(c, tenantId, order);
+    await this.refreshTableStatusTx(c, tenantId, order.tableId);
     return (await this.orderDetail(c, tenantId, order.id))!;
   }
 
@@ -1402,7 +1487,8 @@ export class PgStore implements Store {
       stationClause = `AND i.station = $${values.length}`;
     }
     const { rows } = await this.pool.query(
-      `SELECT i.*, t.label AS table_label, o.type AS order_type
+      `SELECT i.*, t.label AS table_label, o.type AS order_type,
+              o.participant_name AS order_participant_name
        FROM order_items i
        JOIN orders o ON o.tenant_id = i.tenant_id AND o.id = i.order_id
        LEFT JOIN dining_tables t
@@ -1415,6 +1501,7 @@ export class PgStore implements Store {
       item: toOrderItem(r),
       tableLabel: r.table_label ?? null,
       orderType: r.order_type,
+      participantName: r.order_participant_name ?? r.author_name ?? null,
     }));
   }
 
@@ -1587,18 +1674,30 @@ export class PgStore implements Store {
 
   async addQrOrderItems(
     tenantId: string, tableId: string, items: OrderItemInput[],
+    targetOrderId?: string,
   ) {
     return this.tx(async (c) => {
-      // Trava a mesa: QR simultâneo não cria duas comandas.
+      // Trava a mesa: QR simultâneo não cria duas sessões.
       await c.query(
         `SELECT id FROM dining_tables
          WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, tableId]);
-      let order = await this.openOrderOnTableTx(c, tenantId, tableId);
-      if (!order) {
-        const { rows } = await c.query(
-          `INSERT INTO orders (tenant_id, type, table_id)
-           VALUES ($1,'table',$2) RETURNING *`, [tenantId, tableId]);
-        order = toOrder(rows[0]);
+      let order: Order;
+      if (targetOrderId) {
+        const target = await this.lockOrder(c, tenantId, targetOrderId);
+        if (!target || target.tableId !== tableId)
+          throw notFound("Comanda não encontrada");
+        if (target.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+        order = target;
+      } else {
+        const existing = await this.openOrderOnTableTx(c, tenantId, tableId);
+        if (existing) {
+          order = existing;
+        } else {
+          const { rows } = await c.query(
+            `INSERT INTO orders (tenant_id, type, table_id)
+             VALUES ($1,'table',$2) RETURNING *`, [tenantId, tableId]);
+          order = toOrder(rows[0]);
+        }
       }
       const created: OrderItem[] = [];
       for (const input of items)
@@ -1609,6 +1708,196 @@ export class PgStore implements Store {
       await this.setTableStatusTx(c, tenantId, tableId,
         order.billRequestedAt ? "bill_requested" : "occupied");
       return { order, items: created };
+    });
+  }
+
+  // ---- Cardápio interativo: participantes/sessão da mesa (0011) ----
+
+  private async sessionViewTx(
+    q: pg.Pool | pg.PoolClient, tenantId: string, rootId: string,
+  ): Promise<TableSessionView | null> {
+    const root = await this.orderDetail(q, tenantId, rootId);
+    if (!root || root.order.parentOrderId !== null) return null;
+    const parts = await q.query(
+      `SELECT * FROM order_participants
+       WHERE tenant_id = $1 AND root_order_id = $2
+       ORDER BY created_at, id`, [tenantId, rootId]);
+    const children = await q.query(
+      `SELECT id FROM orders
+       WHERE tenant_id = $1 AND parent_order_id = $2
+       ORDER BY opened_at, id`, [tenantId, rootId]);
+    const participantOrders: OrderDetailView[] = [];
+    for (const row of children.rows as Row[]) {
+      const detail = await this.orderDetail(q, tenantId, row.id);
+      if (detail) participantOrders.push(detail);
+    }
+    return {
+      root,
+      participants: (parts.rows as Row[]).map(toParticipant),
+      participantOrders,
+    };
+  }
+
+  async joinTableSession(tenantId: string, tableId: string, input: {
+    name: string | null; mode: ParticipantMode; tokenHash: string;
+  }) {
+    return this.tx(async (c) => {
+      await c.query(
+        `SELECT id FROM dining_tables
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, tableId]);
+      let root = await this.openOrderOnTableTx(c, tenantId, tableId);
+      if (!root) {
+        const { rows } = await c.query(
+          `INSERT INTO orders (tenant_id, type, table_id)
+           VALUES ($1,'table',$2) RETURNING *`, [tenantId, tableId]);
+        root = toOrder(rows[0]);
+      }
+      let order = root;
+      if (input.mode === "individual") {
+        const { rows } = await c.query(
+          `INSERT INTO orders
+             (tenant_id, type, table_id, parent_order_id,
+              participant_name, customer_name)
+           VALUES ($1,'table',$2,$3,$4,$4) RETURNING *`,
+          [tenantId, tableId, root.id, input.name]);
+        order = toOrder(rows[0]);
+      }
+      const { rows } = await c.query(
+        `INSERT INTO order_participants
+           (tenant_id, table_id, root_order_id, order_id, mode, name,
+            token_hash)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [tenantId, tableId, root.id, order.id, input.mode, input.name,
+         input.tokenHash]);
+      await this.refreshTableStatusTx(c, tenantId, tableId);
+      return {
+        participant: toParticipant(rows[0]),
+        rootOrder: (await this.orderDetail(c, tenantId, root.id))!,
+        order: (await this.orderDetail(c, tenantId, order.id))!,
+      };
+    });
+  }
+
+  async findParticipantByTokenHash(hash: string) {
+    const { rows } = await this.pool.query(
+      `SELECT p.*, t.label AS t_label, t.area_id AS t_area_id,
+              t.seats AS t_seats, t.shape AS t_shape, t.pos_x AS t_pos_x,
+              t.pos_y AS t_pos_y, t.status AS t_status,
+              t.active AS t_active, t.menu_mode AS t_menu_mode,
+              t.qr_token_hash AS t_qr_token_hash,
+              t.created_at AS t_created_at, t.updated_at AS t_updated_at,
+              tn.name AS tenant_name, tn.slug AS tenant_slug,
+              tn.status AS tenant_status, tn.plan AS tenant_plan,
+              tn.trial_ends_at AS tenant_trial_ends_at,
+              tn.created_at AS tenant_created_at,
+              tn.updated_at AS tenant_updated_at
+       FROM order_participants p
+       JOIN dining_tables t
+         ON t.tenant_id = p.tenant_id AND t.id = p.table_id AND t.active
+       JOIN tenants tn ON tn.id = p.tenant_id
+       WHERE p.token_hash = $1`, [hash]);
+    if (!rows[0]) return null;
+    const r = rows[0] as Row;
+    return {
+      participant: toParticipant(r),
+      tenant: {
+        id: r.tenant_id, name: r.tenant_name, slug: r.tenant_slug,
+        status: r.tenant_status, plan: r.tenant_plan,
+        trialEndsAt: r.tenant_trial_ends_at,
+        createdAt: r.tenant_created_at, updatedAt: r.tenant_updated_at,
+      },
+      table: toTable({
+        id: r.table_id, tenant_id: r.tenant_id, area_id: r.t_area_id,
+        label: r.t_label, seats: r.t_seats, shape: r.t_shape,
+        pos_x: r.t_pos_x, pos_y: r.t_pos_y, status: r.t_status,
+        active: r.t_active, menu_mode: r.t_menu_mode,
+        qr_token_hash: r.t_qr_token_hash,
+        created_at: r.t_created_at, updated_at: r.t_updated_at,
+      }),
+    };
+  }
+
+  async getTableSession(tenantId: string, tableId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT id FROM orders
+       WHERE tenant_id = $1 AND table_id = $2 AND status = 'open'
+         AND parent_order_id IS NULL`, [tenantId, tableId]);
+    return rows[0]
+      ? this.sessionViewTx(this.pool, tenantId, rows[0].id) : null;
+  }
+
+  async getSessionByRootOrder(tenantId: string, rootOrderId: string) {
+    return this.sessionViewTx(this.pool, tenantId, rootOrderId);
+  }
+
+  async closeTableSession(tenantId: string, tableId: string, input: {
+    method: PaymentMethod; serviceFeePercent: number;
+  }) {
+    return this.tx(async (c) => {
+      await c.query(
+        `SELECT id FROM dining_tables
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, tableId]);
+      const root = await this.openOrderOnTableTx(c, tenantId, tableId);
+      if (!root) return null;
+      const { rows: childRows } = await c.query(
+        `SELECT * FROM orders
+         WHERE tenant_id = $1 AND parent_order_id = $2 AND status = 'open'
+         ORDER BY opened_at, id FOR UPDATE`, [tenantId, root.id]);
+      const targets = [...(childRows as Row[]).map(toOrder), root];
+      // Valida tudo antes de fechar qualquer uma (tudo ou nada).
+      const plans = [];
+      for (const order of targets) {
+        const pending = await c.query(
+          `SELECT id FROM order_items
+           WHERE tenant_id = $1 AND order_id = $2
+             AND status IN ('pending','preparing','ready')`,
+          [tenantId, order.id]);
+        if (pending.rows.length > 0)
+          throw conflict(
+            "Há itens não entregues; entregue ou cancele antes de " +
+            "fechar a mesa",
+            { orderId: order.id,
+              itemIds: pending.rows.map((r: Row) => r.id) });
+        const sums = await c.query(
+          `SELECT
+             COALESCE((SELECT sum(quantity * unit_price_cents)
+               FROM order_items WHERE tenant_id = $1 AND order_id = $2
+                 AND status <> 'cancelled'), 0)::bigint AS subtotal,
+             COALESCE((SELECT sum(amount_cents) FROM payments
+               WHERE tenant_id = $1 AND order_id = $2
+                 AND reversed_at IS NULL), 0)::bigint AS paid`,
+          [tenantId, order.id]);
+        const subtotalCents = Number(sums.rows[0].subtotal);
+        const paidCents = Number(sums.rows[0].paid);
+        const serviceFeeCents = Math.round(
+          subtotalCents * input.serviceFeePercent / 100);
+        const totalCents = subtotalCents + serviceFeeCents;
+        if (paidCents > totalCents)
+          throw conflict(
+            "Uma comanda da mesa já foi paga acima do total; confira " +
+            "antes de fechar a mesa inteira",
+            { orderId: order.id, totalCents, paidCents });
+        plans.push({ order, subtotalCents, serviceFeeCents, totalCents,
+          remainingCents: totalCents - paidCents });
+      }
+      const closed: OrderDetailView[] = [];
+      for (const plan of plans) {
+        // A raiz pode ter fechado sozinha ao fechar a última filha.
+        const current = await this.lockOrder(c, tenantId, plan.order.id);
+        if (!current || current.status !== "open") continue;
+        closed.push(await this.closeOrderTx(c, tenantId, current, {
+          discountCents: 0, discountPercent: null,
+          serviceFeePercent: input.serviceFeePercent,
+          serviceFeeCents: plan.serviceFeeCents,
+          subtotalCents: plan.subtotalCents, totalCents: plan.totalCents,
+          splitCount: current.splitCount, changeCents: 0,
+          payments: plan.remainingCents > 0
+            ? [{ method: input.method,
+                 amountCents: plan.remainingCents }]
+            : [],
+        }));
+      }
+      return { closed };
     });
   }
 
@@ -1972,7 +2261,7 @@ export class PgStore implements Store {
              ON i.tenant_id = o.tenant_id AND i.order_id = o.id
             AND i.status <> 'cancelled'
            WHERE o.tenant_id = $1 AND o.status = 'open'
-           GROUP BY o.id`, [tenantId]),
+           GROUP BY COALESCE(o.parent_order_id, o.id)`, [tenantId]),
         this.pool.query(
           `SELECT status, active FROM dining_tables WHERE tenant_id = $1`,
           [tenantId]),
@@ -2336,7 +2625,7 @@ export class PgStore implements Store {
       `INSERT INTO tenant_settings (
          tenant_id, display_name, logo_url, accent_color, default_theme,
          density, service_fee_percent, qr_message, show_service_fee,
-         suggested_tip_percent)
+         suggested_tip_percent, menu_mode)
        VALUES ($1,
          CASE WHEN $2 THEN $3 ELSE NULL END,
          CASE WHEN $4 THEN $5 ELSE NULL END,
@@ -2346,7 +2635,8 @@ export class PgStore implements Store {
          CASE WHEN $12 THEN $13 ELSE 10 END,
          CASE WHEN $14 THEN $15 ELSE NULL END,
          CASE WHEN $16 THEN $17 ELSE true END,
-         CASE WHEN $18 THEN $19 ELSE NULL END)
+         CASE WHEN $18 THEN $19::integer ELSE NULL END,
+         CASE WHEN $20 THEN $21::text ELSE 'collective' END)
        ON CONFLICT (tenant_id) DO UPDATE SET
          display_name = CASE WHEN $2 THEN $3
            ELSE tenant_settings.display_name END,
@@ -2364,8 +2654,10 @@ export class PgStore implements Store {
            ELSE tenant_settings.qr_message END,
          show_service_fee = CASE WHEN $16 THEN $17
            ELSE tenant_settings.show_service_fee END,
-         suggested_tip_percent = CASE WHEN $18 THEN $19
+         suggested_tip_percent = CASE WHEN $18 THEN $19::integer
            ELSE tenant_settings.suggested_tip_percent END,
+         menu_mode = CASE WHEN $20 THEN $21::text
+           ELSE tenant_settings.menu_mode END,
          updated_at = now()
        RETURNING *`,
       [tenantId,
@@ -2377,7 +2669,8 @@ export class PgStore implements Store {
        has(patch.serviceFeePercent), patch.serviceFeePercent ?? null,
        has(patch.qrMessage), patch.qrMessage ?? null,
        has(patch.showServiceFee), patch.showServiceFee ?? null,
-       has(patch.suggestedTipPercent), patch.suggestedTipPercent ?? null]);
+       has(patch.suggestedTipPercent), patch.suggestedTipPercent ?? null,
+       has(patch.menuMode), patch.menuMode ?? null]);
     return toTenantSettings(rows[0]);
   }
 
@@ -2995,8 +3288,10 @@ export class PgStore implements Store {
                   estimated_minutes, code, tracking_token_hash, sandbox,
                   note, received_at, accepted_at, created_at, updated_at)
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11,$12,$13,
-                       $14,$15,$16,$17,$18,$19,$20,
-                       CASE WHEN $14 = 'accepted' THEN $20 END,$20,$20)
+                       $14,$15,$16,$17,$18,$19,$20::timestamptz,
+                       CASE WHEN $14 = 'accepted'
+                         THEN $20::timestamptz END,
+                       $20::timestamptz,$20::timestamptz)
                RETURNING id`,
               [tenantId, order.id, input.channel.id, input.channel.type,
                input.externalId, customerId, input.fulfillment,

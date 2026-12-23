@@ -551,6 +551,7 @@ function ProductForm({
   const [description, setDescription] = useState(product?.description ?? "");
   const [price, setPrice] = useState(product ? centsToInput(product.priceCents) : "");
   const [station, setStation] = useState<Station>(product?.station ?? "kitchen");
+  const [imageUrl, setImageUrl] = useState(product?.imageUrl ?? "");
   const [active, setActive] = useState(product?.active ?? true);
   const [fiscal, setFiscal] = useState({
     ncm: product?.ncm ?? "",
@@ -578,6 +579,7 @@ function ProductForm({
         priceCents,
         station,
         active,
+        imageUrl: imageUrl.trim() ? imageUrl.trim() : null,
         ncm: fiscal.ncm.trim() || null,
         cfop: fiscal.cfop.trim() || null,
         csosn: fiscal.csosn.trim() || null,
@@ -630,6 +632,27 @@ function ProductForm({
             rows={2}
             placeholder="Ingredientes, tamanho, observações…"
           />
+        </label>
+        <label className="field">
+          <span>Foto no cardápio (endereço da imagem, opcional)</span>
+          <input
+            value={imageUrl}
+            onChange={(e) => setImageUrl(e.target.value)}
+            placeholder="https://…/foto.jpg"
+            inputMode="url"
+          />
+          <small>Aparece no cardápio QR. Sem foto, mostramos um placeholder bonito.</small>
+          {imageUrl.trim() && (
+            <img
+              src={imageUrl.trim()}
+              alt="Prévia da foto do produto"
+              loading="lazy"
+              decoding="async"
+              width={84}
+              height={84}
+              style={{ borderRadius: 12, objectFit: "cover" }}
+            />
+          )}
         </label>
         <label className="field">
           <span>Praça de preparo</span>

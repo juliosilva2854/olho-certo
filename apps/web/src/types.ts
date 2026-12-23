@@ -71,6 +71,8 @@ export interface Product {
   priceCents: number;
   station: Station;
   active: boolean;
+  /** Foto no cardápio QR (URL); null = placeholder. */
+  imageUrl?: string | null;
   /** Classificação fiscal do produto (fase 4, opcional). */
   ncm?: string | null;
   cfop?: string | null;
@@ -94,6 +96,15 @@ export type TableStatus =
   | "reserved"
   | "cleaning";
 
+/** Modo do cardápio digital (0011). */
+export type MenuMode = "collective" | "individual" | "both";
+export type ParticipantMode = "collective" | "individual";
+export const MENU_MODE_LABELS: Record<MenuMode, string> = {
+  collective: "Coletivo (mesa)",
+  individual: "Individual (pessoa)",
+  both: "Ambos (cliente escolhe)",
+};
+
 export interface DiningTable {
   id: string;
   areaId: string;
@@ -105,6 +116,9 @@ export interface DiningTable {
   posY: number;
   status: TableStatus;
   active: boolean;
+  /** Override do modo do cardápio nesta mesa; null = herda a casa. */
+  menuMode?: MenuMode | null;
+  hasQrToken?: boolean;
 }
 
 export const ROLE_LABELS: Record<Role, string> = {
@@ -174,6 +188,9 @@ export interface OrderSummary {
   status: OrderStatus;
   tableId: string | null;
   tableLabel: string | null;
+  /** Comanda individual: aponta p/ a raiz (sessão) da mesa. */
+  parentOrderId?: string | null;
+  participantName?: string | null;
   customerName: string | null;
   waiterId: string | null;
   openedAt: string;
@@ -194,6 +211,8 @@ export interface OrderItem {
   status: OrderItemStatus;
   createdAt: string;
   source: OrderItemSource;
+  /** Quem pediu pelo QR (nome), quando houver. */
+  authorName?: string | null;
 }
 
 export interface OrderPayment {
@@ -231,6 +250,8 @@ export interface KdsItem extends OrderItem {
   orderId: string;
   tableLabel: string | null;
   orderType: OrderType;
+  /** Pessoa que pediu (individual/coletivo com nome). */
+  participantName?: string | null;
   elapsedSeconds: number;
 }
 
@@ -268,7 +289,7 @@ export interface TableQrToken {
 
 export interface PublicMenu {
   tenant: { name: string };
-  table: { label: string };
+  table: { label: string; menuMode?: MenuMode };
   /** Customização do tenant para o cardápio QR (fase 6); pode faltar. */
   settings?: PublicMenuSettings;
   categories: { id: string; name: string; sortOrder: number }[];
@@ -280,7 +301,82 @@ export interface PublicMenu {
     priceCents: number;
     station: Station;
     active: boolean;
+    imageUrl?: string | null;
   }[];
+}
+
+/** Sessão da mesa vista pelo participante do QR (0011). */
+export interface PublicSessionItem {
+  id: string;
+  productName: string;
+  quantity: number;
+  unitPriceCents: number;
+  note: string;
+  status: OrderItemStatus;
+  authorName: string | null;
+  createdAt: string;
+}
+export interface PublicSessionOrder {
+  id: string;
+  status: OrderStatus;
+  parentOrderId: string | null;
+  participantName: string | null;
+  billRequestedAt: string | null;
+  splitCount: number;
+  items: PublicSessionItem[];
+  subtotalCents: number;
+  serviceFeePercent: number;
+  serviceFeeCents: number;
+  totalCents: number;
+  paidCents: number;
+  remainingCents: number;
+  perPersonCents: number;
+}
+export interface PublicParticipant {
+  id: string;
+  name: string | null;
+  mode: ParticipantMode;
+  orderId: string;
+  rootOrderId: string;
+  createdAt: string;
+  isMe?: boolean;
+}
+export interface PublicSession {
+  menuMode: MenuMode;
+  mode: ParticipantMode;
+  table: { label: string };
+  me: { id: string; name: string | null; mode: ParticipantMode; orderId: string };
+  participants: PublicParticipant[];
+  order: PublicSessionOrder;
+  tableOrder: PublicSessionOrder | null;
+}
+
+/** Sessão agrupada da mesa no PDV (raiz + individuais). */
+export interface TableSession {
+  root: OrderDetail;
+  participants: PublicParticipant[];
+  participantOrders: OrderDetail[];
+  openTotalCents: number;
+}
+
+export interface QrPrintEntry {
+  tableId: string;
+  label: string;
+  menuMode: MenuMode | null;
+  token: string | null;
+  path: string | null;
+  exists: boolean;
+  rotated: boolean;
+}
+export interface QrPrintResult {
+  tenant: { name: string };
+  settings: {
+    displayName: string;
+    logoUrl: string | null;
+    accentColor: AccentColor;
+    menuMode: MenuMode;
+  };
+  tables: QrPrintEntry[];
 }
 
 export const ORDER_TYPE_LABELS: Record<OrderType, string> = {
@@ -325,8 +421,12 @@ export function orderTitle(order: {
   type: OrderType;
   tableLabel: string | null;
   customerName: string | null;
+  participantName?: string | null;
 }): string {
-  if (order.type === "table") return order.tableLabel ?? "Mesa";
+  if (order.type === "table") {
+    const base = order.tableLabel ?? "Mesa";
+    return order.participantName ? `${base} · ${order.participantName}` : base;
+  }
   const base = ORDER_TYPE_LABELS[order.type];
   return order.customerName ? `${base} — ${order.customerName}` : base;
 }
@@ -851,6 +951,7 @@ export interface TenantSettings {
   qrMessage: string | null;
   showServiceFee: boolean;
   suggestedTipPercent: number;
+  menuMode: MenuMode;
 }
 
 export type TenantSettingsPatch = Partial<
@@ -870,11 +971,13 @@ export type UserPreferencesPatch = Partial<UserPreferences>;
 /** Subconjunto das settings que o cardápio público QR recebe. */
 export interface PublicMenuSettings {
   displayName: string | null;
+  logoUrl: string | null;
   accentColor: AccentColor;
   qrMessage: string | null;
   showServiceFee: boolean;
   serviceFeePercent: number;
   suggestedTipPercent: number;
+  menuMode: MenuMode;
 }
 
 // ---- Câmeras, zonas, ocupação, alertas e edge ----
@@ -1261,6 +1364,7 @@ export interface PublicDelivery {
     description: string | null;
     priceCents: number;
     active: boolean;
+    imageUrl?: string | null;
   }[];
 }
 

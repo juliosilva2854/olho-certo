@@ -30,8 +30,7 @@ import {
   formatPrice,
   formatTime,
   parsePercent,
-  parsePriceToCents,
-} from "../lib";
+  parsePriceToCents, formatPercent } from "../lib";
 import {
   addOrderItem,
   cancelFiscalDocument,
@@ -445,6 +444,9 @@ export function OrderModal({
   ).length;
   const canClose = canCloseOrder(role);
   const canCancel = canWrite(role);
+  // Cozinha acompanha a comanda, mas não lança/transfere/pede conta
+  // (a API recusa: ORDER_STAFF). Esconder em vez de deixar dar erro.
+  const canOperate = role !== "kitchen";
 
   async function run(key: string, action: () => Promise<void>) {
     setBusy(key);
@@ -744,7 +746,7 @@ export function OrderModal({
             )}
             {closedResult.serviceFeeCents > 0 && (
               <div>
-                <dt>Taxa de serviço{closedResult.serviceFeePercent ? ` (${closedResult.serviceFeePercent}%)` : ""}</dt>
+                <dt>Taxa de serviço{closedResult.serviceFeePercent ? ` (${formatPercent(closedResult.serviceFeePercent)})` : ""}</dt>
                 <dd>{formatPrice(closedResult.serviceFeeCents)}</dd>
               </div>
             )}
@@ -810,13 +812,18 @@ export function OrderModal({
                               {item.source === "qr" && (
                                 <span className="badge badge-qr">via QR</span>
                               )}
+                              {item.authorName && (
+                                <span className="badge badge-qr">
+                                  {item.authorName}
+                                </span>
+                              )}
                             </span>
                             {item.note && <span className="order-item-note">“{item.note}”</span>}
                           </div>
                           <span className="price">
                             {formatPrice(item.unitPriceCents * item.quantity)}
                           </span>
-                          {isOpen && item.status === "pending" &&
+                          {isOpen && canOperate && item.status === "pending" &&
                             (cancellingItemId === item.id ? (
                               <span className="item-actions">
                                 <button
@@ -923,8 +930,16 @@ export function OrderModal({
               </ul>
             )}
 
-            {isOpen && (
+            {isOpen && detail.parentOrderId && (
+              <p className="muted">
+                Comanda individual de {detail.participantName ?? "cliente"}:
+                feche esta comanda aqui ou a mesa inteira no PDV. Para
+                mudar de mesa, transfira a comanda principal da mesa.
+              </p>
+            )}
+            {isOpen && canOperate && (
               <div className="order-actions">
+                {!detail.parentOrderId && (
                 <div className="inline-form">
                   <label className="field field-grow">
                     <span>Transferir para</span>
@@ -955,6 +970,7 @@ export function OrderModal({
                     {busy === "transfer" ? "Transferindo…" : "Transferir"}
                   </button>
                 </div>
+                )}
                 <div className="order-actions-row">
                   <button
                     type="button"
@@ -996,6 +1012,7 @@ export function OrderModal({
                         value={cancelReason}
                         onChange={(e) => setCancelReason(e.target.value)}
                         placeholder="Ex.: cliente desistiu"
+                        maxLength={500}
                       />
                     </label>
                     <div className="modal-actions">
@@ -1023,7 +1040,14 @@ export function OrderModal({
           </section>
 
           <section className="order-column" aria-label="Lançar item e fechar">
-            {isOpen && (
+            {isOpen && !canOperate && (
+              <div className="alert alert-info">
+                Modo leitura para a cozinha: acompanhe os itens aqui e
+                avance a produção no KDS. Lançar, transferir e fechar é
+                da equipe do salão/caixa.
+              </div>
+            )}
+            {isOpen && canOperate && (
               <>
                 <h3 className="order-section-title">Lançar item</h3>
                 <label className="field">
@@ -1039,6 +1063,7 @@ export function OrderModal({
                   <button
                     type="button"
                     className={`chip chip-small${categoryFilter === "all" ? " chip-active" : ""}`}
+                    aria-pressed={categoryFilter === "all"}
                     onClick={() => setCategoryFilter("all")}
                   >
                     Todas
@@ -1048,6 +1073,7 @@ export function OrderModal({
                       key={category.id}
                       type="button"
                       className={`chip chip-small${categoryFilter === category.id ? " chip-active" : ""}`}
+                      aria-pressed={categoryFilter === category.id}
                       onClick={() => setCategoryFilter(category.id)}
                     >
                       {category.name}
@@ -1102,6 +1128,7 @@ export function OrderModal({
                       value={note}
                       onChange={(e) => setNote(e.target.value)}
                       placeholder="Ex.: sem cebola, ponto da carne…"
+                      maxLength={500}
                     />
                   </label>
                   <button
@@ -1151,6 +1178,7 @@ export function OrderModal({
                             <button
                               type="button"
                               className={discountMode === "percent" ? "segmented-active" : ""}
+                              aria-pressed={discountMode === "percent"}
                               onClick={() => setDiscountMode("percent")}
                             >
                               %
@@ -1158,6 +1186,7 @@ export function OrderModal({
                             <button
                               type="button"
                               className={discountMode === "cents" ? "segmented-active" : ""}
+                              aria-pressed={discountMode === "cents"}
                               onClick={() => setDiscountMode("cents")}
                             >
                               R$
@@ -1181,7 +1210,7 @@ export function OrderModal({
                           <small>
                             0 = sem taxa
                             {settings && settings.suggestedTipPercent > 0
-                              ? ` · gorjeta sugerida pela casa: ${String(settings.suggestedTipPercent).replace(".", ",")}%`
+                              ? ` · gorjeta sugerida pela casa: ${formatPercent(settings.suggestedTipPercent)}`
                               : ""}
                           </small>
                         </label>
@@ -1379,7 +1408,7 @@ export function OrderModal({
                                   >
                                     {busy === `simulate-pay-${activePixIntent.id}`
                                       ? "Confirmando…"
-                                      : "Simular pagamento (sandbox)"}
+                                      : "Simular pagamento (ambiente de teste)"}
                                   </button>
                                   <button
                                     type="button"
@@ -1394,7 +1423,7 @@ export function OrderModal({
                                 </div>
                                 <p className="muted small-note">
                                   “Simular pagamento” faz o papel do webhook do
-                                  PSP — só existe no sandbox.
+                                  PSP — só existe no ambiente de teste.
                                 </p>
                               </div>
                             )}
@@ -1572,7 +1601,7 @@ export function OrderModal({
                           <div><dt>Desconto</dt><dd>− {formatPrice(preview.discountCents)}</dd></div>
                         )}
                         <div>
-                          <dt>Taxa de serviço ({preview.serviceFeePercent}%)</dt>
+                          <dt>Taxa de serviço ({formatPercent(preview.serviceFeePercent)})</dt>
                           <dd>{formatPrice(preview.serviceFeeCents)}</dd>
                         </div>
                         <div className="totals-strong"><dt>Total</dt><dd>{formatPrice(preview.totalCents)}</dd></div>
@@ -1733,6 +1762,7 @@ function PixQrImage({ payload }: { payload: string }) {
       className="qr-image pix-qr-image"
       src={image}
       alt="QR code do Pix para o cliente pagar"
+      decoding="async"
       width={220}
       height={220}
     />
@@ -1940,7 +1970,7 @@ function ClosedOrderExtras({
       setPreviewJob(job);
       toast(
         "success",
-        `${PRINT_JOB_KIND_LABELS[kind]} entrou na fila de impressão (sandbox).`,
+        `${PRINT_JOB_KIND_LABELS[kind]} entrou na fila de impressão (ambiente de teste).`,
       );
       await loadJobs();
     });
@@ -2183,7 +2213,7 @@ function ClosedOrderExtras({
                         type="button"
                         className="button button-small button-ghost"
                         disabled={busy !== null}
-                        title="Simula o agente local imprimindo (sandbox)"
+                        title="Simula o agente local imprimindo (ambiente de teste)"
                         onClick={() =>
                           handleJobAction(
                             job,
@@ -2224,7 +2254,7 @@ function ClosedOrderExtras({
         >
           <div className="danfe-panel">
             <p className="muted small-note">
-              Documento simulado (sandbox), sem valor fiscal.{" "}
+              Documento simulado (ambiente de teste), sem valor fiscal.{" "}
               {danfe.doc.accessKey ? `Chave: ${danfe.doc.accessKey}` : ""}
             </p>
             {danfe.text ? (
@@ -2286,7 +2316,7 @@ function ClosedOrderExtras({
                 ? ` · destino ${previewJob.destination}`
                 : ""}
               {previewJob.status === "queued" &&
-                " · aguardando o agente local (sandbox: nada sai no papel ainda)"}
+                " · aguardando o agente local (teste: nada sai no papel ainda)"}
             </p>
             {previewJob.contentText ? (
               <pre className="mono-preview">{previewJob.contentText}</pre>
