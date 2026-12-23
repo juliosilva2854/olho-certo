@@ -1,11 +1,22 @@
-// Chamadas tipadas aos recursos das fases 2 (catálogo + salão + equipe),
+// Chamadas tipadas aos recursos das fases 2 (catálogo + salão + equipe), 5
+// (dashboard, admin da plataforma, convites, senha),
 // 3 (comandas, KDS, caixa, QR de mesa e cardápio público) e 4
 // (integrações, Pix/TEF, fiscal e impressão — modo simulado/sandbox).
 // Todas as rotas são escopadas pelo tenant: /tenants/:tid/...
 
 import { api, unwrapItem, unwrapList } from "./api";
 import type {
+  AdminOverview,
+  AdminTenant,
+  AdminTenantDetail,
+  AdminTenantPage,
   Area,
+  DashboardData,
+  DashboardRange,
+  Invite,
+  PublicInvite,
+  TenantPlan,
+  TenantStatus,
   CashCurrent,
   CashSession,
   CashSummary,
@@ -874,4 +885,299 @@ export async function reprintPrintJob(
     { method: "POST", body: {} },
   );
   return normalizePrintJob(unwrapItem<PrintJob>(data, "job"));
+}
+
+// ---- Fase 5: dashboard do estabelecimento ----
+// owner/manager qualquer range; cashier só "hoje"; waiter/kitchen 403
+// (a tela nem chama para esses papéis).
+
+export async function getDashboard(
+  tenantId: string,
+  range: DashboardRange,
+): Promise<DashboardData> {
+  // A API aceita tz opcional (padrão America/Sao_Paulo): manda o fuso do
+  // navegador para "hoje" e as horas do gráfico baterem com o relógio local.
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const params = new URLSearchParams({ range });
+  if (tz) params.set("tz", tz);
+  const data = await api<Partial<DashboardData>>(
+    `${base(tenantId)}/dashboard?${params.toString()}`,
+  );
+  const sales = data.sales ?? ({} as DashboardData["sales"]);
+  const kitchen = data.kitchen ?? ({} as DashboardData["kitchen"]);
+  const cash = data.cash ?? ({} as DashboardData["cash"]);
+  return {
+    range: data.range === "7d" || data.range === "30d" ? data.range : "hoje",
+    tz: typeof data.tz === "string" && data.tz ? data.tz : "America/Sao_Paulo",
+    period: {
+      from: data.period?.from ?? "",
+      to: data.period?.to ?? "",
+    },
+    previousPeriod: {
+      from: data.previousPeriod?.from ?? "",
+      to: data.previousPeriod?.to ?? "",
+    },
+    sales: {
+      totalCents: num(sales.totalCents),
+      previousTotalCents: num(sales.previousTotalCents),
+      changePct: numOrNull(sales.changePct),
+      ordersClosed: num(sales.ordersClosed),
+      previousOrdersClosed: num(sales.previousOrdersClosed),
+      avgTicketCents: num(sales.avgTicketCents),
+    },
+    openOrders: {
+      count: num(data.openOrders?.count),
+      totalCents: num(data.openOrders?.totalCents),
+    },
+    tables: {
+      occupied: num(data.tables?.occupied),
+      total: num(data.tables?.total),
+    },
+    paymentsByMethod: (Array.isArray(data.paymentsByMethod)
+      ? data.paymentsByMethod
+      : []
+    ).map((p) => ({
+      method: p.method ?? "other",
+      totalCents: num(p.totalCents),
+      count: num(p.count),
+    })),
+    salesSeries: (Array.isArray(data.salesSeries) ? data.salesSeries : []).map(
+      (point) => ({
+        bucket: String(point.bucket ?? ""),
+        totalCents: num(point.totalCents),
+        orders: num(point.orders),
+      }),
+    ),
+    topProducts: (Array.isArray(data.topProducts) ? data.topProducts : []).map(
+      (p) => ({
+        productId: String(p.productId ?? ""),
+        name: p.name ?? "Produto",
+        quantity: num(p.quantity),
+        revenueCents: num(p.revenueCents),
+      }),
+    ),
+    kitchen: {
+      itemsByStation: (Array.isArray(kitchen.itemsByStation)
+        ? kitchen.itemsByStation
+        : []
+      ).map((row) => ({
+        station: row.station ?? "none",
+        pending: num(row.pending),
+        preparing: num(row.preparing),
+        ready: num(row.ready),
+        delivered: num(row.delivered),
+      })),
+      avgPrepSeconds: numOrNull(kitchen.avgPrepSeconds),
+    },
+    cash: {
+      open: cash.open === true,
+      sessionId: strOrNull(cash.sessionId),
+      openedAt: strOrNull(cash.openedAt),
+      expectedCents: numOrNull(cash.expectedCents),
+    },
+  };
+}
+
+// ---- Fase 5: admin da plataforma (só platformRole "admin"; resto 404) ----
+
+function normalizeAdminTenant(raw: Partial<AdminTenant>): AdminTenant {
+  return {
+    id: String(raw.id ?? ""),
+    name: raw.name ?? "Estabelecimento",
+    status: raw.status === "suspended" ? "suspended" : "active",
+    plan: raw.plan === "basico" || raw.plan === "pro" ? raw.plan : "trial",
+    trialEndsAt: strOrNull(raw.trialEndsAt),
+    createdAt: raw.createdAt ?? "",
+    owner: raw.owner
+      ? {
+          id: String(raw.owner.id ?? ""),
+          name: raw.owner.name ?? "",
+          email: raw.owner.email ?? "",
+        }
+      : null,
+    membersCount: num(raw.membersCount),
+    tablesCount: num(raw.tablesCount),
+    lastActivityAt: strOrNull(raw.lastActivityAt),
+    sales30dCents: num(raw.sales30dCents),
+  };
+}
+
+export async function getAdminOverview(): Promise<AdminOverview> {
+  const data = await api<Partial<AdminOverview>>("/admin/overview");
+  const byPlan = data.tenants?.byPlan;
+  return {
+    tenants: {
+      total: num(data.tenants?.total),
+      active: num(data.tenants?.active),
+      suspended: num(data.tenants?.suspended),
+      byPlan: {
+        trial: num(byPlan?.trial),
+        basico: num(byPlan?.basico),
+        pro: num(byPlan?.pro),
+      },
+    },
+    users: { total: num(data.users?.total) },
+    orders: { today: num(data.orders?.today), last30d: num(data.orders?.last30d) },
+    volumeCents: {
+      today: num(data.volumeCents?.today),
+      last30d: num(data.volumeCents?.last30d),
+    },
+  };
+}
+
+export interface AdminTenantFilters {
+  search?: string;
+  status?: TenantStatus | "";
+  plan?: TenantPlan | "";
+  page?: number;
+  pageSize?: number;
+}
+
+export async function listAdminTenants(
+  filters: AdminTenantFilters,
+): Promise<AdminTenantPage> {
+  const params = new URLSearchParams();
+  if (filters.search?.trim()) params.set("search", filters.search.trim());
+  if (filters.status) params.set("status", filters.status);
+  if (filters.plan) params.set("plan", filters.plan);
+  params.set("page", String(filters.page ?? 1));
+  params.set("pageSize", String(filters.pageSize ?? 20));
+  const data = await api<Partial<AdminTenantPage>>(
+    `/admin/tenants?${params.toString()}`,
+  );
+  const items = (Array.isArray(data.items) ? data.items : []).map(
+    normalizeAdminTenant,
+  );
+  return {
+    items,
+    total: num(data.total) || items.length,
+    page: num(data.page) || filters.page || 1,
+    pageSize: num(data.pageSize) || filters.pageSize || 20,
+  };
+}
+
+export async function getAdminTenant(id: string): Promise<AdminTenantDetail> {
+  const data = await api<unknown>(`/admin/tenants/${encodeURIComponent(id)}`);
+  const raw = unwrapItem<Partial<AdminTenantDetail>>(data, "tenant");
+  return {
+    ...normalizeAdminTenant(raw),
+    members: (Array.isArray(raw.members) ? raw.members : []).map((m) => ({
+      userId: String(m.userId ?? ""),
+      name: m.name ?? "",
+      email: m.email ?? "",
+      role: m.role ?? "waiter",
+    })),
+  };
+}
+
+export interface AdminTenantPatch {
+  status?: TenantStatus;
+  plan?: TenantPlan;
+  trialEndsAt?: string | null;
+}
+
+export async function patchAdminTenant(
+  id: string,
+  patch: AdminTenantPatch,
+): Promise<AdminTenant> {
+  const data = await api<unknown>(`/admin/tenants/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: patch,
+  });
+  return normalizeAdminTenant(unwrapItem<Partial<AdminTenant>>(data, "tenant"));
+}
+
+// ---- Fase 5: convites por link ----
+
+function normalizeInvite(raw: Partial<Invite>): Invite {
+  return {
+    id: String(raw.id ?? ""),
+    email: raw.email ?? "",
+    role: raw.role ?? "waiter",
+    expiresAt: raw.expiresAt ?? "",
+    createdAt: raw.createdAt ?? "",
+  };
+}
+
+/** Cria o convite; o token só aparece aqui (o link é montado na tela). */
+export async function createInvite(
+  tenantId: string,
+  email: string,
+  role: Role,
+): Promise<{ invite: Invite; token: string }> {
+  const data = await api<{ invite: Partial<Invite>; token: string }>(
+    `${base(tenantId)}/invites`,
+    { method: "POST", body: { email, role } },
+  );
+  return { invite: normalizeInvite(data.invite ?? {}), token: data.token ?? "" };
+}
+
+export async function listInvites(tenantId: string): Promise<Invite[]> {
+  const data = await api<unknown>(`${base(tenantId)}/invites`);
+  return unwrapList<Partial<Invite>>(data, "invites")
+    .map(normalizeInvite)
+    .sort((a, b) => a.expiresAt.localeCompare(b.expiresAt));
+}
+
+export async function revokeInvite(
+  tenantId: string,
+  inviteId: string,
+): Promise<void> {
+  await api(`${base(tenantId)}/invites/${encodeURIComponent(inviteId)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function getPublicInvite(token: string): Promise<PublicInvite> {
+  const data = await api<Partial<PublicInvite>>(
+    `/public/invites/${encodeURIComponent(token)}`,
+    { auth: false },
+  );
+  return {
+    tenantName: data.tenantName ?? "Estabelecimento",
+    email: data.email ?? "",
+    role: data.role ?? "waiter",
+    expiresAt: data.expiresAt ?? "",
+  };
+}
+
+/**
+ * Aceita o convite (autenticado, mesmo e-mail). A resposta pode trazer o
+ * tenant criado na membership; normalizamos o id quando vier.
+ */
+export async function acceptInvite(
+  token: string,
+): Promise<{ tenantId: string | null }> {
+  const data = await api<{
+    tenantId?: string;
+    tenant?: { id?: string };
+    membership?: { tenantId?: string };
+  }>(`/public/invites/${encodeURIComponent(token)}/accept`, {
+    method: "POST",
+    body: {},
+  });
+  return {
+    tenantId:
+      strOrNull(data?.tenantId) ??
+      strOrNull(data?.tenant?.id) ??
+      strOrNull(data?.membership?.tenantId),
+  };
+}
+
+// ---- Fase 5: esqueci / redefinir senha ----
+
+/** Sempre { ok: true } — a tela mostra mensagem genérica de propósito. */
+export async function forgotPassword(email: string): Promise<void> {
+  await api("/auth/forgot", { method: "POST", body: { email }, auth: false });
+}
+
+export async function resetPassword(
+  token: string,
+  newPassword: string,
+): Promise<void> {
+  await api("/auth/reset", {
+    method: "POST",
+    body: { token, newPassword },
+    auth: false,
+  });
 }

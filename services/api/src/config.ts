@@ -6,6 +6,11 @@ export interface ServerConfig {
   allowMemoryStore: boolean;
   corsOrigins: string[];
   pixWebhookSecret?: string;
+  /** E-mails promovidos a admin da plataforma (fase 5). */
+  platformAdminEmails: string[];
+  /** Base do web p/ links de e-mail (recuperação de senha). */
+  appBaseUrl?: string;
+  nodeEnv?: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
@@ -25,5 +30,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     // Segredo HMAC do webhook Pix; sem ele, só o provedor simulado
     // aceita webhook (com o segredo sandbox documentado).
     pixWebhookSecret: env.PIX_WEBHOOK_SECRET || undefined,
+    // Bootstrap do admin da plataforma: lista separada por vírgula,
+    // case-insensitive, aplicada no cadastro e no login (promove
+    // platform_role='admin'). Não há endpoint público p/ virar admin;
+    // tirar o e-mail da lista NÃO rebaixa quem já foi promovido.
+    platformAdminEmails: (env.PLATFORM_ADMIN_EMAILS ?? "")
+      .split(",").map((e) => e.trim().toLowerCase()).filter(Boolean),
+    appBaseUrl: env.APP_BASE_URL || undefined,
+    nodeEnv: env.NODE_ENV,
   };
 }

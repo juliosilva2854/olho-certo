@@ -24,6 +24,9 @@ const app = buildApp(store, {
   jwtSecret: config.jwtSecret,
   corsOrigins: config.corsOrigins,
   pixWebhookSecret: config.pixWebhookSecret,
+  platformAdminEmails: config.platformAdminEmails,
+  appBaseUrl: config.appBaseUrl,
+  nodeEnv: config.nodeEnv,
 });
 await app.listen({ port: config.port, host: config.host });
 console.log(`Olho Certo API ouvindo em http://${config.host}:${config.port}`);

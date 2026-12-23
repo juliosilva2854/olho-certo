@@ -10,6 +10,8 @@ import {
   verifyEventTicket, verifyPassword,
 } from "./security.js";
 import { EventBus } from "./events.js";
+import { isValidTimeZone } from "./analytics.js";
+import { LogEmailAdapter, type EmailAdapter } from "./email.js";
 import {
   SANDBOX_WEBHOOK_SECRET, SimulatedFiscalProvider, SimulatedPixProvider,
   SimulatedTefProvider, buildDanfeHtml, buildDanfeText,
@@ -18,10 +20,12 @@ import {
   verifyWebhookSignature, type FiscalConfigLike, type PrintWidth,
 } from "./integrations.js";
 import {
-  FISCAL_DOCUMENT_TYPES, INTEGRATION_TYPES, ITEM_STATUSES, ORDER_STATUSES,
-  ORDER_TYPES, PAYMENT_METHODS, PRINT_JOB_KINDS, PRINT_JOB_STATUSES,
-  ROLES, STATIONS, TABLE_SHAPES, TABLE_STATUSES,
-  type Area, type CashMovement, type CashSession, type Category,
+  DASHBOARD_RANGES, FISCAL_DOCUMENT_TYPES, INTEGRATION_TYPES, ITEM_STATUSES,
+  ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, PRINT_JOB_KINDS,
+  PRINT_JOB_STATUSES, ROLES, STATIONS, TABLE_SHAPES,
+  TABLE_STATUSES, TENANT_PLANS, TENANT_STATUSES,
+  type AdminTenantPatch, type Area, type CashMovement, type CashSession,
+  type Category, type DashboardRange, type MemberInvite,
   type DiningTable, type FiscalDocument, type FiscalDocumentType,
   type IntegrationType, type ItemStatus, type OrderDetailView,
   type OrderItem, type OrderType, type OrderView, type Payment,
@@ -38,6 +42,18 @@ export interface AppConfig {
   corsOrigins?: string[];         // padrão ["http://localhost:5173"]
   /** Segredo HMAC do webhook Pix (env PIX_WEBHOOK_SECRET no server). */
   pixWebhookSecret?: string;
+  /**
+   * Bootstrap do admin da plataforma (env PLATFORM_ADMIN_EMAILS):
+   * e-mails promovidos a platform_role='admin' no cadastro e no
+   * login. Case-insensitive. Sem endpoint público de promoção.
+   */
+  platformAdminEmails?: string[];
+  /** Adaptador de e-mail; padrão: log/dev (ver src/email.ts). */
+  emailAdapter?: EmailAdapter;
+  /** Base do web p/ link de recuperação (env APP_BASE_URL). */
+  appBaseUrl?: string;
+  /** NODE_ENV; 'production' nunca loga link de recuperação. */
+  nodeEnv?: string;
 }
 
 const emailSchema = z.string().trim().toLowerCase().email().max(254);
@@ -318,6 +334,35 @@ const patchPrintJobSchema = z.object({
   status: z.enum(["printed", "failed"]),
 });
 
+// ---- Plataforma/dashboard/admin/convites/reset (fase 5) ----
+const dashboardQuerySchema = z.object({
+  range: z.enum(DASHBOARD_RANGES as [DashboardRange, ...DashboardRange[]])
+    .optional(),
+  tz: z.string().trim().min(1).max(64)
+    .refine(isValidTimeZone, "Fuso horário inválido").optional(),
+});
+const createInviteSchema = z.object({ email: emailSchema, role: roleSchema });
+const adminTenantsQuerySchema = z.object({
+  search: z.string().trim().max(200).optional(),
+  status: z.enum(TENANT_STATUSES as ["active", "suspended"]).optional(),
+  plan: z.enum(TENANT_PLANS as ["trial", "basico", "pro"]).optional(),
+  page: z.coerce.number().int().min(1).max(100_000).optional(),
+  pageSize: z.coerce.number().int().min(1).max(100).optional(),
+});
+const patchAdminTenantSchema = nonEmptyPatch({
+  status: z.enum(TENANT_STATUSES as ["active", "suspended"]).optional(),
+  plan: z.enum(TENANT_PLANS as ["trial", "basico", "pro"]).optional(),
+  trialEndsAt: z.string().trim()
+    .refine((v) => !Number.isNaN(Date.parse(v)), "Data inválida")
+    .transform((v) => new Date(v))
+    .nullable().optional(),
+});
+const forgotPasswordSchema = z.object({ email: emailSchema });
+const resetPasswordSchema = z.object({
+  token: z.string().trim().min(10).max(200),
+  newPassword: passwordSchema,
+});
+
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
 const publicOrderItem = (i: OrderItem) => ({
@@ -430,9 +475,19 @@ function slugify(name: string): string {
   return `${base}-${randomBytes(3).toString("hex")}`;
 }
 
-const publicUser = (u: User) => ({ id: u.id, email: u.email, name: u.name });
+const publicUser = (u: User) => ({
+  id: u.id, email: u.email, name: u.name, platformRole: u.platformRole,
+});
 const publicTenant = (t: Tenant, role?: Role) => ({
-  id: t.id, name: t.name, slug: t.slug, ...(role ? { role } : {}),
+  id: t.id, name: t.name, slug: t.slug,
+  status: t.status, plan: t.plan, trialEndsAt: iso(t.trialEndsAt),
+  ...(role ? { role } : {}),
+});
+/** Convite sem token/hash: o token em claro só vai na criação. */
+const publicInvite = (i: MemberInvite) => ({
+  id: i.id, email: i.email, role: i.role,
+  expiresAt: i.expiresAt.toISOString(),
+  createdAt: i.createdAt.toISOString(), createdBy: i.createdBy,
 });
 const publicCategory = (c: Category) => ({
   id: c.id, name: c.name, sortOrder: c.sortOrder, active: c.active,
@@ -458,6 +513,13 @@ const publicTable = (t: DiningTable) => ({
 });
 
 export function buildApp(store: Store, config: AppConfig): FastifyInstance {
+  const platformAdminEmails = new Set(
+    (config.platformAdminEmails ?? [])
+      .map((e) => e.trim().toLowerCase()).filter(Boolean));
+  const emailAdapter = config.emailAdapter ?? new LogEmailAdapter({
+    production: (config.nodeEnv ?? process.env.NODE_ENV) === "production",
+    appBaseUrl: config.appBaseUrl,
+  });
   const accessTtl = config.accessTokenTtlSeconds ?? 15 * 60;
   const refreshTtlMs = (config.refreshTokenTtlDays ?? 30) * 24 * 3600 * 1000;
   const app = Fastify({ logger: false });
@@ -556,7 +618,42 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (!uuidSchema.safeParse(tenantId).success) throw notFound();
     const membership = await store.getMembership(tenantId, user.id);
     if (!membership) throw notFound("Estabelecimento não encontrado");
-    return { user, membership };
+    const tenant = await store.getTenant(tenantId);
+    if (!tenant) throw notFound("Estabelecimento não encontrado");
+    // Tenant suspenso (fase 5): bloqueia TODAS as rotas
+    // /tenants/:id/* p/ membros (inclusive leitura), com código
+    // próprio p/ o web mostrar a tela de suspensão. Não-membro
+    // continua 404 (não vaza existência nem suspensão). GET /me,
+    // login e /admin/* seguem funcionando; dados preservados.
+    if (tenant.status === "suspended")
+      throw new ApiError(403, "TENANT_SUSPENDED",
+        "Estabelecimento suspenso; fale com o suporte da plataforma");
+    return { user, membership, tenant };
+  }
+
+  /**
+   * Admin da plataforma (platform_role='admin'). Qualquer outro
+   * usuário autenticado — inclusive owner de tenant — recebe 404
+   * (a área /admin não vaza existência). Sem token: 401.
+   */
+  async function requirePlatformAdmin(req: FastifyRequest) {
+    const user = await requireUser(req);
+    if (user.platformRole !== "admin") throw notFound();
+    return user;
+  }
+
+  /**
+   * Bootstrap PLATFORM_ADMIN_EMAILS: promove no cadastro e no login.
+   * Só promove (tirar da lista não rebaixa); nenhum endpoint público.
+   */
+  async function maybePromotePlatformAdmin(user: User): Promise<User> {
+    if (user.platformRole === "admin" ||
+        !platformAdminEmails.has(user.email.toLowerCase()))
+      return user;
+    const updated = await store.setPlatformRole(user.id, "admin");
+    await store.audit(null, user.id, "platform.admin_promote",
+      { email: user.email });
+    return updated ?? { ...user, platformRole: "admin" as const };
   }
 
   /** Escrita em catálogo/salão: só owner/manager (leitura é de qualquer membro). */
@@ -582,6 +679,22 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         "Muitas tentativas de login; tente novamente em alguns minutos");
   }
 
+  // Rate-limit genérico em memória (forgot/reset; mesmo espírito do
+  // login e dos endpoints públicos do QR).
+  const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+  function checkRate(key: string, limit: number, windowMs: number) {
+    const now = Date.now();
+    const entry = rateBuckets.get(key);
+    if (!entry || entry.resetAt <= now) {
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+      return;
+    }
+    entry.count += 1;
+    if (entry.count > limit)
+      throw new ApiError(429, "rate_limited",
+        "Muitas requisições; tente novamente em alguns instantes");
+  }
+
   app.get("/health", async (_req, reply) => {
     const db = await store.ping();
     return reply.status(db ? 200 : 503).send({
@@ -591,13 +704,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
 
   app.post("/auth/register", async (req, reply) => {
     const body = registerSchema.parse(req.body);
-    const { user, tenant, membership } = await store.createAccount({
+    const created = await store.createAccount({
       tenantName: body.tenantName,
       tenantSlug: body.tenantSlug ?? slugify(body.tenantName),
       email: body.email,
       name: body.name,
       passwordHash: await hashPassword(body.password),
     });
+    const { tenant, membership } = created;
+    const user = await maybePromotePlatformAdmin(created.user);
     await store.audit(tenant.id, user.id, "auth.register");
     const tokens = await issueTokens(user.id);
     return reply.status(201).send({
@@ -610,10 +725,11 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   app.post("/auth/login", async (req) => {
     const body = loginSchema.parse(req.body);
     checkLoginRate(`${req.ip}:${body.email}`);
-    const user = await store.findUserByEmail(body.email);
+    const found = await store.findUserByEmail(body.email);
     // Erro genérico: não revela se o e-mail existe.
-    if (!user || !(await verifyPassword(body.password, user.passwordHash)))
+    if (!found || !(await verifyPassword(body.password, found.passwordHash)))
       throw unauthorized("E-mail ou senha inválidos");
+    const user = await maybePromotePlatformAdmin(found);
     await store.audit(null, user.id, "auth.login");
     const tenants = await store.listTenantsForUser(user.id);
     return {
@@ -1576,6 +1692,10 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       const membership = await store.getMembership(
         req.params.tenantId, claims.userId);
       if (!membership) throw notFound("Estabelecimento não encontrado");
+      const sseTenant = await store.getTenant(req.params.tenantId);
+      if (sseTenant?.status === "suspended")
+        throw new ApiError(403, "TENANT_SUSPENDED",
+          "Estabelecimento suspenso; fale com o suporte da plataforma");
 
       reply.hijack();
       const headers: Record<string, string> = {
@@ -2214,6 +2334,241 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       return reply.status(201).send({ job: publicPrintJob(job) });
     },
   );
+
+  // ---- Dashboard (fase 5) ----
+  // owner/manager: qualquer range. cashier: só 'hoje' (visão do dia
+  // p/ conferir o caixa). waiter/kitchen: 403. Não-membro: 404;
+  // tenant suspenso: 403 TENANT_SUSPENDED (requireMembership).
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/dashboard", async (req) => {
+      const { membership } = await requireMembership(
+        req, req.params.tenantId);
+      const query = dashboardQuerySchema.parse(req.query);
+      const range = query.range ?? "hoje";
+      const tz = query.tz ?? "America/Sao_Paulo";
+      if (membership.role === "waiter" || membership.role === "kitchen")
+        throw forbidden("Seu papel não permite ver o dashboard");
+      if (membership.role === "cashier" && range !== "hoje")
+        throw forbidden(
+          "Caixa só pode ver o dashboard de hoje (range=hoje)");
+      return store.getDashboard(
+        req.params.tenantId, range, tz, new Date());
+    },
+  );
+
+  // ---- Convites de membro por link (fase 5) ----
+  // owner/manager convida; só owner convida/revoga convite de owner.
+  // Token em claro só na resposta da criação (hash no banco, 7 dias);
+  // quem convida compartilha o link. Novo convite p/ o mesmo e-mail
+  // revoga o pendente anterior. E-mail de quem já é membro: 409.
+  const INVITE_TTL_MS = 7 * 24 * 3600 * 1000;
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/invites", async (req, reply) => {
+      const { user, membership } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = createInviteSchema.parse(req.body);
+      if (body.role === "owner" && membership.role !== "owner")
+        throw forbidden("Só owner pode convidar um owner");
+      const existing = await store.findUserByEmail(body.email);
+      if (existing &&
+          await store.getMembership(req.params.tenantId, existing.id))
+        throw conflict("Esta pessoa já é membro deste estabelecimento");
+      const token = newOpaqueToken(32);
+      const invite = await store.createMemberInvite(req.params.tenantId, {
+        email: body.email, role: body.role,
+        tokenHash: hashOpaqueToken(token),
+        expiresAt: new Date(Date.now() + INVITE_TTL_MS),
+        createdBy: user.id,
+      });
+      await store.audit(req.params.tenantId, user.id, "member.invite_create",
+        { inviteId: invite.id, email: invite.email, role: invite.role });
+      return reply.status(201).send({ invite: publicInvite(invite), token });
+    },
+  );
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/invites", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const invites = await store.listPendingMemberInvites(
+        req.params.tenantId);
+      return { invites: invites.map(publicInvite) };
+    },
+  );
+
+  app.delete<{ Params: { tenantId: string; inviteId: string } }>(
+    "/tenants/:tenantId/invites/:inviteId", async (req, reply) => {
+      const { user, membership } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.inviteId, "Convite não encontrado");
+      const invite = await store.getMemberInvite(
+        req.params.tenantId, req.params.inviteId);
+      if (!invite) throw notFound("Convite não encontrado");
+      if (invite.role === "owner" && membership.role !== "owner")
+        throw forbidden("Só owner pode revogar convite de owner");
+      const revoked = await store.revokeMemberInvite(
+        req.params.tenantId, req.params.inviteId);
+      if (!revoked) throw notFound("Convite não encontrado");
+      await store.audit(req.params.tenantId, user.id, "member.invite_revoke",
+        { inviteId: invite.id, email: invite.email, role: invite.role });
+      return reply.status(204).send();
+    },
+  );
+
+  // Público: validar o link antes do aceite. Inválido, expirado,
+  // revogado ou já usado = 404 genérico (não vaza o motivo).
+  // Rate-limit por IP+token, mesmo padrão do QR público.
+  async function resolveInvite(token: string) {
+    if (token.length < 10 || token.length > 200) throw notFound();
+    const found = await store.findMemberInviteByTokenHash(
+      hashOpaqueToken(token));
+    if (!found) throw notFound();
+    const { invite, tenant } = found;
+    if (invite.usedAt || invite.revokedAt ||
+        invite.expiresAt.getTime() <= Date.now())
+      throw notFound();
+    return { invite, tenant };
+  }
+
+  app.get<{ Params: { token: string } }>(
+    "/public/invites/:token", async (req) => {
+      checkPublicRate(req, req.params.token);
+      const { invite, tenant } = await resolveInvite(req.params.token);
+      return {
+        tenantName: tenant.name, email: invite.email, role: invite.role,
+        expiresAt: invite.expiresAt.toISOString(),
+      };
+    },
+  );
+
+  app.post<{ Params: { token: string } }>(
+    "/public/invites/:token/accept", async (req, reply) => {
+      checkPublicRate(req, req.params.token);
+      const user = await requireUser(req);
+      const { invite, tenant } = await resolveInvite(req.params.token);
+      if (user.email.toLowerCase() !== invite.email.toLowerCase())
+        throw forbidden(
+          "Este convite é para outro e-mail; entre com a conta convidada");
+      // 409 se já membro (store); null = convite deixou de valer.
+      const accepted = await store.acceptMemberInvite(invite.id, user.id);
+      if (!accepted) throw notFound();
+      await store.audit(tenant.id, user.id, "member.invite_accept",
+        { inviteId: invite.id, role: invite.role });
+      return reply.status(201).send({
+        ok: true,
+        tenant: publicTenant(tenant, accepted.membership.role),
+        role: accepted.membership.role,
+      });
+    },
+  );
+
+  // ---- Admin da plataforma (fase 5) ----
+  // Só platform_role='admin' (bootstrap PLATFORM_ADMIN_EMAILS);
+  // qualquer outro autenticado recebe 404. today/last30d em
+  // America/Sao_Paulo. PATCH audita cada campo alterado.
+  app.get("/admin/overview", async (req) => {
+    await requirePlatformAdmin(req);
+    return store.adminOverview(new Date());
+  });
+
+  app.get("/admin/tenants", async (req) => {
+    await requirePlatformAdmin(req);
+    const query = adminTenantsQuerySchema.parse(req.query);
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 20;
+    const { items, total } = await store.listAdminTenants({
+      search: query.search || undefined,
+      status: query.status, plan: query.plan, page, pageSize,
+    }, new Date());
+    return { items, total, page, pageSize };
+  });
+
+  app.get<{ Params: { id: string } }>("/admin/tenants/:id", async (req) => {
+    await requirePlatformAdmin(req);
+    if (!uuidSchema.safeParse(req.params.id).success) throw notFound();
+    const tenant = await store.getAdminTenant(req.params.id, new Date());
+    if (!tenant) throw notFound();
+    return { tenant };
+  });
+
+  app.patch<{ Params: { id: string } }>(
+    "/admin/tenants/:id", async (req) => {
+      const admin = await requirePlatformAdmin(req);
+      if (!uuidSchema.safeParse(req.params.id).success) throw notFound();
+      const body = patchAdminTenantSchema.parse(req.body ?? {});
+      const beforeTenant = await store.getTenant(req.params.id);
+      if (!beforeTenant) throw notFound();
+      // Snapshot dos valores: o store pode devolver referência viva.
+      const before = {
+        status: beforeTenant.status, plan: beforeTenant.plan,
+        trialEndsAt: beforeTenant.trialEndsAt,
+      };
+      const patch: AdminTenantPatch = {
+        status: body.status, plan: body.plan,
+        trialEndsAt: body.trialEndsAt,
+      };
+      const updated = await store.updateTenantAdmin(req.params.id, patch);
+      if (!updated) throw notFound();
+      // Auditoria de cada mudança (campo, de, para).
+      const changes: Array<[string, unknown, unknown]> = [
+        ["status", before.status, updated.status],
+        ["plan", before.plan, updated.plan],
+        ["trialEndsAt", iso(before.trialEndsAt), iso(updated.trialEndsAt)],
+      ];
+      for (const [field, from, to] of changes) {
+        if (from !== to)
+          await store.audit(req.params.id, admin.id, "admin.tenant_update",
+            { field, from, to });
+      }
+      const detail = await store.getAdminTenant(req.params.id, new Date());
+      return { tenant: detail };
+    },
+  );
+
+  // ---- Recuperação de senha (fase 5) ----
+  // forgot é sempre 200 {ok:true} (não revela se o e-mail existe).
+  // Se existir, cria token (hash, 1h, só o mais novo vale) e "envia"
+  // pelo EmailAdapter (log/dev fora de produção; em produção sem
+  // provedor, só aviso sem link — ver src/email.ts).
+  const RESET_TTL_MS = 3600 * 1000;
+
+  app.post("/auth/forgot", async (req) => {
+    const body = forgotPasswordSchema.parse(req.body);
+    checkRate(`forgot:${req.ip}:${body.email}`, 10, 15 * 60 * 1000);
+    const user = await store.findUserByEmail(body.email);
+    if (user) {
+      const token = newOpaqueToken(32);
+      const expiresAt = new Date(Date.now() + RESET_TTL_MS);
+      await store.createPasswordReset(
+        user.id, hashOpaqueToken(token), expiresAt);
+      await store.audit(null, user.id, "auth.password_reset_requested");
+      await emailAdapter.sendPasswordReset({
+        to: user.email, name: user.name, token, expiresAt,
+      });
+    }
+    return { ok: true };
+  });
+
+  app.post("/auth/reset", async (req) => {
+    const body = resetPasswordSchema.parse(req.body);
+    checkRate(
+      `reset:${req.ip}:${hashOpaqueToken(body.token)}`,
+      10, 15 * 60 * 1000);
+    const invalid = () => new ApiError(400, "invalid_token",
+      "Token inválido ou expirado; peça um novo link de recuperação");
+    const reset = await store.findPasswordResetByTokenHash(
+      hashOpaqueToken(body.token));
+    if (!reset || reset.usedAt ||
+        reset.expiresAt.getTime() <= Date.now())
+      throw invalid();
+    // Consome atômicamente: troca a senha e revoga TODOS os refresh
+    // tokens. Access token já emitido vale até expirar (≤15 min).
+    const consumed = await store.consumePasswordReset(
+      reset.id, await hashPassword(body.newPassword));
+    if (!consumed) throw invalid();
+    await store.audit(null, reset.userId, "auth.password_reset");
+    return { ok: true };
+  });
 
   return app;
 }

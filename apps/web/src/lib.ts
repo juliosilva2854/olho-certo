@@ -88,3 +88,51 @@ export function formatDateTime(iso: string | null | undefined): string {
   const day = date.toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" });
   return `${day} ${formatTime(iso)}`;
 }
+
+/** ISO -> "22/12/2026". */
+export function formatDate(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return "—";
+  return date.toLocaleDateString("pt-BR", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+  });
+}
+
+/** 12.34 -> "+12,3%", -5 -> "−5,0%", 0 -> "0,0%". */
+export function formatChangePct(pct: number): string {
+  const formatted = Math.abs(pct).toLocaleString("pt-BR", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  });
+  if (pct > 0) return `+${formatted}%`;
+  if (pct < 0) return `−${formatted}%`;
+  return "0,0%";
+}
+
+/**
+ * Copia texto para a área de transferência. Clipboard API exige contexto
+ * seguro; em http fora de localhost cai para o textarea temporário.
+ */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    try {
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      textarea.style.position = "fixed";
+      textarea.style.opacity = "0";
+      document.body.appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand("copy");
+      textarea.remove();
+      return ok;
+    } catch {
+      return false;
+    }
+  }
+}

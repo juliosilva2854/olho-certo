@@ -5,12 +5,18 @@ import {
   CATEGORY_HAS_PRODUCTS_MSG, DUPLICATE_AREA_MSG, DUPLICATE_CATEGORY_MSG,
   DUPLICATE_TABLE_MSG, OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG,
 } from "./store.js";
+import {
+  adminWindows, computeAdminOverview, computeDashboard, dashboardPeriod,
+  toAdminTenantSummary, type AdminTenantRaw,
+} from "./analytics.js";
 import type {
-  Area, AreaInput, AreaPatch, CashMovement, CashMovementKind, CashSession,
+  AdminTenantFilters, AdminTenantPatch, Area, AreaInput, AreaPatch,
+  CashMovement, CashMovementKind, CashSession, DashboardRange,
   CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
   FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
-  IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberView,
-  Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
+  IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberInvite,
+  MemberView, Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
+  PasswordReset, PlatformRole,
   OrderStatus, OrderType, OrderView, Payment, PaymentInput,
   PaymentIntent, PaymentIntentInput, PaymentMethod, PrintJob,
   PrintJobInput, PrintJobStatus, Product, ProductFilters, ProductInput,
@@ -21,10 +27,24 @@ import type {
 type Row = Record<string, any>;
 const toUser = (r: Row): User => ({
   id: r.id, email: r.email, name: r.name,
-  passwordHash: r.password_hash, createdAt: r.created_at,
+  passwordHash: r.password_hash,
+  platformRole: r.platform_role ?? "none", createdAt: r.created_at,
 });
 const toTenant = (r: Row): Tenant => ({
-  id: r.id, name: r.name, slug: r.slug, createdAt: r.created_at,
+  id: r.id, name: r.name, slug: r.slug,
+  status: r.status ?? "active", plan: r.plan ?? "trial",
+  trialEndsAt: r.trial_ends_at ?? null,
+  createdAt: r.created_at, updatedAt: r.updated_at ?? r.created_at,
+});
+const toMemberInvite = (r: Row): MemberInvite => ({
+  id: r.id, tenantId: r.tenant_id, email: r.email, role: r.role,
+  tokenHash: r.token_hash, expiresAt: r.expires_at,
+  usedAt: r.used_at, revokedAt: r.revoked_at,
+  createdBy: r.created_by, createdAt: r.created_at,
+});
+const toPasswordReset = (r: Row): PasswordReset => ({
+  id: r.id, userId: r.user_id, tokenHash: r.token_hash,
+  expiresAt: r.expires_at, usedAt: r.used_at, createdAt: r.created_at,
 });
 const toMembership = (r: Row): Membership => ({
   tenantId: r.tenant_id, userId: r.user_id, role: r.role,
@@ -1184,14 +1204,21 @@ export class PgStore implements Store {
   async findTableByQrTokenHash(hash: string) {
     const { rows } = await this.pool.query(
       `SELECT t.*, tn.name AS tenant_name, tn.slug AS tenant_slug,
-              tn.created_at AS tenant_created_at
+              tn.status AS tenant_status, tn.plan AS tenant_plan,
+              tn.trial_ends_at AS tenant_trial_ends_at,
+              tn.created_at AS tenant_created_at,
+              tn.updated_at AS tenant_updated_at
        FROM dining_tables t JOIN tenants tn ON tn.id = t.tenant_id
        WHERE t.qr_token_hash = $1 AND t.active`, [hash]);
     if (!rows[0]) return null;
     return {
       tenant: {
         id: rows[0].tenant_id, name: rows[0].tenant_name,
-        slug: rows[0].tenant_slug, createdAt: rows[0].tenant_created_at,
+        slug: rows[0].tenant_slug, status: rows[0].tenant_status,
+        plan: rows[0].tenant_plan,
+        trialEndsAt: rows[0].tenant_trial_ends_at,
+        createdAt: rows[0].tenant_created_at,
+        updatedAt: rows[0].tenant_updated_at,
       },
       table: toTable(rows[0]),
     };
@@ -1527,6 +1554,383 @@ export class PgStore implements Store {
        WHERE tenant_id = $1 AND id = $2 RETURNING *`,
       [tenantId, id, status]);
     return rows[0] ? toPrintJob(rows[0]) : null;
+  }
+
+  // ---- Plataforma/dashboard/admin/convites/reset (fase 5) ----
+  // Mesma agregação do MemoryStore (src/analytics.ts): aqui só as
+  // consultas das linhas cruas do período, sempre tenant-scoped.
+
+  async setPlatformRole(userId: string, role: PlatformRole) {
+    const { rows } = await this.pool.query(
+      `UPDATE users SET platform_role = $2, updated_at = now()
+       WHERE id = $1 RETURNING *`, [userId, role]);
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
+  async getDashboard(
+    tenantId: string, range: DashboardRange, tz: string, now: Date,
+  ) {
+    const period = dashboardPeriod(range, tz, now);
+    const [closed, payments, closedItems, openItems, prep, open, tables] =
+      await Promise.all([
+        this.pool.query(
+          `SELECT id, total_cents, change_cents, closed_at FROM orders
+           WHERE tenant_id = $1 AND status = 'closed'
+             AND closed_at >= $2 AND closed_at < $3`,
+          [tenantId, period.previousFrom, period.to]),
+        this.pool.query(
+          `SELECT p.order_id, p.method, p.amount_cents FROM payments p
+           JOIN orders o ON o.tenant_id = p.tenant_id AND o.id = p.order_id
+           WHERE p.tenant_id = $1 AND o.status = 'closed'
+             AND o.closed_at >= $2 AND o.closed_at < $3
+             AND p.reversed_at IS NULL`,
+          [tenantId, period.from, period.to]),
+        this.pool.query(
+          `SELECT i.product_id, i.product_name, i.quantity,
+                  i.unit_price_cents
+           FROM order_items i
+           JOIN orders o ON o.tenant_id = i.tenant_id AND o.id = i.order_id
+           WHERE i.tenant_id = $1 AND o.status = 'closed'
+             AND o.closed_at >= $2 AND o.closed_at < $3
+             AND i.status <> 'cancelled'`,
+          [tenantId, period.from, period.to]),
+        this.pool.query(
+          `SELECT i.station, i.status FROM order_items i
+           JOIN orders o ON o.tenant_id = i.tenant_id AND o.id = i.order_id
+           WHERE i.tenant_id = $1 AND o.status = 'open'
+             AND i.status <> 'cancelled'`, [tenantId]),
+        this.pool.query(
+          `SELECT started_at, ready_at FROM order_items
+           WHERE tenant_id = $1 AND ready_at >= $2 AND ready_at < $3`,
+          [tenantId, period.from, period.to]),
+        this.pool.query(
+          `SELECT COALESCE(sum(i.quantity * i.unit_price_cents), 0)::int
+                    AS total_cents
+           FROM orders o
+           LEFT JOIN order_items i
+             ON i.tenant_id = o.tenant_id AND i.order_id = o.id
+            AND i.status <> 'cancelled'
+           WHERE o.tenant_id = $1 AND o.status = 'open'
+           GROUP BY o.id`, [tenantId]),
+        this.pool.query(
+          `SELECT status, active FROM dining_tables WHERE tenant_id = $1`,
+          [tenantId]),
+      ]);
+    const session = await this.getCurrentCashSession(tenantId);
+    const cash = session
+      ? {
+          open: true, sessionId: session.id,
+          openedAt: session.openedAt.toISOString(),
+          expectedCents: (await this.cashSummary(tenantId, session))
+            .expectedCashCents,
+        }
+      : { open: false };
+    return computeDashboard(range, tz, now, {
+      closedOrders: (closed.rows as Row[]).map((r) => ({
+        id: r.id, totalCents: r.total_cents,
+        changeCents: r.change_cents, closedAt: r.closed_at,
+      })),
+      payments: (payments.rows as Row[]).map((r) => ({
+        orderId: r.order_id, method: r.method,
+        amountCents: r.amount_cents,
+      })),
+      closedItems: (closedItems.rows as Row[]).map((r) => ({
+        productId: r.product_id, productName: r.product_name,
+        quantity: r.quantity, unitPriceCents: r.unit_price_cents,
+      })),
+      openItems: (openItems.rows as Row[]).map((r) => ({
+        station: r.station, status: r.status,
+      })),
+      prepItems: (prep.rows as Row[]).map((r) => ({
+        startedAt: r.started_at, readyAt: r.ready_at,
+      })),
+      openOrders: (open.rows as Row[]).map((r) => ({
+        totalCents: r.total_cents,
+      })),
+      tables: (tables.rows as Row[]).map((r) => ({
+        status: r.status, active: r.active,
+      })),
+      cash,
+    });
+  }
+
+  async adminOverview(now: Date) {
+    const windows = adminWindows(now);
+    const [tenants, users, closed] = await Promise.all([
+      this.pool.query("SELECT status, plan FROM tenants"),
+      this.pool.query("SELECT count(*)::int AS n FROM users"),
+      this.pool.query(
+        `SELECT total_cents, closed_at FROM orders
+         WHERE status = 'closed' AND closed_at >= $1 AND closed_at < $2`,
+        [windows.last30From, windows.last30To]),
+    ]);
+    return computeAdminOverview({
+      tenants: (tenants.rows as Row[]).map((r) => ({
+        status: r.status, plan: r.plan,
+      })),
+      usersTotal: users.rows[0].n,
+      closedLast30d: (closed.rows as Row[]).map((r) => ({
+        totalCents: r.total_cents, closedAt: r.closed_at,
+      })),
+      now,
+    });
+  }
+
+  private async queryAdminTenants(
+    now: Date,
+    opts: { tenantId?: string; filters?: AdminTenantFilters },
+  ): Promise<{ raws: AdminTenantRaw[]; total: number }> {
+    const windows = adminWindows(now);
+    // $1/$2 da query principal são a janela de 30d; os filtros vêm
+    // depois. A query de contagem não usa a janela, então os mesmos
+    // filtros são montados com placeholders próprios ($1..).
+    const filterValues: unknown[] = [];
+    const clauses: string[] = [];
+    const countClauses: string[] = [];
+    const addFilter = (value: unknown, make: (ph: string) => string) => {
+      filterValues.push(value);
+      clauses.push(make(`$${filterValues.length + 2}`));
+      countClauses.push(make(`$${filterValues.length}`));
+    };
+    if (opts.tenantId)
+      addFilter(opts.tenantId, (ph) => `t.id = ${ph}`);
+    const filters = opts.filters;
+    if (filters?.search) {
+      const escaped = filters.search.replace(/[%_\\]/g, "\\$&");
+      addFilter(`%${escaped}%`,
+        (ph) => `(t.name ILIKE ${ph} OR t.slug ILIKE ${ph})`);
+    }
+    if (filters?.status)
+      addFilter(filters.status, (ph) => `t.status = ${ph}`);
+    if (filters?.plan)
+      addFilter(filters.plan, (ph) => `t.plan = ${ph}`);
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const values: unknown[] = [
+      windows.last30From, windows.last30To, ...filterValues,
+    ];
+    let total = 0;
+    if (filters) {
+      const countWhere = countClauses.length
+        ? `WHERE ${countClauses.join(" AND ")}` : "";
+      const count = await this.pool.query(
+        `SELECT count(*)::int AS n FROM tenants t ${countWhere}`,
+        filterValues);
+      total = count.rows[0].n;
+    }
+    let limitClause = "";
+    if (filters) {
+      values.push(filters.pageSize, (filters.page - 1) * filters.pageSize);
+      limitClause =
+        `LIMIT $${values.length - 1} OFFSET $${values.length}`;
+    }
+    const { rows } = await this.pool.query(
+      `SELECT t.*,
+         (SELECT u.id FROM memberships m JOIN users u ON u.id = m.user_id
+          WHERE m.tenant_id = t.id AND m.role = 'owner'
+          ORDER BY m.created_at LIMIT 1) AS owner_id,
+         (SELECT u.name FROM memberships m JOIN users u ON u.id = m.user_id
+          WHERE m.tenant_id = t.id AND m.role = 'owner'
+          ORDER BY m.created_at LIMIT 1) AS owner_name,
+         (SELECT u.email FROM memberships m JOIN users u ON u.id = m.user_id
+          WHERE m.tenant_id = t.id AND m.role = 'owner'
+          ORDER BY m.created_at LIMIT 1) AS owner_email,
+         (SELECT count(*)::int FROM memberships m
+          WHERE m.tenant_id = t.id) AS members_count,
+         (SELECT count(*)::int FROM dining_tables dt
+          WHERE dt.tenant_id = t.id) AS tables_count,
+         GREATEST(t.created_at,
+           COALESCE((SELECT max(o.updated_at) FROM orders o
+                     WHERE o.tenant_id = t.id), t.created_at),
+           COALESCE((SELECT max(a.created_at) FROM audit_log a
+                     WHERE a.tenant_id = t.id), t.created_at))
+           AS last_activity_at,
+         COALESCE((SELECT sum(o.total_cents)::int FROM orders o
+                   WHERE o.tenant_id = t.id AND o.status = 'closed'
+                     AND o.closed_at >= $1 AND o.closed_at < $2), 0)
+           AS sales_30d_cents
+       FROM tenants t ${where}
+       ORDER BY t.created_at DESC, t.name ${limitClause}`,
+      values);
+    const raws = (rows as Row[]).map((r): AdminTenantRaw => ({
+      tenant: toTenant(r),
+      owner: r.owner_id
+        ? { id: r.owner_id, name: r.owner_name, email: r.owner_email }
+        : null,
+      membersCount: r.members_count,
+      tablesCount: r.tables_count,
+      lastActivityAt: r.last_activity_at,
+      sales30dCents: r.sales_30d_cents,
+    }));
+    return { raws, total: filters ? total : raws.length };
+  }
+
+  async listAdminTenants(filters: AdminTenantFilters, now: Date) {
+    const { raws, total } = await this.queryAdminTenants(now, { filters });
+    return { items: raws.map(toAdminTenantSummary), total };
+  }
+
+  async getAdminTenant(tenantId: string, now: Date) {
+    const { raws } = await this.queryAdminTenants(now, { tenantId });
+    if (!raws[0]) return null;
+    const members = await this.listMembers(tenantId);
+    return {
+      ...toAdminTenantSummary(raws[0]),
+      members: members.map((m) => ({
+        userId: m.user.id, name: m.user.name,
+        email: m.user.email, role: m.role,
+      })),
+    };
+  }
+
+  async updateTenantAdmin(tenantId: string, patch: AdminTenantPatch) {
+    const update = buildUpdate(
+      patch as Record<string, unknown>,
+      { status: "status", plan: "plan", trialEndsAt: "trial_ends_at" },
+      2,
+    );
+    if (!update) return this.getTenant(tenantId);
+    const { rows } = await this.pool.query(
+      `UPDATE tenants SET ${update.set}, updated_at = now()
+       WHERE id = $1 RETURNING *`, [tenantId, ...update.values]);
+    return rows[0] ? toTenant(rows[0]) : null;
+  }
+
+  async createMemberInvite(tenantId: string, input: {
+    email: string; role: Role; tokenHash: string;
+    expiresAt: Date; createdBy: string;
+  }) {
+    return this.tx(async (c) => {
+      // Só o link mais novo vale p/ o mesmo e-mail neste tenant.
+      await c.query(
+        `UPDATE member_invites SET revoked_at = now()
+         WHERE tenant_id = $1 AND email = $2
+           AND used_at IS NULL AND revoked_at IS NULL
+           AND expires_at > now()`, [tenantId, input.email]);
+      const { rows } = await c.query(
+        `INSERT INTO member_invites
+           (tenant_id, email, role, token_hash, expires_at, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [tenantId, input.email, input.role, input.tokenHash,
+         input.expiresAt, input.createdBy]);
+      return toMemberInvite(rows[0]);
+    });
+  }
+
+  async listPendingMemberInvites(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM member_invites
+       WHERE tenant_id = $1 AND used_at IS NULL AND revoked_at IS NULL
+         AND expires_at > now()
+       ORDER BY created_at DESC`, [tenantId]);
+    return rows.map(toMemberInvite);
+  }
+
+  async getMemberInvite(tenantId: string, inviteId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM member_invites WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, inviteId]);
+    return rows[0] ? toMemberInvite(rows[0]) : null;
+  }
+
+  async revokeMemberInvite(tenantId: string, inviteId: string) {
+    const { rowCount } = await this.pool.query(
+      `UPDATE member_invites SET revoked_at = now()
+       WHERE tenant_id = $1 AND id = $2 AND used_at IS NULL
+         AND revoked_at IS NULL AND expires_at > now()`,
+      [tenantId, inviteId]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async findMemberInviteByTokenHash(hash: string) {
+    const { rows } = await this.pool.query(
+      `SELECT i.*, t.name AS tenant_name, t.slug AS tenant_slug,
+              t.status AS tenant_status, t.plan AS tenant_plan,
+              t.trial_ends_at AS tenant_trial_ends_at,
+              t.created_at AS tenant_created_at,
+              t.updated_at AS tenant_updated_at
+       FROM member_invites i JOIN tenants t ON t.id = i.tenant_id
+       WHERE i.token_hash = $1`, [hash]);
+    if (!rows[0]) return null;
+    const r = rows[0] as Row;
+    return {
+      invite: toMemberInvite(r),
+      tenant: {
+        id: r.tenant_id, name: r.tenant_name, slug: r.tenant_slug,
+        status: r.tenant_status, plan: r.tenant_plan,
+        trialEndsAt: r.tenant_trial_ends_at,
+        createdAt: r.tenant_created_at, updatedAt: r.tenant_updated_at,
+      } as Tenant,
+    };
+  }
+
+  async acceptMemberInvite(inviteId: string, userId: string) {
+    return this.tx(async (c) => {
+      const found = await c.query(
+        "SELECT * FROM member_invites WHERE id = $1 FOR UPDATE",
+        [inviteId]);
+      if (!found.rows[0]) return null;
+      const invite = toMemberInvite(found.rows[0]);
+      if (invite.usedAt || invite.revokedAt ||
+          invite.expiresAt.getTime() <= Date.now())
+        return null;
+      const existing = await c.query(
+        `SELECT 1 FROM memberships WHERE tenant_id = $1 AND user_id = $2`,
+        [invite.tenantId, userId]);
+      if (existing.rows[0])
+        throw conflict("Você já é membro deste estabelecimento");
+      const membership = toMembership((await c.query(
+        `INSERT INTO memberships (tenant_id, user_id, role)
+         VALUES ($1,$2,$3) RETURNING *`,
+        [invite.tenantId, userId, invite.role])).rows[0]);
+      const updated = toMemberInvite((await c.query(
+        `UPDATE member_invites SET used_at = now()
+         WHERE id = $1 RETURNING *`, [inviteId])).rows[0]);
+      return { invite: updated, membership };
+    });
+  }
+
+  async createPasswordReset(
+    userId: string, tokenHash: string, expiresAt: Date,
+  ) {
+    return this.tx(async (c) => {
+      // Só o link mais novo vale: invalida os anteriores não usados.
+      await c.query(
+        `UPDATE password_resets SET used_at = now()
+         WHERE user_id = $1 AND used_at IS NULL`, [userId]);
+      const { rows } = await c.query(
+        `INSERT INTO password_resets (user_id, token_hash, expires_at)
+         VALUES ($1,$2,$3) RETURNING *`, [userId, tokenHash, expiresAt]);
+      return toPasswordReset(rows[0]);
+    });
+  }
+
+  async findPasswordResetByTokenHash(hash: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM password_resets WHERE token_hash = $1", [hash]);
+    return rows[0] ? toPasswordReset(rows[0]) : null;
+  }
+
+  async consumePasswordReset(resetId: string, newPasswordHash: string) {
+    return this.tx(async (c) => {
+      const found = await c.query(
+        "SELECT * FROM password_resets WHERE id = $1 FOR UPDATE",
+        [resetId]);
+      if (!found.rows[0]) return false;
+      const reset = toPasswordReset(found.rows[0]);
+      if (reset.usedAt || reset.expiresAt.getTime() <= Date.now())
+        return false;
+      await c.query(
+        "UPDATE password_resets SET used_at = now() WHERE id = $1",
+        [resetId]);
+      await c.query(
+        `UPDATE users SET password_hash = $2, updated_at = now()
+         WHERE id = $1`, [reset.userId, newPasswordHash]);
+      // Reset derruba todas as sessões (refresh tokens) do usuário.
+      await c.query(
+        `UPDATE refresh_tokens SET revoked_at = now()
+         WHERE user_id = $1 AND revoked_at IS NULL`, [reset.userId]);
+      return true;
+    });
   }
 
   async audit(

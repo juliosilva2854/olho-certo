@@ -1,18 +1,32 @@
 export type Role = "owner" | "manager" | "cashier" | "waiter" | "kitchen";
 export const ROLES: Role[] = ["owner", "manager", "cashier", "waiter", "kitchen"];
 
+// ---- Plataforma (fase 5): admin, status/plano, convites, reset ----
+
+/** Papel na plataforma (≠ papel no tenant): 'admin' acessa /admin/*. */
+export type PlatformRole = "none" | "admin";
+export type TenantStatus = "active" | "suspended";
+export const TENANT_STATUSES: TenantStatus[] = ["active", "suspended"];
+export type TenantPlan = "trial" | "basico" | "pro";
+export const TENANT_PLANS: TenantPlan[] = ["trial", "basico", "pro"];
+
 export interface User {
   id: string;
   email: string;
   name: string;
   passwordHash: string;
+  platformRole: PlatformRole;
   createdAt: Date;
 }
 export interface Tenant {
   id: string;
   name: string;
   slug: string;
+  status: TenantStatus;
+  plan: TenantPlan;
+  trialEndsAt: Date | null;
   createdAt: Date;
+  updatedAt: Date;
 }
 export interface Membership {
   tenantId: string;
@@ -493,6 +507,130 @@ export interface CashSummary {
   ordersClosedCount: number;
 }
 
+// ---- Dashboard/admin/convites/reset (fase 5) ----
+
+/** Convite de membro por link; token guardado só como hash. */
+export interface MemberInvite {
+  id: string;
+  tenantId: string;
+  email: string;
+  role: Role;
+  tokenHash: string;
+  expiresAt: Date;
+  usedAt: Date | null;
+  revokedAt: Date | null;
+  createdBy: string | null;
+  createdAt: Date;
+}
+
+/** Token de recuperação de senha; guardado só como hash, uso único. */
+export interface PasswordReset {
+  id: string;
+  userId: string;
+  tokenHash: string;
+  expiresAt: Date;
+  usedAt: Date | null;
+  createdAt: Date;
+}
+
+export type DashboardRange = "hoje" | "7d" | "30d";
+export const DASHBOARD_RANGES: DashboardRange[] = ["hoje", "7d", "30d"];
+
+/**
+ * Resposta do dashboard (contrato com o web). Valores em centavos.
+ * Vendas = comandas fechadas no período (closedAt), total cobrado.
+ * Série: 'hoje' por hora (todas as horas do dia até agora, no tz);
+ * '7d'/'30d' por dia. bucket = ISO do início da hora/dia no tz.
+ * changePct = variação % vs período anterior (null se anterior = 0).
+ * paymentsByMethod: só métodos com pagamento no período, 'cash'
+ * líquido de troco (soma = sales.totalCents). topProducts: receita
+ * bruta dos itens (sem desconto/taxa) das comandas fechadas no
+ * período. kitchen.itemsByStation: snapshot atual das comandas
+ * abertas (kitchen/bar/counter); avgPrepSeconds: média
+ * readyAt-startedAt dos itens que ficaram prontos no período.
+ * tables.occupied: mesas ativas em atendimento (occupied/
+ * waiting_service/waiting_order/bill_requested); total: ativas.
+ */
+export interface DashboardResult {
+  range: DashboardRange;
+  tz: string;
+  period: { from: string; to: string };
+  previousPeriod: { from: string; to: string };
+  sales: {
+    totalCents: number;
+    previousTotalCents: number;
+    changePct: number | null;
+    ordersClosed: number;
+    previousOrdersClosed: number;
+    avgTicketCents: number;
+  };
+  openOrders: { count: number; totalCents: number };
+  tables: { occupied: number; total: number };
+  paymentsByMethod: Array<{
+    method: PaymentMethod; totalCents: number; count: number;
+  }>;
+  salesSeries: Array<{ bucket: string; totalCents: number; orders: number }>;
+  topProducts: Array<{
+    productId: string | null; name: string;
+    quantity: number; revenueCents: number;
+  }>;
+  kitchen: {
+    itemsByStation: Array<{
+      station: Station; pending: number; preparing: number;
+      ready: number; delivered: number;
+    }>;
+    avgPrepSeconds: number | null;
+  };
+  cash: {
+    open: boolean; sessionId?: string; openedAt?: string;
+    expectedCents?: number;
+  };
+}
+
+export interface AdminOverview {
+  tenants: {
+    total: number; active: number; suspended: number;
+    byPlan: Record<TenantPlan, number>;
+  };
+  users: { total: number };
+  orders: { today: number; last30d: number };
+  volumeCents: { today: number; last30d: number };
+}
+
+export interface AdminTenantSummary {
+  id: string;
+  name: string;
+  slug: string;
+  status: TenantStatus;
+  plan: TenantPlan;
+  trialEndsAt: string | null;
+  createdAt: string;
+  owner: { id: string; name: string; email: string } | null;
+  membersCount: number;
+  tablesCount: number;
+  /** Última atividade (comanda/auditoria do tenant); ISO. */
+  lastActivityAt: string;
+  sales30dCents: number;
+}
+export interface AdminTenantDetail extends AdminTenantSummary {
+  members: Array<{
+    userId: string; name: string; email: string; role: Role;
+  }>;
+}
+export interface AdminTenantFilters {
+  search?: string;
+  status?: TenantStatus;
+  plan?: TenantPlan;
+  page: number;
+  pageSize: number;
+}
+export interface AdminTenantPatch {
+  status?: TenantStatus;
+  plan?: TenantPlan;
+  /** null limpa; undefined não mexe. */
+  trialEndsAt?: Date | null;
+}
+
 export const OPEN_ORDER_ON_TABLE_MSG =
   "Mesa já possui comanda aberta";
 export const ORDER_NOT_OPEN_MSG = "Comanda não está aberta";
@@ -788,4 +926,72 @@ export interface Store {
   updatePrintJobStatus(
     tenantId: string, id: string, status: PrintJobStatus,
   ): Promise<PrintJob | null>;
+
+  // Plataforma/dashboard/admin/convites/reset (fase 5). A agregação do
+  // dashboard/admin é compartilhada (src/analytics.ts): cada store só
+  // busca as linhas cruas do período e chama o mesmo cálculo, para
+  // MemoryStore e PgStore responderem idêntico.
+  /** Promove/rebaixa papel de plataforma. null = usuário inexistente. */
+  setPlatformRole(
+    userId: string, role: PlatformRole,
+  ): Promise<User | null>;
+  getDashboard(
+    tenantId: string, range: DashboardRange, tz: string, now: Date,
+  ): Promise<DashboardResult>;
+  /** today/last30d no fuso America/Sao_Paulo (ver analytics.ts). */
+  adminOverview(now: Date): Promise<AdminOverview>;
+  listAdminTenants(
+    filters: AdminTenantFilters, now: Date,
+  ): Promise<{ items: AdminTenantSummary[]; total: number }>;
+  getAdminTenant(
+    tenantId: string, now: Date,
+  ): Promise<AdminTenantDetail | null>;
+  /** null = tenant inexistente. Patch parcial (undefined não mexe). */
+  updateTenantAdmin(
+    tenantId: string, patch: AdminTenantPatch,
+  ): Promise<Tenant | null>;
+
+  /**
+   * Cria convite e revoga convites pendentes anteriores do mesmo
+   * e-mail neste tenant (só o link mais novo vale).
+   */
+  createMemberInvite(tenantId: string, input: {
+    email: string; role: Role; tokenHash: string;
+    expiresAt: Date; createdBy: string;
+  }): Promise<MemberInvite>;
+  /** Pendentes: não usados, não revogados, não expirados. */
+  listPendingMemberInvites(tenantId: string): Promise<MemberInvite[]>;
+  getMemberInvite(
+    tenantId: string, inviteId: string,
+  ): Promise<MemberInvite | null>;
+  /** false = inexistente ou já usado/revogado/expirado. */
+  revokeMemberInvite(tenantId: string, inviteId: string): Promise<boolean>;
+  /** Resolve o link público pelo hash (qualquer estado). */
+  findMemberInviteByTokenHash(
+    hash: string,
+  ): Promise<{ invite: MemberInvite; tenant: Tenant } | null>;
+  /**
+   * Aceite atômico: valida pendente/não expirado, cria a membership e
+   * marca usado. null = convite não mais válido; 409 se já membro.
+   */
+  acceptMemberInvite(
+    inviteId: string, userId: string,
+  ): Promise<{ invite: MemberInvite; membership: Membership } | null>;
+
+  /**
+   * Cria token de reset e invalida os anteriores não usados do
+   * usuário (só o link mais novo vale).
+   */
+  createPasswordReset(
+    userId: string, tokenHash: string, expiresAt: Date,
+  ): Promise<PasswordReset>;
+  findPasswordResetByTokenHash(hash: string): Promise<PasswordReset | null>;
+  /**
+   * Consome o token atômicamente: marca usado, troca a senha e revoga
+   * TODOS os refresh tokens do usuário. false = token não mais válido
+   * (usado/expirado/inexistente).
+   */
+  consumePasswordReset(
+    resetId: string, newPasswordHash: string,
+  ): Promise<boolean>;
 }

@@ -8,14 +8,23 @@ import {
   Loading,
   useToast,
 } from "../components";
-import { initials } from "../lib";
+import { copyText, formatDateTime, initials } from "../lib";
 import {
   addMember,
+  createInvite,
+  listInvites,
   listMembers,
   removeMember,
+  revokeInvite,
   updateMemberRole,
 } from "../resources";
-import { ROLE_LABELS, canWrite, type Member, type Role } from "../types";
+import {
+  ROLE_LABELS,
+  canWrite,
+  type Invite,
+  type Member,
+  type Role,
+} from "../types";
 
 const ALL_ROLES: Role[] = ["owner", "manager", "cashier", "waiter", "kitchen"];
 
@@ -36,6 +45,15 @@ export function TeamPage() {
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState<Member | null>(null);
   const [changingId, setChangingId] = useState<string | null>(null);
+  // Convites por link (fase 5)
+  const [invites, setInvites] = useState<Invite[] | null>(null);
+  const [invitesError, setInvitesError] = useState<string | null>(null);
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState<Role>("waiter");
+  const [inviteError, setInviteError] = useState<string | null>(null);
+  const [inviting, setInviting] = useState(false);
+  const [inviteLink, setInviteLink] = useState<string | null>(null);
+  const [revoking, setRevoking] = useState<Invite | null>(null);
 
   const load = useCallback(async () => {
     if (!tenantId) return;
@@ -51,6 +69,52 @@ export function TeamPage() {
     setMembers(null);
     void load();
   }, [load]);
+
+  const loadInvites = useCallback(async () => {
+    if (!tenantId || !canManage) return;
+    setInvitesError(null);
+    try {
+      setInvites(await listInvites(tenantId));
+    } catch (err) {
+      setInvitesError(errorMessage(err));
+    }
+  }, [tenantId, canManage]);
+
+  useEffect(() => {
+    setInvites(null);
+    void loadInvites();
+  }, [loadInvites]);
+
+  async function handleInvite(e: FormEvent) {
+    e.preventDefault();
+    if (!tenantId) return;
+    setInviting(true);
+    setInviteError(null);
+    setInviteLink(null);
+    try {
+      const { token } = await createInvite(tenantId, inviteEmail.trim(), inviteRole);
+      // O token só aparece na criação: monta o link copiável na hora.
+      setInviteLink(`${window.location.origin}/convite/${token}`);
+      toast("success", "Convite criado. Copie o link e mande para a pessoa.");
+      setInviteEmail("");
+      await loadInvites();
+    } catch (err) {
+      setInviteError(errorMessage(err));
+    } finally {
+      setInviting(false);
+    }
+  }
+
+  async function handleCopyInviteLink() {
+    if (!inviteLink) return;
+    const ok = await copyText(inviteLink);
+    toast(
+      ok ? "success" : "error",
+      ok
+        ? "Link do convite copiado."
+        : "Não consegui copiar — selecione o link e copie manualmente.",
+    );
+  }
 
   async function handleAdd(e: FormEvent) {
     e.preventDefault();
@@ -139,6 +203,109 @@ export function TeamPage() {
         </section>
       )}
 
+      {canManage && (
+        <section className="card">
+          <h2>Convidar por link</h2>
+          <p className="muted">
+            Para quem ainda não tem conta (ou prefere receber o link): gere o
+            convite e mande pelo WhatsApp/e-mail. A pessoa entra com o e-mail
+            convidado e aceita na página do link.
+          </p>
+          <form onSubmit={handleInvite} className="inline-form">
+            <label className="field field-grow">
+              <span className="sr-only">E-mail do convite</span>
+              <input
+                type="email"
+                value={inviteEmail}
+                onChange={(e) => setInviteEmail(e.target.value)}
+                placeholder="e-mail de quem vai entrar"
+                required
+              />
+            </label>
+            <label className="field">
+              <span className="sr-only">Papel do convite</span>
+              <select
+                value={inviteRole}
+                onChange={(e) => setInviteRole(e.target.value as Role)}
+              >
+                {grantableRoles.map((r) => (
+                  <option key={r} value={r}>
+                    {ROLE_LABELS[r]}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button type="submit" className="button button-primary" disabled={inviting}>
+              {inviting ? "Gerando…" : "Gerar link"}
+            </button>
+          </form>
+          {inviteError && (
+            <div className="alert alert-error" role="alert">
+              {inviteError}
+            </div>
+          )}
+          {inviteLink && (
+            <div className="invite-link-box">
+              <label className="field field-grow">
+                <span>Link do convite (copie agora — ele não aparece de novo)</span>
+                <input
+                  readOnly
+                  value={inviteLink}
+                  onFocus={(e) => e.target.select()}
+                />
+              </label>
+              <button
+                type="button"
+                className="button button-secondary"
+                onClick={() => void handleCopyInviteLink()}
+              >
+                Copiar link
+              </button>
+            </div>
+          )}
+
+          <h3 className="invites-title">Convites pendentes</h3>
+          {invitesError ? (
+            <ErrorState message={invitesError} onRetry={() => void loadInvites()} />
+          ) : !invites ? (
+            <Loading label="Carregando convites…" />
+          ) : invites.length === 0 ? (
+            <p className="muted">Nenhum convite pendente.</p>
+          ) : (
+            <ul className="item-list">
+              {invites.map((invite) => {
+                const expired =
+                  invite.expiresAt !== "" &&
+                  Date.parse(invite.expiresAt) < Date.now();
+                return (
+                  <li key={invite.id} className="item-row">
+                    <div className="item-main">
+                      <strong>{invite.email}</strong>
+                      <span className="item-meta">
+                        {ROLE_LABELS[invite.role]} ·{" "}
+                        {expired
+                          ? `venceu em ${formatDateTime(invite.expiresAt)}`
+                          : `válido até ${formatDateTime(invite.expiresAt)}`}
+                      </span>
+                    </div>
+                    {expired && <span className="badge badge-suspended">Vencido</span>}
+                    <div className="item-actions">
+                      <button
+                        type="button"
+                        className="button button-small button-ghost button-text-danger"
+                        onClick={() => setRevoking(invite)}
+                      >
+                        Revogar
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </section>
+      )}
+
       {error ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !members ? (
@@ -207,6 +374,18 @@ export function TeamPage() {
         </p>
       )}
 
+      {revoking && (
+        <RevokeInviteDialog
+          tenantId={tenantId}
+          invite={revoking}
+          onClose={() => setRevoking(null)}
+          onRevoked={async () => {
+            setRevoking(null);
+            await loadInvites();
+          }}
+        />
+      )}
+
       {removing && (
         <RemoveMemberDialog
           tenantId={tenantId}
@@ -265,6 +444,49 @@ function RemoveMemberDialog({
           : `${member.user.name} (${member.user.email}) perde o acesso a este estabelecimento na hora. Continuar?`
       }
       confirmLabel={isMe ? "Sair" : "Remover"}
+      busy={busy}
+      error={error}
+      onConfirm={() => void handleConfirm()}
+      onClose={onClose}
+    />
+  );
+}
+
+function RevokeInviteDialog({
+  tenantId,
+  invite,
+  onClose,
+  onRevoked,
+}: {
+  tenantId: string;
+  invite: Invite;
+  onClose: () => void;
+  onRevoked: () => Promise<void>;
+}) {
+  const toast = useToast();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function handleConfirm() {
+    setBusy(true);
+    setError(null);
+    try {
+      await revokeInvite(tenantId, invite.id);
+      toast("success", "Convite revogado. O link para de funcionar.");
+      await onRevoked();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <ConfirmDialog
+      title="Revogar convite"
+      message={`Revogar o convite de ${invite.email}? O link enviado para de funcionar na hora.`}
+      confirmLabel="Revogar"
+      busyLabel="Revogando…"
       busy={busy}
       error={error}
       onConfirm={() => void handleConfirm()}

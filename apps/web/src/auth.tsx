@@ -14,6 +14,7 @@ import {
   getAccessToken,
   getRefreshToken,
   setSessionExpiredHandler,
+  setTenantSuspendedHandler,
   setTokens,
   unwrapItem,
 } from "./api";
@@ -36,7 +37,27 @@ interface AuthState {
   logout: () => Promise<void>;
   selectTenant: (tenantId: string) => void;
   createTenant: (name: string) => Promise<Tenant>;
-  refreshSession: () => Promise<void>;
+  refreshSession: () => Promise<{ user: User; tenants: Tenant[] }>;
+  /**
+   * Fase 5: o tenant ativo está suspenso — pelo status vindo do /me ou
+   * porque alguma rota respondeu 403 TENANT_SUSPENDED nesta sessão.
+   */
+  activeTenantSuspended: boolean;
+}
+
+/** Respostas antigas podem não trazer os campos da fase 5: normaliza. */
+function normalizeUser(user: User): User {
+  return { ...user, platformRole: user.platformRole === "admin" ? "admin" : "none" };
+}
+
+function normalizeTenant(tenant: Tenant): Tenant {
+  return {
+    ...tenant,
+    status: tenant.status === "suspended" ? "suspended" : "active",
+    plan:
+      tenant.plan === "basico" || tenant.plan === "pro" ? tenant.plan : "trial",
+    trialEndsAt: tenant.trialEndsAt ?? null,
+  };
 }
 
 const AuthContext = createContext<AuthState | null>(null);
@@ -56,12 +77,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [activeTenantId, setActiveTenantId] = useState<string | null>(
     () => localStorage.getItem(TENANT_KEY),
   );
+  // Tenants que responderam TENANT_SUSPENDED nesta sessão (a suspensão
+  // pode acontecer com a pessoa já dentro, sem novo /me).
+  const [suspendedIds, setSuspendedIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
+  const activeTenantIdRef = useRef(activeTenantId);
+  activeTenantIdRef.current = activeTenantId;
   const restored = useRef(false);
 
   const applySession = useCallback(
-    (nextUser: User, nextTenants: Tenant[], preferredTenantId?: string) => {
+    (rawUser: User, rawTenants: Tenant[], preferredTenantId?: string) => {
+      const nextUser = normalizeUser(rawUser);
+      const nextTenants = rawTenants.map(normalizeTenant);
       setUser(nextUser);
       setTenants(nextTenants);
+      // /me é a fonte da verdade: quem voltou a "active" sai da lista
+      // de suspensos detectados por erro.
+      setSuspendedIds((current) => {
+        if (current.size === 0) return current;
+        const next = new Set(
+          [...current].filter(
+            (id) =>
+              !nextTenants.some((t) => t.id === id && t.status === "active"),
+          ),
+        );
+        return next.size === current.size ? current : next;
+      });
       setStatus("authenticated");
       setActiveTenantId((current) => {
         // Mantém a escolha anterior se ela ainda vale; com um único
@@ -89,6 +131,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null);
     setTenants([]);
     setActiveTenantId(null);
+    setSuspendedIds(new Set());
     setStatus("anonymous");
   }, []);
 
@@ -98,9 +141,22 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setUser(null);
       setTenants([]);
       setActiveTenantId(null);
+      setSuspendedIds(new Set());
       setStatus("anonymous");
     });
-    return () => setSessionExpiredHandler(null);
+    // Rota do tenant respondeu TENANT_SUSPENDED: marca o tenant ativo
+    // para o shell mostrar a tela de suspenso em vez de telas quebradas.
+    setTenantSuspendedHandler(() => {
+      const tenantId = activeTenantIdRef.current;
+      if (!tenantId) return;
+      setSuspendedIds((current) =>
+        current.has(tenantId) ? current : new Set([...current, tenantId]),
+      );
+    });
+    return () => {
+      setSessionExpiredHandler(null);
+      setTenantSuspendedHandler(null);
+    };
   }, []);
 
   // Ao abrir já logado, restaura a sessão com GET /me (o cliente renova
@@ -177,7 +233,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         method: "POST",
         body: { name },
       });
-      const tenant = unwrapItem<Tenant>(data, "tenant");
+      const tenant = normalizeTenant(unwrapItem<Tenant>(data, "tenant"));
       setTenants((current) => [...current, tenant]);
       localStorage.setItem(TENANT_KEY, tenant.id);
       setActiveTenantId(tenant.id);
@@ -189,6 +245,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const refreshSession = useCallback(async () => {
     const data = await api<{ user: User; tenants: Tenant[] }>("/me");
     applySession(data.user, data.tenants ?? []);
+    return {
+      user: normalizeUser(data.user),
+      tenants: (data.tenants ?? []).map(normalizeTenant),
+    };
   }, [applySession]);
 
   const value = useMemo<AuthState>(
@@ -203,6 +263,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       selectTenant,
       createTenant,
       refreshSession,
+      activeTenantSuspended:
+        tenants.some(
+          (t) => t.id === activeTenantId && t.status === "suspended",
+        ) ||
+        (activeTenantId !== null && suspendedIds.has(activeTenantId)),
     }),
     [
       status,
@@ -215,6 +280,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       selectTenant,
       createTenant,
       refreshSession,
+      suspendedIds,
     ],
   );
 

@@ -3,6 +3,7 @@ import { errorMessage } from "./api";
 import { useAuth } from "./auth";
 import { Brand, Loading, Logo, Modal, useToast } from "./components";
 import { initials } from "./lib";
+import { AdminPage } from "./pages/AdminPage";
 import { AuthPage } from "./pages/AuthPage";
 import { CashPage } from "./pages/CashPage";
 import { CatalogPage } from "./pages/CatalogPage";
@@ -12,7 +13,11 @@ import { KdsPage } from "./pages/KdsPage";
 import { PdvPage } from "./pages/PdvPage";
 import { SalonPage } from "./pages/SalonPage";
 import { TeamPage } from "./pages/TeamPage";
-import { ROLE_LABELS, canOperateCash } from "./types";
+import {
+  ROLE_LABELS,
+  TENANT_PLAN_LABELS,
+  canOperateCash,
+} from "./types";
 
 export type Page =
   | "home"
@@ -22,10 +27,11 @@ export type Page =
   | "salon"
   | "cash"
   | "team"
-  | "integrations";
+  | "integrations"
+  | "admin";
 
-// A barra inferior do celular é rolável (ver styles.css), então o oitavo
-// item entra no mesmo padrão em vez de exigir um menu "mais".
+// A barra inferior do celular é rolável (ver styles.css), então itens
+// extras entram no mesmo padrão em vez de exigir um menu "mais".
 const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "home", label: "Início", icon: "⌂" },
   { page: "pdv", label: "PDV", icon: "▤" },
@@ -37,8 +43,17 @@ const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "integrations", label: "Integrações", icon: "⇄" },
 ];
 
+// Fase 5: só aparece para platformRole "admin" (a API responde 404 ao resto).
+const ADMIN_NAV_ITEM: (typeof NAV)[number] = {
+  page: "admin",
+  label: "Admin",
+  icon: "⬢",
+};
+
 export function App() {
-  const { status, activeTenant } = useAuth();
+  const { status, user, activeTenant, activeTenantSuspended } = useAuth();
+  const isPlatformAdmin = user?.platformRole === "admin";
+  const navItems = isPlatformAdmin ? [...NAV, ADMIN_NAV_ITEM] : NAV;
   const [page, setPage] = useState<Page>("home");
   const landedTenantId = useRef<string | null>(null);
 
@@ -61,7 +76,24 @@ export function App() {
 
   if (status === "anonymous") return <AuthPage />;
 
-  if (!activeTenant) return <TenantChooser />;
+  if (!activeTenant) {
+    // Admin da plataforma sem estabelecimento próprio ainda alcança o Admin.
+    if (page === "admin" && isPlatformAdmin) {
+      return (
+        <main className="admin-standalone">
+          <button
+            type="button"
+            className="link-button"
+            onClick={() => setPage("home")}
+          >
+            ← Voltar aos estabelecimentos
+          </button>
+          <AdminPage />
+        </main>
+      );
+    }
+    return <TenantChooser onOpenAdmin={() => setPage("admin")} />;
+  }
 
   const cashLocked = !canOperateCash(activeTenant.role);
   const navClass = (item: (typeof NAV)[number], base: string) =>
@@ -86,7 +118,7 @@ export function App() {
         <Brand compact />
         <TenantSwitcher />
         <nav className="sidebar-nav" aria-label="Principal">
-          {NAV.map((item) => (
+          {navItems.map((item) => (
             <button
               key={item.page}
               type="button"
@@ -103,6 +135,9 @@ export function App() {
               {item.page === "cash" && cashLocked && (
                 <span className="nav-badge nav-badge-locked">restrito</span>
               )}
+              {item.page === "admin" && (
+                <span className="nav-badge">plataforma</span>
+              )}
             </button>
           ))}
         </nav>
@@ -118,21 +153,36 @@ export function App() {
 
         {/* key por tenant: trocar de estabelecimento recarrega as telas. */}
         <main
-          className={`shell-content${page === "pdv" || page === "kds" ? " shell-content-wide" : ""}`}
+          className={`shell-content${page === "pdv" || page === "kds" || page === "admin" ? " shell-content-wide" : ""}`}
           key={activeTenant.id}
         >
-          {page === "home" && <HomePage onNavigate={setPage} />}
-          {page === "pdv" && <PdvPage onNavigate={setPage} />}
-          {page === "kds" && <KdsPage />}
-          {page === "catalog" && <CatalogPage />}
-          {page === "salon" && <SalonPage />}
-          {page === "cash" && <CashPage />}
-          {page === "team" && <TeamPage />}
-          {page === "integrations" && <IntegrationsPage />}
+          {/* Tenant suspenso: aviso claro no lugar das telas (o Admin da
+              plataforma continua acessível para reativar). Trocar de
+              estabelecimento e sair seguem no seletor/menu. */}
+          {activeTenantSuspended && page !== "admin" ? (
+            <SuspendedScreen onOpenAdmin={isPlatformAdmin ? () => setPage("admin") : undefined} />
+          ) : (
+            <>
+              {page === "home" && <HomePage onNavigate={setPage} />}
+              {page === "pdv" && <PdvPage onNavigate={setPage} />}
+              {page === "kds" && <KdsPage />}
+              {page === "catalog" && <CatalogPage />}
+              {page === "salon" && <SalonPage />}
+              {page === "cash" && <CashPage />}
+              {page === "team" && <TeamPage />}
+              {page === "integrations" && <IntegrationsPage />}
+              {page === "admin" &&
+                (isPlatformAdmin ? (
+                  <AdminPage />
+                ) : (
+                  <HomePage onNavigate={setPage} />
+                ))}
+            </>
+          )}
         </main>
 
         <nav className="mobile-nav" aria-label="Principal">
-          {NAV.map((item) => (
+          {navItems.map((item) => (
             <button
               key={item.page}
               type="button"
@@ -147,6 +197,99 @@ export function App() {
           ))}
         </nav>
       </div>
+    </div>
+  );
+}
+
+/**
+ * Estabelecimento suspenso (status no /me ou 403 TENANT_SUSPENDED):
+ * aviso claro em vez de telas quebradas. Trocar de estabelecimento e
+ * sair continuam disponíveis no seletor e no menu; "verificar de novo"
+ * relê o /me para quando o suporte reativar.
+ */
+function SuspendedScreen({ onOpenAdmin }: { onOpenAdmin?: () => void }) {
+  const { activeTenant, tenants, selectTenant, logout, refreshSession } =
+    useAuth();
+  const [checking, setChecking] = useState(false);
+  const [stillSuspended, setStillSuspended] = useState(false);
+  if (!activeTenant) return null;
+  const others = tenants.filter((t) => t.id !== activeTenant.id);
+
+  async function handleRecheck() {
+    setChecking(true);
+    setStillSuspended(false);
+    try {
+      const session = await refreshSession();
+      const current = session.tenants.find((t) => t.id === activeTenant?.id);
+      if (current?.status === "suspended") setStillSuspended(true);
+    } catch {
+      setStillSuspended(true);
+    } finally {
+      setChecking(false);
+    }
+  }
+
+  return (
+    <div className="page suspended-page">
+      <section className="card suspended-card" role="alert">
+        <span className="badge badge-suspended">Estabelecimento suspenso</span>
+        <h1>{activeTenant.name} está suspenso</h1>
+        <p className="muted">
+          O acesso a este estabelecimento foi suspenso pela plataforma e as
+          telas ficam bloqueadas até a reativação. Fale com o suporte do Olho
+          Certo para regularizar — seus dados continuam guardados.
+        </p>
+        {stillSuspended && (
+          <p className="muted small-note">
+            Conferi agora: continua suspenso. Assim que o suporte reativar,
+            toque em verificar de novo.
+          </p>
+        )}
+        <div className="page-actions">
+          <button
+            type="button"
+            className="button button-primary"
+            disabled={checking}
+            onClick={() => void handleRecheck()}
+          >
+            {checking ? "Verificando…" : "Verificar de novo"}
+          </button>
+          {onOpenAdmin && (
+            <button
+              type="button"
+              className="button button-secondary"
+              onClick={onOpenAdmin}
+            >
+              Abrir o Admin da plataforma
+            </button>
+          )}
+          <button
+            type="button"
+            className="button button-ghost"
+            onClick={() => void logout()}
+          >
+            Sair da conta
+          </button>
+        </div>
+        {others.length > 0 && (
+          <div className="suspended-switch">
+            <p className="muted">Ou trabalhe em outro estabelecimento:</p>
+            <div className="page-actions">
+              {others.map((tenant) => (
+                <button
+                  key={tenant.id}
+                  type="button"
+                  className="button button-secondary button-small"
+                  onClick={() => selectTenant(tenant.id)}
+                >
+                  {tenant.name}
+                  {tenant.status === "suspended" ? " (suspenso)" : ""}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+      </section>
     </div>
   );
 }
@@ -172,6 +315,7 @@ function TenantSwitcher({ compact = false }: { compact?: boolean }) {
           {tenants.map((tenant) => (
             <option key={tenant.id} value={tenant.id}>
               {tenant.name} · {ROLE_LABELS[tenant.role]}
+              {tenant.status === "suspended" ? " · suspenso" : ""}
             </option>
           ))}
           <option value="__new__">+ Novo estabelecimento…</option>
@@ -180,6 +324,12 @@ function TenantSwitcher({ compact = false }: { compact?: boolean }) {
       {!compact && (
         <span className="tenant-role">
           Seu papel: <strong>{ROLE_LABELS[activeTenant.role]}</strong>
+          {activeTenant.plan && (
+            <> · plano {TENANT_PLAN_LABELS[activeTenant.plan]}</>
+          )}
+          {activeTenant.status === "suspended" && (
+            <> · <strong className="tenant-suspended-tag">suspenso</strong></>
+          )}
         </span>
       )}
       {creating && <CreateTenantModal onClose={() => setCreating(false)} />}
@@ -201,7 +351,12 @@ function UserBox() {
     <div className="user-box">
       <span className="avatar" aria-hidden="true">{initials(user.name)}</span>
       <div className="user-box-text">
-        <strong>{user.name}</strong>
+        <strong>
+          {user.name}
+          {user.platformRole === "admin" && (
+            <span className="nav-badge user-platform-badge">plataforma</span>
+          )}
+        </strong>
         <span>{user.email}</span>
       </div>
       <button
@@ -234,7 +389,7 @@ function MobileLogout() {
   );
 }
 
-function TenantChooser() {
+function TenantChooser({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const { user, tenants, selectTenant, logout } = useAuth();
   const [creating, setCreating] = useState(false);
 
@@ -260,7 +415,13 @@ function TenantChooser() {
             <strong>{tenant.name}</strong>
             <span>
               {tenant.slug} · você é {ROLE_LABELS[tenant.role].toLowerCase()}
+              {tenant.plan
+                ? ` · plano ${TENANT_PLAN_LABELS[tenant.plan]}`
+                : ""}
             </span>
+            {tenant.status === "suspended" && (
+              <span className="badge badge-suspended">Suspenso</span>
+            )}
           </button>
         ))}
         <button
@@ -272,6 +433,12 @@ function TenantChooser() {
           <span>Criar outra loja e ser o dono dela</span>
         </button>
       </div>
+
+      {user?.platformRole === "admin" && (
+        <button type="button" className="button button-secondary" onClick={onOpenAdmin}>
+          Admin da plataforma
+        </button>
+      )}
 
       <button type="button" className="link-button" onClick={() => void logout()}>
         Sair da conta

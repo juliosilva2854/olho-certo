@@ -1,11 +1,19 @@
-// Tipos do contrato da API (fases 1 a 4). Ver docs/arquitetura.md.
+// Tipos do contrato da API (fases 1 a 5). Ver docs/arquitetura.md.
 
 export type Role = "owner" | "manager" | "cashier" | "waiter" | "kitchen";
+
+/** Papel na plataforma (fase 5): só "admin" enxerga o Admin. */
+export type PlatformRole = "none" | "admin";
+
+export type TenantStatus = "active" | "suspended";
+export type TenantPlan = "trial" | "basico" | "pro";
 
 export interface User {
   id: string;
   name: string;
   email: string;
+  /** Fase 5; ausente em respostas antigas = "none". */
+  platformRole?: PlatformRole;
 }
 
 export interface Tenant {
@@ -13,7 +21,22 @@ export interface Tenant {
   name: string;
   slug: string;
   role: Role;
+  /** Fase 5; ausente em respostas antigas = ativo. */
+  status?: TenantStatus;
+  plan?: TenantPlan;
+  trialEndsAt?: string | null;
 }
+
+export const TENANT_STATUS_LABELS: Record<TenantStatus, string> = {
+  active: "Ativo",
+  suspended: "Suspenso",
+};
+
+export const TENANT_PLAN_LABELS: Record<TenantPlan, string> = {
+  trial: "Trial",
+  basico: "Básico",
+  pro: "Pro",
+};
 
 export interface Member {
   user: User;
@@ -517,3 +540,107 @@ export const PRINT_JOB_STATUS_LABELS: Record<PrintJobStatus, string> = {
   printed: "Impresso",
   failed: "Falhou",
 };
+
+// ---- Fase 5: dashboard, admin da plataforma, convites e senha ----
+
+export type DashboardRange = "hoje" | "7d" | "30d";
+
+export interface DashboardData {
+  range: DashboardRange;
+  tz: string;
+  period: { from: string; to: string };
+  previousPeriod: { from: string; to: string };
+  sales: {
+    totalCents: number;
+    previousTotalCents: number;
+    /** Variação % vs. período anterior; null quando não há base. */
+    changePct: number | null;
+    ordersClosed: number;
+    previousOrdersClosed: number;
+    avgTicketCents: number;
+  };
+  openOrders: { count: number; totalCents: number };
+  tables: { occupied: number; total: number };
+  paymentsByMethod: { method: PaymentMethod; totalCents: number; count: number }[];
+  /** bucket: hora (hoje) ou dia (7d/30d), em ISO ou rótulo curto. */
+  salesSeries: { bucket: string; totalCents: number; orders: number }[];
+  topProducts: {
+    productId: string;
+    name: string;
+    quantity: number;
+    revenueCents: number;
+  }[];
+  kitchen: {
+    itemsByStation: {
+      station: Station;
+      pending: number;
+      preparing: number;
+      ready: number;
+      delivered: number;
+    }[];
+    avgPrepSeconds: number | null;
+  };
+  cash: {
+    open: boolean;
+    sessionId?: string | null;
+    openedAt?: string | null;
+    expectedCents?: number | null;
+  };
+}
+
+/** Quem pode ver o dashboard: dono/gerente (qualquer range) e caixa (hoje). */
+export function canViewDashboard(role: Role | undefined): boolean {
+  return role === "owner" || role === "manager" || role === "cashier";
+}
+
+export interface AdminOverview {
+  tenants: {
+    total: number;
+    active: number;
+    suspended: number;
+    byPlan: Record<TenantPlan, number>;
+  };
+  users: { total: number };
+  orders: { today: number; last30d: number };
+  volumeCents: { today: number; last30d: number };
+}
+
+export interface AdminTenant {
+  id: string;
+  name: string;
+  status: TenantStatus;
+  plan: TenantPlan;
+  trialEndsAt: string | null;
+  createdAt: string;
+  owner: { id: string; name: string; email: string } | null;
+  membersCount: number;
+  tablesCount: number;
+  lastActivityAt: string | null;
+  sales30dCents: number;
+}
+
+export interface AdminTenantDetail extends AdminTenant {
+  members: { userId: string; name: string; email: string; role: Role }[];
+}
+
+export interface AdminTenantPage {
+  items: AdminTenant[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface Invite {
+  id: string;
+  email: string;
+  role: Role;
+  expiresAt: string;
+  createdAt: string;
+}
+
+export interface PublicInvite {
+  tenantName: string;
+  email: string;
+  role: Role;
+  expiresAt: string;
+}

@@ -74,6 +74,19 @@ export function setSessionExpiredHandler(handler: (() => void) | null): void {
   onSessionExpired = handler;
 }
 
+// Fase 5: tenant suspenso responde 403 TENANT_SUSPENDED em qualquer rota
+// do tenant. O AuthProvider registra aqui o aviso para o shell trocar as
+// telas quebradas pela tela de "estabelecimento suspenso" na hora, mesmo
+// se a suspensão aconteceu com a pessoa já dentro do sistema.
+let onTenantSuspended: (() => void) | null = null;
+export function setTenantSuspendedHandler(handler: (() => void) | null): void {
+  onTenantSuspended = handler;
+}
+
+export function isTenantSuspendedError(err: unknown): boolean {
+  return err instanceof ApiError && err.code === "TENANT_SUSPENDED";
+}
+
 interface RequestOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
@@ -153,6 +166,7 @@ export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T
   try {
     return await rawRequest<T>(path, opts);
   } catch (err) {
+    if (isTenantSuspendedError(err)) onTenantSuspended?.();
     const is401 = err instanceof ApiError && err.status === 401;
     if (!is401 || opts.auth === false) throw err;
     // Access token vencido (15 min): renova e tenta de novo uma vez só.
@@ -162,7 +176,12 @@ export async function api<T>(path: string, opts: RequestOptions = {}): Promise<T
       onSessionExpired?.();
       throw new ApiError(401, "session_expired", "Sua sessão expirou. Faça login novamente.");
     }
-    return rawRequest<T>(path, opts);
+    try {
+      return await rawRequest<T>(path, opts);
+    } catch (retryErr) {
+      if (isTenantSuspendedError(retryErr)) onTenantSuspended?.();
+      throw retryErr;
+    }
   }
 }
 

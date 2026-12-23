@@ -348,6 +348,151 @@ origens liberadas vêm de `CORS_ORIGINS` (lista separada por vírgula; padrão
 headers `Authorization`/`Content-Type`/`X-Signature`. Origem fora da lista
 não recebe headers de liberação.
 
+## Endpoints (fase 5 — dashboard, admin da plataforma, convites, senha)
+
+Dashboard do estabelecimento, área do admin da plataforma
+(`platform_role`), status/plano do tenant com suspensão, convite de
+membro por link e recuperação de senha. Migration `0006`.
+
+**Admin da plataforma:** bootstrap só pela env
+`PLATFORM_ADMIN_EMAILS` (lista separada por vírgula,
+case-insensitive), aplicada no **cadastro e no login** — promove
+`platform_role='admin'`. Não há endpoint público para virar admin e
+tirar o e-mail da lista **não rebaixa** quem já foi promovido
+(rebaixar é manual no banco). Quem não é admin (inclusive `owner` de
+tenant) recebe `404` em `/admin/*`; sem token, `401`.
+
+**Tenant suspenso** (`status='suspended'`, via admin): todas as rotas
+`/tenants/:id/*` respondem `403`
+`{error:{code:"TENANT_SUSPENDED",...}}` para membros (inclusive
+leitura e SSE); não-membro continua `404`. Login, `GET /me`,
+`GET/POST /tenants` e `/admin/*` seguem funcionando e os dados são
+preservados — reativar libera tudo de novo. `plan`
+(`trial|basico|pro`) e `trialEndsAt` são informativos nesta fase:
+não há suspensão automática por trial vencido nem limite por plano.
+
+`GET /me` (e login/registro/lista de tenants) passa a incluir
+`user.platformRole` e, por tenant, `status`, `plan` e `trialEndsAt`
+(além de `id/name/slug/role`).
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET | `/tenants/:tenantId/dashboard?range=hoje\|7d\|30d&tz=America/Sao_Paulo` | dashboard (ver abaixo); `range` padrão `hoje`, `tz` padrão `America/Sao_Paulo` |
+| GET | `/admin/overview` | só admin: tenants/users/orders/volume (hoje e 30d, fuso `America/Sao_Paulo`) |
+| GET | `/admin/tenants?search=&status=&plan=&page=1&pageSize=20` | só admin: lista paginada (`pageSize` 1–100), busca em nome/slug, ordenada por `createdAt` desc |
+| GET | `/admin/tenants/:id` | só admin: detalhe + membros resumidos |
+| PATCH | `/admin/tenants/:id` | só admin: `{status?, plan?, trialEndsAt?}` (`trialEndsAt: null` limpa) → `{tenant}`; auditoria por campo alterado |
+| POST | `/tenants/:tenantId/invites` | owner/manager (só owner convida `owner`): `{email, role}` → `201 {invite, token}` |
+| GET | `/tenants/:tenantId/invites` | owner/manager: convites pendentes (sem token) |
+| DELETE | `/tenants/:tenantId/invites/:inviteId` | owner/manager revoga (`204`); convite de `owner` só owner revoga |
+| GET | `/public/invites/:token` | sem auth: `{tenantName, email, role, expiresAt}` |
+| POST | `/public/invites/:token/accept` | autenticado; e-mail precisa bater → `201 {ok, tenant, role}` |
+| POST | `/auth/forgot` | `{email}` → sempre `200 {ok:true}` (não revela existência) |
+| POST | `/auth/reset` | `{token, newPassword}` → `200 {ok:true}`; token inválido/expirado/usado → `400 invalid_token` |
+
+**Dashboard** — acesso: `owner`/`manager` qualquer `range`;
+`cashier` só `range=hoje` (`403` nos demais); `waiter`/`kitchen`
+`403`; não-membro `404`. Valores em centavos. Vendas = comandas
+**fechadas** no período (`closedAt`, total cobrado); períodos são
+dias de calendário no `tz` (`7d`/`30d` = últimos 7/30 dias incluindo
+hoje; `period.to`/`previousPeriod.to` exclusivos):
+
+```json
+{ "range": "hoje", "tz": "America/Sao_Paulo",
+  "period": {"from": "...", "to": "..."},
+  "previousPeriod": {"from": "...", "to": "..."},
+  "sales": {"totalCents": 0, "previousTotalCents": 0,
+            "changePct": 50.0, "ordersClosed": 0,
+            "previousOrdersClosed": 0, "avgTicketCents": 0},
+  "openOrders": {"count": 0, "totalCents": 0},
+  "tables": {"occupied": 0, "total": 0},
+  "paymentsByMethod": [{"method": "cash", "totalCents": 0, "count": 1}],
+  "salesSeries": [{"bucket": "...", "totalCents": 0, "orders": 0}],
+  "topProducts": [{"productId": "...", "name": "...",
+                   "quantity": 0, "revenueCents": 0}],
+  "kitchen": {"itemsByStation": [{"station": "kitchen", "pending": 0,
+              "preparing": 0, "ready": 0, "delivered": 0}],
+              "avgPrepSeconds": 450.0},
+  "cash": {"open": true, "sessionId": "...", "openedAt": "...",
+           "expectedCents": 0} }
+```
+
+Regras: `changePct` é `null` se o período anterior vendeu 0;
+`avgTicketCents` é 0 sem vendas. `salesSeries`: `hoje` por **hora**
+(todas as horas do dia até agora, mesmo sem venda), `7d`/`30d` por
+**dia**; `bucket` é o ISO do início da hora/dia no `tz`.
+`paymentsByMethod` traz só métodos com pagamento no período, com
+`cash` **líquido de troco** (a soma bate com `sales.totalCents`);
+pagamento estornado não conta. `topProducts` (top 5) é a receita
+bruta dos itens das comandas fechadas no período (sem
+desconto/taxa). `kitchen.itemsByStation` é o snapshot atual das
+comandas abertas (`kitchen`/`bar`/`counter`); `avgPrepSeconds` é a
+média `readyAt − startedAt` dos itens que ficaram prontos no período
+(`null` sem nenhum). `tables.occupied` = mesas ativas em atendimento
+(`occupied`/`waiting_service`/`waiting_order`/`bill_requested`),
+`total` = mesas ativas. `cash` sem sessão aberta é só
+`{open:false}`; `expectedCents` é o esperado em gaveta da sessão
+(mesma conta do resumo de caixa). A agregação é compartilhada
+(`src/analytics.ts`): MemoryStore e PgStore buscam as linhas do
+período e chamam o mesmo cálculo.
+
+**Admin** — `GET /admin/overview` →
+`{tenants:{total,active,suspended,byPlan:{trial,basico,pro}},
+users:{total}, orders:{today,last30d},
+volumeCents:{today,last30d}}` (comandas fechadas; hoje/30d em
+`America/Sao_Paulo`). Item de `/admin/tenants`:
+`{id, name, slug, status, plan, trialEndsAt, createdAt,
+owner:{id,name,email}|null, membersCount, tablesCount,
+lastActivityAt, sales30dCents}` — `owner` é o owner mais antigo,
+`lastActivityAt` é a última comanda/auditoria do tenant (ou a
+criação), `sales30dCents` soma as fechadas dos últimos 30 dias. O
+detalhe adiciona `members:[{userId,name,email,role}]` e o `PATCH`
+devolve esse mesmo detalhe em `{tenant}`.
+
+**Convites** — token opaco guardado só como hash, expira em **7
+dias**, em claro só na resposta da criação (quem convida compartilha
+o link; não há envio de e-mail do convite nesta fase). Novo convite
+para o mesmo e-mail revoga o pendente anterior; convidar quem já é
+membro → `409`. `invite` = `{id, email, role, expiresAt, createdAt,
+createdBy}`. No público, token inválido/expirado/revogado/usado é
+sempre `404` genérico; aceite com e-mail divergente → `403`, já
+membro → `409`. Rate-limit por IP+token (60/min), mesmo padrão do QR.
+
+**Recuperação de senha** — `POST /auth/forgot` sempre responde
+`200 {ok:true}`; se o e-mail existe, cria token (hash, **1h**, só o
+mais novo vale) e "envia" pelo adaptador de e-mail
+(`src/email.ts`, interface `EmailAdapter`). Hoje só há o adaptador
+de **log/dev**: fora de produção ele escreve o link
+`{APP_BASE_URL}/redefinir-senha/<token>` no log do servidor; em
+produção (`NODE_ENV=production`) sem provedor real configurado, loga
+só um aviso **sem link/token** (o e-mail não sai — provedor real
+entra implementando `EmailAdapter`). `POST /auth/reset` usa a mesma
+política de senha do cadastro, marca o token usado e revoga **todos
+os refresh tokens** do usuário (access token já emitido vale até
+expirar, ≤15 min). `forgot`/`reset` têm rate-limit por IP+e-mail /
+IP+token (10/15 min → `429`).
+
+```bash
+# Dashboard de hoje e visão da plataforma
+curl -s "localhost:3333/tenants/$TENANT_ID/dashboard?range=7d" \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+curl -s localhost:3333/admin/overview \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN"
+# Suspender / reativar um estabelecimento
+curl -s -X PATCH localhost:3333/admin/tenants/$TENANT_ID \
+  -H "Authorization: Bearer $ADMIN_ACCESS_TOKEN" \
+  -H 'content-type: application/json' -d '{ "status": "suspended" }'
+# Convidar membro por link (token só nesta resposta)
+curl -s -X POST localhost:3333/tenants/$TENANT_ID/invites \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{ "email": "garcom@exemplo.com", "role": "waiter" }'
+# Esqueci minha senha (resposta sempre genérica)
+curl -s -X POST localhost:3333/auth/forgot \
+  -H 'content-type: application/json' \
+  -d '{ "email": "julio@exemplo.com" }'
+```
+
 ## Exemplos
 
 ```bash
@@ -402,7 +547,8 @@ curl -s -X PATCH localhost:3333/tenants/$TENANT_ID/tables/$TABLE_ID \
 migrations/        SQL versionado (0001 fundação, 0002 catálogo+salão,
                    0003 unicidade case-insensitive de nomes/label,
                    0004 comandas/itens/pagamentos/caixa/token QR,
-                   0005 integrações/intents/fiscal/print + NCM/CFOP/CSOSN)
+                   0005 integrações/intents/fiscal/print + NCM/CFOP/CSOSN,
+                   0006 platform_role/status/plano/convites/reset)
 src/app.ts         rotas Fastify + autorização por papel + CORS
 src/store.ts       interface de persistência
 src/pg-store.ts    PostgreSQL (produção, DATABASE_URL)
@@ -411,10 +557,16 @@ src/security.ts    scrypt, JWT HS256, refresh tokens, ticket SSE
 src/events.ts      barramento SSE em memória (pub/sub futuro)
 src/integrations.ts adaptadores fase 4: BR Code Pix, TEF/fiscal
                    simulados, snapshot fiscal/DANFE, ESC/POS, HMAC
+src/analytics.ts   fase 5: períodos por fuso + agregação compartilhada
+                   do dashboard/admin (MemoryStore e PgStore)
+src/email.ts       fase 5: EmailAdapter + implementação log/dev
+                   (link de recuperação só fora de produção)
 src/migrate.ts     runner de migrations
 test/api.test.ts   testes de auth, isolamento e papéis
 test/catalog-salon.test.ts  testes de catálogo/salão, isolamento e CORS
 test/orders-pdv-kds.test.ts  fase 3: fluxo, papéis, QR, caixa, SSE
 test/payments-fiscal.test.ts fase 4: BR Code, webhook, TEF, fiscal,
                    impressão, isolamento (store em memória)
+test/platform-dashboard.test.ts fase 5: dashboard, admin/suspensão,
+                   convites, recuperação de senha (store em memória)
 ```

@@ -52,8 +52,8 @@ npm run preview     # serve o dist/ na porta 5173
   e criação de novo estabelecimento. Quem não é `owner`/`manager` vê
   catálogo e salão em **modo leitura** (sem botões de escrita; a API
   continua impondo a regra).
-- **Início** — resumo com contagens (categorias, produtos, áreas, mesas)
-  e mesas por status.
+- **Início** — na fase 2 era um resumo com contagens; a fase 5 trocou
+  pelo dashboard (abaixo).
 - **Catálogo** — categorias (CRUD, ordem, ativar/desativar, exclusão com
   confirmação e tratamento do 409 quando há produtos) e produtos (busca,
   filtro por categoria e praça, preço em R$ convertido para centavos,
@@ -121,23 +121,83 @@ npm run preview     # serve o dist/ na porta 5173
   enquanto estiver fora, indicador "Tempo real/Reconectando…" e toast
   para `alert.call_waiter`/`alert.bill_requested`.
 
+## O que tem (fase 5)
+
+- **Dashboard no Início** — saudação, estabelecimento, papel e plano
+  (com fim do trial). Dono/gerente escolhe **Hoje / 7 dias / 30 dias**;
+  caixa vê só Hoje (os outros períodos ficam desabilitados com a
+  explicação); garçom/cozinha veem uma home simplificada de atalhos,
+  sem chamar o dashboard (a API responderia 403). Cards: vendas do
+  período com variação % vs. anterior, comandas fechadas, ticket médio,
+  comandas abertas agora + valor em aberto, mesas ocupadas/total e
+  caixa aberto com o esperado (cards de abertas/mesas/caixa levam às
+  telas). Gráfico de barras em CSS próprio (por hora hoje, por dia em
+  7/30d) com eixo máx/0, tooltip por barra e rótulos espaçados; top 5
+  produtos, vendas por forma de pagamento (com %) e cozinha/bar
+  (itens por status em cada praça + tempo médio de preparo). Atualiza
+  ao vivo pelo SSE existente (debounce + polling de reserva + toasts de
+  alerta) e tem botão **Atualizar**; erro de atualização mantém os
+  últimos números com aviso, período sem vendas mostra mensagem
+  amigável e gráfico zerado. O fuso do navegador vai como `tz` para
+  "hoje" bater com o relógio local.
+- **Estabelecimento suspenso** — se o tenant ativo vier `suspended` no
+  `/me` ou qualquer rota responder `403 TENANT_SUSPENDED` (detectado no
+  cliente HTTP), o shell troca as telas por um aviso claro
+  ("estabelecimento suspenso, fale com o suporte"), com **Verificar de
+  novo** (relê o `/me`), troca de estabelecimento e sair. O seletor e a
+  tela de escolha marcam quem está suspenso e o plano de cada um.
+- **Admin da plataforma** — item **Admin** (selo "Plataforma") só para
+  `platformRole === "admin"`; alcançável também sem estabelecimento
+  próprio e com o tenant ativo suspenso (para reativar). Overview
+  (estabelecimentos total/ativos/suspensos, por plano, usuários,
+  comandas e volume hoje/30d), tabela com busca (debounce), filtros de
+  status/plano e paginação; clicar abre o detalhe (dono, criação,
+  equipe/mesas, vendas 30d, última atividade, lista de membros) com
+  **suspender** (com confirmação) / reativar e troca de plano + data de
+  fim do trial. Mexer no tenant em que você está reflete no shell na
+  hora.
+- **Equipe: convite por link** — dono/gerente gera convite
+  (e-mail + papel) e recebe o link copiável `{origem}/convite/:token`
+  (o token só aparece na criação), com lista de pendentes (validade,
+  selo de vencido) e revogar com confirmação. O adicionar membro por
+  e-mail de quem já tem conta continua igual.
+- **Senha** — "Esqueci minha senha" no login leva ao formulário de
+  e-mail com mensagem genérica de sucesso (não revela se a conta
+  existe). A página pública `/redefinir-senha/:token` pede senha nova
+  + confirmação e leva ao login; token inválido/vencido mostra aviso
+  amigável. O formato que a API monta no e-mail,
+  `/reset-password?token=...`, abre a mesma página.
+- **Convite público** — `/convite/:token` mostra estabelecimento,
+  papel, e-mail e validade. Logado com o mesmo e-mail: botão aceitar
+  entra no tenant. Deslogado: login/cadastro embutido com o e-mail do
+  convite travado, aceitando sem sair da página (o cadastro cria conta
+  + um estabelecimento próprio, como sempre, e o convite é aceito em
+  seguida). E-mail divergente mostra aviso com "sair e entrar com
+  outro e-mail". Link inválido/vencido/revogado: mensagem amigável
+  (a API responde 404 genérico).
+
 ## Estrutura
 
 ```
 index.html          entrada (título, favicon olho+check)
-src/main.tsx        bootstrap React + rota pública /menu/:token
+src/main.tsx        bootstrap React + rotas públicas /menu/:token,
+                    /convite/:token, /redefinir-senha/:token
+                    (+ /reset-password?token= do e-mail da API)
 src/App.tsx         shell autenticado, navegação, troca de estabelecimento
-src/auth.tsx        sessão (login/cadastro/logout, tenant ativo)
+src/auth.tsx        sessão (login/cadastro/logout, tenant ativo,
+                    platformRole/plano/status, tenant suspenso)
 src/api.ts          cliente HTTP + refresh automático no 401 (+ details)
 src/resources.ts    chamadas tipadas (catálogo/salão/equipe/comandas/KDS/
-                    caixa/QR/cardápio público/ticket SSE)
+                    caixa/QR/cardápio público/ticket SSE/dashboard/
+                    admin/convites/senha)
 src/realtime.ts     hook SSE por tenant (reconexão + polling de reserva)
 src/types.ts        tipos e rótulos do contrato da API
 src/lib.ts          formatação (R$ <-> centavos, tempos decorridos)
 src/components.tsx  logo, modal, confirmação, toast, estados de lista
-src/pages/          AuthPage, HomePage, PdvPage, OrderModal, KdsPage,
-                    CatalogPage, SalonPage, TableQrModal, CashPage,
-                    TeamPage, PublicMenuPage
+src/pages/          AuthPage (+ AuthForm embutível), HomePage (dashboard),
+                    AdminPage, PublicAuthPages (convite/redefinir senha),
+                    PdvPage, OrderModal, KdsPage, CatalogPage, SalonPage,
+                    TableQrModal, CashPage, TeamPage, PublicMenuPage
 src/styles.css      identidade visual completa (CSS próprio)
 ```
 
@@ -145,9 +205,11 @@ src/styles.css      identidade visual completa (CSS próprio)
 
 - Sem roteador: a navegação interna é por estado (recarregar volta ao
   Início — ou ao KDS, para cozinha — mantendo sessão e estabelecimento).
-  A única URL de verdade é o cardápio público `/menu/:token`; ao hospedar,
-  o servidor precisa devolver o `index.html` para esse caminho (fallback
-  de SPA), senão o QR abre 404.
+  As URLs de verdade são as públicas com token: `/menu/:token`,
+  `/convite/:token`, `/redefinir-senha/:token` e
+  `/reset-password?token=...`; ao hospedar, o servidor precisa devolver
+  o `index.html` para esses caminhos (fallback de SPA), senão QR,
+  convite e link de senha abrem 404.
 - Ainda não é PWA/offline-first — a fila local desenhada na arquitetura
   entra numa fase seguinte. Sem rede, o tempo real cai para polling e as
   telas mostram o erro da API.

@@ -5,12 +5,18 @@ import {
   CATEGORY_HAS_PRODUCTS_MSG, DUPLICATE_AREA_MSG, DUPLICATE_CATEGORY_MSG,
   DUPLICATE_TABLE_MSG, OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG,
 } from "./store.js";
+import {
+  adminWindows, computeAdminOverview, computeDashboard, dashboardPeriod,
+  toAdminTenantSummary, type AdminTenantRaw,
+} from "./analytics.js";
 import type {
-  Area, AreaInput, AreaPatch, CashMovement, CashMovementKind, CashSession,
+  AdminTenantFilters, AdminTenantPatch, Area, AreaInput, AreaPatch,
+  CashMovement, CashMovementKind, CashSession, DashboardRange,
   CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
   FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
-  IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberView,
-  Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
+  IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberInvite,
+  MemberView, Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
+  PasswordReset, PlatformRole,
   OrderStatus, OrderType, OrderView, Payment, PaymentInput,
   PaymentIntent, PaymentIntentInput, PaymentMethod, PrintJob,
   PrintJobInput, PrintJobStatus, Product, ProductFilters, ProductInput,
@@ -48,6 +54,8 @@ export class MemoryStore implements Store {
   paymentIntents: PaymentIntent[] = [];
   fiscalDocuments: FiscalDocument[] = [];
   printJobs: PrintJob[] = [];
+  memberInvites: MemberInvite[] = [];
+  passwordResets: PasswordReset[] = [];
   auditLog: Array<Record<string, unknown>> = [];
 
   async ping() { return true; }
@@ -63,11 +71,13 @@ export class MemoryStore implements Store {
     const now = new Date();
     const user: User = {
       id: randomUUID(), email: input.email, name: input.name,
-      passwordHash: input.passwordHash, createdAt: now,
+      passwordHash: input.passwordHash, platformRole: "none",
+      createdAt: now,
     };
     const tenant: Tenant = {
       id: randomUUID(), name: input.tenantName, slug: input.tenantSlug,
-      createdAt: now,
+      status: "active", plan: "trial", trialEndsAt: null,
+      createdAt: now, updatedAt: now,
     };
     const membership: Membership = {
       tenantId: tenant.id, userId: user.id, role: "owner", createdAt: now,
@@ -94,7 +104,10 @@ export class MemoryStore implements Store {
     if ([...this.tenants.values()].some((t) => t.slug === slug))
       throw conflict("Slug de estabelecimento já em uso");
     const now = new Date();
-    const tenant: Tenant = { id: randomUUID(), name, slug, createdAt: now };
+    const tenant: Tenant = {
+      id: randomUUID(), name, slug, status: "active", plan: "trial",
+      trialEndsAt: null, createdAt: now, updatedAt: now,
+    };
     const membership: Membership = {
       tenantId: tenant.id, userId, role: "owner", createdAt: now,
     };
@@ -1051,6 +1064,272 @@ export class MemoryStore implements Store {
     if (status === "printed") job.printedAt = new Date();
     job.updatedAt = touch(job.updatedAt);
     return { ...job };
+  }
+
+  // ---- Plataforma/dashboard/admin/convites/reset (fase 5) ----
+
+  async setPlatformRole(userId: string, role: PlatformRole) {
+    const user = this.users.get(userId);
+    if (!user) return null;
+    user.platformRole = role;
+    return { ...user };
+  }
+
+  async getDashboard(
+    tenantId: string, range: DashboardRange, tz: string, now: Date,
+  ) {
+    const period = dashboardPeriod(range, tz, now);
+    const closed = this.orders.filter((o) =>
+      o.tenantId === tenantId && o.status === "closed" && o.closedAt &&
+      o.closedAt >= period.previousFrom && o.closedAt < period.to);
+    const closedCurrentIds = new Set(closed
+      .filter((o) => o.closedAt! >= period.from)
+      .map((o) => o.id));
+    const openOrders = this.orders.filter(
+      (o) => o.tenantId === tenantId && o.status === "open");
+    const openOrderIds = new Set(openOrders.map((o) => o.id));
+    const session = await this.getCurrentCashSession(tenantId);
+    const cash = session
+      ? {
+          open: true, sessionId: session.id,
+          openedAt: session.openedAt.toISOString(),
+          expectedCents: (await this.cashSummary(tenantId, session))
+            .expectedCashCents,
+        }
+      : { open: false };
+    return computeDashboard(range, tz, now, {
+      closedOrders: closed.map((o) => ({
+        id: o.id, totalCents: o.totalCents,
+        changeCents: o.changeCents, closedAt: o.closedAt!,
+      })),
+      payments: this.payments
+        .filter((p) => p.tenantId === tenantId &&
+          closedCurrentIds.has(p.orderId) && p.reversedAt === null)
+        .map((p) => ({
+          orderId: p.orderId, method: p.method,
+          amountCents: p.amountCents,
+        })),
+      closedItems: this.orderItems
+        .filter((i) => i.tenantId === tenantId &&
+          closedCurrentIds.has(i.orderId) && i.status !== "cancelled")
+        .map((i) => ({
+          productId: i.productId, productName: i.productName,
+          quantity: i.quantity, unitPriceCents: i.unitPriceCents,
+        })),
+      openItems: this.orderItems
+        .filter((i) => i.tenantId === tenantId &&
+          openOrderIds.has(i.orderId) && i.status !== "cancelled")
+        .map((i) => ({ station: i.station, status: i.status })),
+      prepItems: this.orderItems
+        .filter((i) => i.tenantId === tenantId && i.readyAt &&
+          i.readyAt >= period.from && i.readyAt < period.to)
+        .map((i) => ({ startedAt: i.startedAt, readyAt: i.readyAt })),
+      openOrders: openOrders.map((o) => ({
+        totalCents: this.orderItems
+          .filter((i) => i.tenantId === tenantId && i.orderId === o.id &&
+            i.status !== "cancelled")
+          .reduce((s, i) => s + i.quantity * i.unitPriceCents, 0),
+      })),
+      tables: this.tables
+        .filter((t) => t.tenantId === tenantId)
+        .map((t) => ({ status: t.status, active: t.active })),
+      cash,
+    });
+  }
+
+  async adminOverview(now: Date) {
+    const windows = adminWindows(now);
+    return computeAdminOverview({
+      tenants: [...this.tenants.values()]
+        .map((t) => ({ status: t.status, plan: t.plan })),
+      usersTotal: this.users.size,
+      closedLast30d: this.orders
+        .filter((o) => o.status === "closed" && o.closedAt &&
+          o.closedAt >= windows.last30From && o.closedAt < windows.last30To)
+        .map((o) => ({ totalCents: o.totalCents, closedAt: o.closedAt! })),
+      now,
+    });
+  }
+
+  private adminTenantRaw(tenant: Tenant, now: Date): AdminTenantRaw {
+    const windows = adminWindows(now);
+    const members = this.memberships
+      .filter((m) => m.tenantId === tenant.id)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+    const ownerMembership = members.find((m) => m.role === "owner");
+    const ownerUser = ownerMembership
+      ? this.users.get(ownerMembership.userId) : undefined;
+    const activityDates = [
+      tenant.createdAt,
+      ...this.orders.filter((o) => o.tenantId === tenant.id)
+        .map((o) => o.updatedAt),
+      ...this.auditLog
+        .filter((a) => a.tenantId === tenant.id)
+        .map((a) => a.at as Date),
+    ];
+    return {
+      tenant,
+      owner: ownerUser
+        ? { id: ownerUser.id, name: ownerUser.name, email: ownerUser.email }
+        : null,
+      membersCount: members.length,
+      tablesCount: this.tables.filter(
+        (t) => t.tenantId === tenant.id).length,
+      lastActivityAt: new Date(
+        Math.max(...activityDates.map((d) => d.getTime()))),
+      sales30dCents: this.orders
+        .filter((o) => o.tenantId === tenant.id &&
+          o.status === "closed" && o.closedAt &&
+          o.closedAt >= windows.last30From &&
+          o.closedAt < windows.last30To)
+        .reduce((s, o) => s + o.totalCents, 0),
+    };
+  }
+
+  async listAdminTenants(filters: AdminTenantFilters, now: Date) {
+    const search = filters.search?.toLowerCase();
+    const filtered = [...this.tenants.values()]
+      .filter((t) => !search ||
+        t.name.toLowerCase().includes(search) ||
+        t.slug.toLowerCase().includes(search))
+      .filter((t) => !filters.status || t.status === filters.status)
+      .filter((t) => !filters.plan || t.plan === filters.plan)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() ||
+        a.name.localeCompare(b.name));
+    const start = (filters.page - 1) * filters.pageSize;
+    return {
+      items: filtered.slice(start, start + filters.pageSize)
+        .map((t) => toAdminTenantSummary(this.adminTenantRaw(t, now))),
+      total: filtered.length,
+    };
+  }
+
+  async getAdminTenant(tenantId: string, now: Date) {
+    const tenant = this.tenants.get(tenantId);
+    if (!tenant) return null;
+    const members = await this.listMembers(tenantId);
+    return {
+      ...toAdminTenantSummary(this.adminTenantRaw(tenant, now)),
+      members: members.map((m) => ({
+        userId: m.user.id, name: m.user.name,
+        email: m.user.email, role: m.role,
+      })),
+    };
+  }
+
+  async updateTenantAdmin(tenantId: string, patch: AdminTenantPatch) {
+    const tenant = this.tenants.get(tenantId);
+    if (!tenant) return null;
+    if (patch.status !== undefined) tenant.status = patch.status;
+    if (patch.plan !== undefined) tenant.plan = patch.plan;
+    if (patch.trialEndsAt !== undefined)
+      tenant.trialEndsAt = patch.trialEndsAt;
+    tenant.updatedAt = touch(tenant.updatedAt);
+    return { ...tenant };
+  }
+
+  private invitePending(invite: MemberInvite, now = new Date()) {
+    return !invite.usedAt && !invite.revokedAt &&
+      invite.expiresAt.getTime() > now.getTime();
+  }
+
+  async createMemberInvite(tenantId: string, input: {
+    email: string; role: Role; tokenHash: string;
+    expiresAt: Date; createdBy: string;
+  }) {
+    const now = new Date();
+    // Só o link mais novo vale p/ o mesmo e-mail neste tenant.
+    for (const old of this.memberInvites) {
+      if (old.tenantId === tenantId && old.email === input.email &&
+          this.invitePending(old, now))
+        old.revokedAt = now;
+    }
+    const invite: MemberInvite = {
+      id: randomUUID(), tenantId, email: input.email, role: input.role,
+      tokenHash: input.tokenHash, expiresAt: input.expiresAt,
+      usedAt: null, revokedAt: null, createdBy: input.createdBy,
+      createdAt: now,
+    };
+    this.memberInvites.push(invite);
+    return { ...invite };
+  }
+
+  async listPendingMemberInvites(tenantId: string) {
+    return this.memberInvites
+      .filter((i) => i.tenantId === tenantId && this.invitePending(i))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .map((i) => ({ ...i }));
+  }
+
+  async getMemberInvite(tenantId: string, inviteId: string) {
+    const invite = this.memberInvites.find(
+      (i) => i.tenantId === tenantId && i.id === inviteId);
+    return invite ? { ...invite } : null;
+  }
+
+  async revokeMemberInvite(tenantId: string, inviteId: string) {
+    const invite = this.memberInvites.find(
+      (i) => i.tenantId === tenantId && i.id === inviteId);
+    if (!invite || !this.invitePending(invite)) return false;
+    invite.revokedAt = new Date();
+    return true;
+  }
+
+  async findMemberInviteByTokenHash(hash: string) {
+    const invite = this.memberInvites.find((i) => i.tokenHash === hash);
+    if (!invite) return null;
+    const tenant = this.tenants.get(invite.tenantId);
+    if (!tenant) return null;
+    return { invite: { ...invite }, tenant: { ...tenant } };
+  }
+
+  async acceptMemberInvite(inviteId: string, userId: string) {
+    const invite = this.memberInvites.find((i) => i.id === inviteId);
+    if (!invite || !this.invitePending(invite)) return null;
+    if (await this.getMembership(invite.tenantId, userId))
+      throw conflict("Você já é membro deste estabelecimento");
+    const now = new Date();
+    const membership: Membership = {
+      tenantId: invite.tenantId, userId, role: invite.role,
+      createdAt: now,
+    };
+    this.memberships.push(membership);
+    invite.usedAt = now;
+    return { invite: { ...invite }, membership: { ...membership } };
+  }
+
+  async createPasswordReset(
+    userId: string, tokenHash: string, expiresAt: Date,
+  ) {
+    const now = new Date();
+    // Só o link mais novo vale: invalida os anteriores não usados.
+    for (const old of this.passwordResets) {
+      if (old.userId === userId && !old.usedAt) old.usedAt = now;
+    }
+    const reset: PasswordReset = {
+      id: randomUUID(), userId, tokenHash, expiresAt,
+      usedAt: null, createdAt: now,
+    };
+    this.passwordResets.push(reset);
+    return { ...reset };
+  }
+
+  async findPasswordResetByTokenHash(hash: string) {
+    const reset = this.passwordResets.find((r) => r.tokenHash === hash);
+    return reset ? { ...reset } : null;
+  }
+
+  async consumePasswordReset(resetId: string, newPasswordHash: string) {
+    const reset = this.passwordResets.find((r) => r.id === resetId);
+    if (!reset || reset.usedAt ||
+        reset.expiresAt.getTime() <= Date.now())
+      return false;
+    const user = this.users.get(reset.userId);
+    if (!user) return false;
+    reset.usedAt = new Date();
+    user.passwordHash = newPasswordHash;
+    await this.revokeAllRefreshTokens(reset.userId);
+    return true;
   }
 
   async audit(
