@@ -72,28 +72,83 @@ npm run preview     # serve o dist/ na porta 5173
   no celular. Estados de carregando/erro/vazio em todas as listas,
   formulários em modal e confirmações em diálogo.
 
+## O que tem (fase 3)
+
+- **Navegação** — Início, PDV, KDS, Catálogo, Salão, Caixa e Equipe.
+  Papel `kitchen` cai direto no KDS (marcado "principal" na navegação);
+  Caixa aparece como "restrito" para garçom/cozinha e a tela explica a
+  regra (fechar conta e operar caixa é de dono/gerente/caixa; o servidor
+  continua sendo a autoridade).
+- **PDV** — mapa ou lista de mesas com cor por status (verde livre,
+  cinza ocupada, âmbar esperando, azul conta pedida, roxo reservada),
+  total aberto e tempo de comanda; mesa livre abre comanda, ocupada abre
+  a existente (inclusive no 409 de corrida, via `details.orderId`).
+  Comandas de balcão/retirada/delivery com nome do cliente opcional e
+  lista das abertas fora de mesa.
+- **Comanda** (modal grande) — itens agrupados por status com praça e
+  selo "via QR", lançamento com busca + categorias, quantidade e
+  observação, cancelar item pendente, transferir de mesa, pedir a conta
+  e cancelar a comanda (dono/gerente, com confirmação e motivo).
+  Fechamento: desconto em % ou R$, taxa de serviço (padrão 10%,
+  editável), divisão por N com valor por pessoa, pagamentos múltiplos
+  com atalho "restante", troco calculado e confirmação com resumo.
+  A prévia calcula desconto sobre o subtotal e taxa sobre
+  (subtotal − desconto); o valor que vale é o retornado pela API.
+  Item não entregue bloqueia o fechamento na tela (o servidor também
+  recusa com 409).
+- **KDS** — colunas Pendente/Preparando/Pronto, filtro por praça
+  (todas/cozinha/bar/balcão), cartão com mesa ou tipo, quantidade,
+  observação destacada, tempo decorrido ao vivo (âmbar > 10min,
+  vermelho > 20min) e botão grande de avançar para toque.
+- **Caixa** — abrir turno com fundo, sangria/suprimento com valor e
+  motivo, resumo do turno (vendas por método, esperado em dinheiro,
+  comandas fechadas) e fechamento informando o contado, com diferença
+  antes e depois de confirmar.
+- **QR da mesa** (Salão, dono/gerente) — link completo copiável, imagem
+  do QR (lib leve `qrcode`, carregada sob demanda) com download em PNG
+  e rotação do token com aviso de que o antigo para de funcionar.
+  Token existente não exibível (`token: null, exists: true`) é explicado
+  na tela: só rotacionando dá para ver um novo.
+- **Cardápio público** — `/menu/:token` sem login (detectado no
+  `main.tsx`, sem roteador): nome do estabelecimento, mesa, cardápio por
+  categoria com preços, montar pedido com quantidades e observações,
+  enviar, confirmação, chamar garçom e pedir a conta (com espera de 20s
+  entre chamados). Mobile-first.
+- **Tempo real** — SSE por estabelecimento nas telas PDV, KDS, Salão e
+  Caixa: ticket via `POST /events/ticket`, `EventSource`, recarregamento
+  com debounce, reconexão com ticket novo e backoff, polling de 15s
+  enquanto estiver fora, indicador "Tempo real/Reconectando…" e toast
+  para `alert.call_waiter`/`alert.bill_requested`.
+
 ## Estrutura
 
 ```
 index.html          entrada (título, favicon olho+check)
-src/main.tsx        bootstrap React
+src/main.tsx        bootstrap React + rota pública /menu/:token
 src/App.tsx         shell autenticado, navegação, troca de estabelecimento
 src/auth.tsx        sessão (login/cadastro/logout, tenant ativo)
-src/api.ts          cliente HTTP + refresh automático no 401
-src/resources.ts    chamadas tipadas de catálogo/salão/equipe
+src/api.ts          cliente HTTP + refresh automático no 401 (+ details)
+src/resources.ts    chamadas tipadas (catálogo/salão/equipe/comandas/KDS/
+                    caixa/QR/cardápio público/ticket SSE)
+src/realtime.ts     hook SSE por tenant (reconexão + polling de reserva)
 src/types.ts        tipos e rótulos do contrato da API
-src/lib.ts          formatação (R$ <-> centavos)
+src/lib.ts          formatação (R$ <-> centavos, tempos decorridos)
 src/components.tsx  logo, modal, confirmação, toast, estados de lista
-src/pages/          AuthPage, HomePage, CatalogPage, SalonPage, TeamPage
+src/pages/          AuthPage, HomePage, PdvPage, OrderModal, KdsPage,
+                    CatalogPage, SalonPage, TableQrModal, CashPage,
+                    TeamPage, PublicMenuPage
 src/styles.css      identidade visual completa (CSS próprio)
 ```
 
 ## Limitações conhecidas
 
-- Sem roteador: a navegação é por estado (recarregar volta ao Início,
-  mantendo sessão e estabelecimento). Rotas/URLs entram quando houver
-  telas compartilháveis (cardápio QR, KDS).
-- Ainda não é PWA/offline-first — isso entra na fase 3 (pedidos), junto
-  com a fila local desenhada na arquitetura.
+- Sem roteador: a navegação interna é por estado (recarregar volta ao
+  Início — ou ao KDS, para cozinha — mantendo sessão e estabelecimento).
+  A única URL de verdade é o cardápio público `/menu/:token`; ao hospedar,
+  o servidor precisa devolver o `index.html` para esse caminho (fallback
+  de SPA), senão o QR abre 404.
+- Ainda não é PWA/offline-first — a fila local desenhada na arquitetura
+  entra numa fase seguinte. Sem rede, o tempo real cai para polling e as
+  telas mostram o erro da API.
 - O status "estourado" (vermelho) ainda não existe na API; aparece só na
   legenda como reserva para os alertas da fase da câmera.

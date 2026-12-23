@@ -10,7 +10,7 @@
 // - Erros da API vêm como { error: { code, message } } e viram ApiError
 //   com a mensagem já amigável para exibir na tela.
 
-const API_URL = (
+export const API_URL = (
   (import.meta.env.VITE_API_URL as string | undefined) ??
   "http://localhost:3333"
 ).replace(/\/+$/, "");
@@ -21,12 +21,20 @@ const REFRESH_KEY = "olho-certo.refreshToken";
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
+  /** Detalhes estruturados do erro (ex.: 409 com details.orderId). */
+  readonly details: Record<string, unknown> | undefined;
 
-  constructor(status: number, code: string, message: string) {
+  constructor(
+    status: number,
+    code: string,
+    message: string,
+    details?: Record<string, unknown>,
+  ) {
     super(message);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -93,12 +101,21 @@ async function rawRequest<T>(path: string, opts: RequestOptions): Promise<T> {
   if (!res.ok) {
     const error =
       data && typeof data === "object" && "error" in data
-        ? (data as { error?: { code?: string; message?: string } }).error
+        ? (
+            data as {
+              error?: {
+                code?: string;
+                message?: string;
+                details?: Record<string, unknown>;
+              };
+            }
+          ).error
         : undefined;
     throw new ApiError(
       res.status,
       error?.code ?? "http_error",
       error?.message ?? `Erro ${res.status}. Tente novamente.`,
+      error?.details,
     );
   }
   return data as T;

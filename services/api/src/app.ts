@@ -5,14 +5,19 @@ import {
   ApiError, badRequest, conflict, forbidden, notFound, unauthorized,
 } from "./errors.js";
 import {
-  hashPassword, hashRefreshToken, newRefreshToken, signAccessToken,
-  verifyAccessToken, verifyPassword,
+  hashOpaqueToken, hashPassword, hashRefreshToken, newOpaqueToken,
+  newRefreshToken, signAccessToken, signEventTicket, verifyAccessToken,
+  verifyEventTicket, verifyPassword,
 } from "./security.js";
+import { EventBus } from "./events.js";
 import {
-  ROLES, STATIONS, TABLE_SHAPES, TABLE_STATUSES,
-  type Area, type Category, type DiningTable, type Product, type Role,
-  type Station, type Store, type TableShape, type TableStatus,
-  type Tenant, type User,
+  ITEM_STATUSES, ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, ROLES,
+  STATIONS, TABLE_SHAPES, TABLE_STATUSES,
+  type Area, type CashMovement, type CashSession, type Category,
+  type DiningTable, type ItemStatus, type OrderDetailView, type OrderItem,
+  type OrderType, type OrderView, type Payment, type PaymentMethod,
+  type Product, type Role, type Station, type Store, type TableShape,
+  type TableStatus, type Tenant, type User,
 } from "./store.js";
 
 export interface AppConfig {
@@ -131,6 +136,132 @@ const patchTableSchema = nonEmptyPatch({
 });
 const listTablesQuerySchema = z.object({
   areaId: uuidSchema.optional(),
+});
+
+
+// ---- Pedidos/PDV/KDS/caixa/QR (fase 3) ----
+const moneyCentsSchema = z.number().int().min(0).max(2_147_483_647);
+const percentSchema = z.number().finite().min(0).max(100);
+const quantitySchema = z.number().int().min(1).max(999);
+const noteSchema = z.string().trim().max(500).nullable().optional();
+const orderTypeSchema = z.enum(ORDER_TYPES as [OrderType, ...OrderType[]]);
+const paymentMethodSchema = z.enum(
+  PAYMENT_METHODS as [PaymentMethod, ...PaymentMethod[]]);
+
+const createOrderSchema = z.object({
+  type: orderTypeSchema,
+  tableId: uuidSchema.nullable().optional(),
+  customerName: z.string().trim().min(1).max(120).nullable().optional(),
+});
+const listOrdersQuerySchema = z.object({
+  status: z.enum(ORDER_STATUSES as ["open", "closed", "cancelled"])
+    .optional(),
+});
+const addItemSchema = z.object({
+  productId: uuidSchema,
+  quantity: quantitySchema,
+  note: noteSchema,
+});
+const transferOrderSchema = z.object({ tableId: uuidSchema });
+const closeOrderSchema = z.object({
+  discountPercent: percentSchema.nullable().optional(),
+  discountCents: moneyCentsSchema.nullable().optional(),
+  serviceFeePercent: percentSchema.nullable().optional(),
+  splitCount: z.number().int().min(1).max(100).optional(),
+  payments: z.array(z.object({
+    method: paymentMethodSchema,
+    amountCents: z.number().int().min(1).max(2_147_483_647),
+  })).max(20).optional(),
+});
+const cancelOrderSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+});
+const kdsQuerySchema = z.object({
+  station: stationSchema.optional(),
+  status: z.string().trim().max(100).optional(),
+});
+const openCashSchema = z.object({
+  openingFloatCents: moneyCentsSchema.optional(),
+});
+const cashMovementSchema = z.object({
+  kind: z.enum(["withdrawal", "supply"]),
+  amountCents: z.number().int().min(1).max(2_147_483_647),
+  note: noteSchema,
+});
+const closeCashSchema = z.object({
+  countedCents: moneyCentsSchema.nullable().optional(),
+});
+const publicOrderSchema = z.object({
+  items: z.array(z.object({
+    productId: uuidSchema,
+    quantity: quantitySchema,
+    note: noteSchema,
+  })).min(1).max(50),
+});
+const publicCallSchema = z.object({ kind: z.enum(["waiter", "bill"]) });
+const eventsQuerySchema = z.object({ ticket: z.string().min(1).max(1000) });
+
+const iso = (d: Date | null) => (d ? d.toISOString() : null);
+
+const publicOrderItem = (i: OrderItem) => ({
+  id: i.id, orderId: i.orderId, productId: i.productId,
+  productName: i.productName, unitPriceCents: i.unitPriceCents,
+  quantity: i.quantity, note: i.note, station: i.station,
+  status: i.status, source: i.source,
+  createdAt: i.createdAt.toISOString(), startedAt: iso(i.startedAt),
+  readyAt: iso(i.readyAt), deliveredAt: iso(i.deliveredAt),
+  cancelledAt: iso(i.cancelledAt),
+});
+const publicPayment = (p: Payment) => ({
+  id: p.id, orderId: p.orderId, method: p.method,
+  amountCents: p.amountCents, createdAt: p.createdAt.toISOString(),
+});
+/**
+ * Resumo da comanda. totalCents: comanda aberta/cancelada = subtotal dos
+ * itens não cancelados; fechada = total final (subtotal - desconto + taxa).
+ */
+const publicOrderSummary = (v: OrderView) => ({
+  id: v.order.id, type: v.order.type, status: v.order.status,
+  tableId: v.order.tableId, tableLabel: v.tableLabel,
+  customerName: v.order.customerName, waiterId: v.order.waiterId,
+  openedAt: v.order.openedAt.toISOString(), closedAt: iso(v.order.closedAt),
+  itemCount: v.itemCount,
+  totalCents: v.order.status === "closed"
+    ? v.order.totalCents : v.itemsSubtotalCents,
+  billRequestedAt: iso(v.order.billRequestedAt),
+});
+const publicOrderDetail = (v: OrderDetailView) => {
+  const o = v.order;
+  const subtotalCents = o.status === "closed"
+    ? o.subtotalCents : v.itemsSubtotalCents;
+  const totalCents = o.status === "closed" ? o.totalCents : subtotalCents;
+  const paidCents = v.payments.reduce((sum, p) => sum + p.amountCents, 0);
+  return {
+    ...publicOrderSummary(v),
+    items: v.items.map(publicOrderItem),
+    payments: v.payments.map(publicPayment),
+    discountCents: o.discountCents, discountPercent: o.discountPercent,
+    serviceFeePercent: o.serviceFeePercent,
+    serviceFeeCents: o.serviceFeeCents,
+    subtotalCents, totalCents, paidCents,
+    remainingCents: Math.max(totalCents - paidCents, 0),
+    splitCount: o.splitCount,
+    perPersonCents: Math.ceil(totalCents / o.splitCount),
+    changeCents: o.changeCents,
+    cashSessionId: o.cashSessionId, cancelReason: o.cancelReason,
+    cancelledAt: iso(o.cancelledAt),
+  };
+};
+const publicCashSession = (s: CashSession) => ({
+  id: s.id, status: s.status, openedBy: s.openedBy,
+  openedAt: s.openedAt.toISOString(), closedBy: s.closedBy,
+  closedAt: iso(s.closedAt), openingFloatCents: s.openingFloatCents,
+  countedCents: s.countedCents,
+});
+const publicCashMovement = (m: CashMovement) => ({
+  id: m.id, sessionId: m.sessionId, kind: m.kind,
+  amountCents: m.amountCents, note: m.note, createdBy: m.createdBy,
+  createdAt: m.createdAt.toISOString(),
 });
 
 function slugify(name: string): string {
@@ -707,6 +838,563 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       return reply.status(204).send();
     },
   );
+
+  // ---- Pedidos/PDV/KDS/caixa/QR/SSE (fase 3) ----
+  // Não-membro: 404. Papéis por rota (403 se membro sem papel).
+  // Eventos SSE em memória (sem Redis nesta fase; ver src/events.ts).
+  const events = new EventBus();
+  const ORDER_STAFF: Role[] = ["owner", "manager", "cashier", "waiter"];
+  const CASH_STAFF: Role[] = ["owner", "manager", "cashier"];
+
+  async function requireRoles(
+    req: FastifyRequest, tenantId: string, roles: Role[],
+  ) {
+    const { user, membership } = await requireMembership(req, tenantId);
+    if (!roles.includes(membership.role))
+      throw forbidden("Seu papel não permite esta ação");
+    return { user, membership };
+  }
+
+  async function requireTableInTenant(tenantId: string, tableId: string) {
+    const table = await store.getTable(tenantId, tableId);
+    if (!table) throw notFound("Mesa não encontrada");
+    if (!table.active) throw conflict("Mesa inativa");
+    return table;
+  }
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/orders", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = createOrderSchema.parse(req.body);
+      const tableId = body.tableId ?? null;
+      if (body.type === "table" && !tableId)
+        throw badRequest("Comanda de mesa exige tableId");
+      if (body.type !== "table" && tableId)
+        throw badRequest("tableId só se aplica a comanda de mesa");
+      if (tableId) await requireTableInTenant(req.params.tenantId, tableId);
+      const view = await store.createOrder(req.params.tenantId, {
+        type: body.type, tableId,
+        customerName: body.customerName ?? null, waiterId: user.id,
+      });
+      await store.audit(req.params.tenantId, user.id, "order.create",
+        { orderId: view.order.id, type: body.type, tableId });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: view.order.id, tableId: tableId ?? undefined });
+      if (tableId)
+        events.emit("table.updated", req.params.tenantId, { tableId });
+      return reply.status(201).send({ order: publicOrderDetail(view) });
+    },
+  );
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/orders", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const query = listOrdersQuerySchema.parse(req.query);
+      const orders = await store.listOrders(
+        req.params.tenantId, query.status ?? "open");
+      return { orders: orders.map(publicOrderSummary) };
+    },
+  );
+
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Comanda não encontrada");
+      const view = await store.getOrder(req.params.tenantId, req.params.id);
+      if (!view) throw notFound("Comanda não encontrada");
+      return { order: publicOrderDetail(view) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/items", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Comanda não encontrada");
+      const body = addItemSchema.parse(req.body);
+      const order = await store.getOrder(req.params.tenantId, req.params.id);
+      if (!order) throw notFound("Comanda não encontrada");
+      const product = await store.getProduct(
+        req.params.tenantId, body.productId);
+      if (!product) throw notFound("Produto não encontrado");
+      if (!product.active) throw conflict("Produto inativo");
+      const item = await store.addOrderItem(
+        req.params.tenantId, req.params.id, {
+          productId: product.id, productName: product.name,
+          unitPriceCents: product.priceCents, quantity: body.quantity,
+          note: body.note ?? "", station: product.station, source: "staff",
+        });
+      if (!item) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id, "order.item_add",
+        { orderId: req.params.id, itemId: item.id, productId: product.id,
+          quantity: body.quantity });
+      events.emit("item.updated", req.params.tenantId,
+        { orderId: req.params.id, itemId: item.id,
+          tableId: order.order.tableId ?? undefined });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: req.params.id,
+          tableId: order.order.tableId ?? undefined });
+      return reply.status(201).send({ item: publicOrderItem(item) });
+    },
+  );
+
+  app.delete<{ Params: { tenantId: string; id: string; itemId: string } }>(
+    "/tenants/:tenantId/orders/:id/items/:itemId", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Comanda não encontrada");
+      requireUuidId(req.params.itemId, "Item não encontrado");
+      const item = await store.cancelOrderItem(
+        req.params.tenantId, req.params.id, req.params.itemId);
+      if (!item) throw notFound("Item não encontrado");
+      await store.audit(req.params.tenantId, user.id, "order.item_cancel",
+        { orderId: req.params.id, itemId: item.id });
+      events.emit("item.updated", req.params.tenantId,
+        { orderId: req.params.id, itemId: item.id });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: req.params.id });
+      return { item: publicOrderItem(item) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/transfer", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Comanda não encontrada");
+      const body = transferOrderSchema.parse(req.body);
+      await requireTableInTenant(req.params.tenantId, body.tableId);
+      const before = await store.getOrder(req.params.tenantId, req.params.id);
+      if (!before) throw notFound("Comanda não encontrada");
+      const view = await store.transferOrder(
+        req.params.tenantId, req.params.id, body.tableId);
+      if (!view) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id, "order.transfer",
+        { orderId: req.params.id, fromTableId: before.order.tableId,
+          toTableId: body.tableId });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: req.params.id, tableId: body.tableId });
+      if (before.order.tableId)
+        events.emit("table.updated", req.params.tenantId,
+          { tableId: before.order.tableId });
+      events.emit("table.updated", req.params.tenantId,
+        { tableId: body.tableId });
+      return { order: publicOrderDetail(view) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/request-bill", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Comanda não encontrada");
+      const view = await store.requestBill(
+        req.params.tenantId, req.params.id);
+      if (!view) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id, "order.request_bill",
+        { orderId: req.params.id });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: req.params.id,
+          tableId: view.order.tableId ?? undefined });
+      if (view.order.tableId)
+        events.emit("table.updated", req.params.tenantId,
+          { tableId: view.order.tableId });
+      return { order: publicOrderDetail(view) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/close", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, CASH_STAFF);
+      requireUuidId(req.params.id, "Comanda não encontrada");
+      const body = closeOrderSchema.parse(req.body ?? {});
+      const view = await store.getOrder(req.params.tenantId, req.params.id);
+      if (!view) throw notFound("Comanda não encontrada");
+      if (view.order.status !== "open")
+        throw conflict("Comanda não está aberta");
+      const pending = view.items.filter((i) =>
+        i.status === "pending" || i.status === "preparing" ||
+        i.status === "ready");
+      if (pending.length > 0)
+        throw conflict(
+          "Há itens não entregues; entregue ou cancele antes de fechar",
+          { itemIds: pending.map((i) => i.id) });
+      const discountPercent = body.discountPercent ?? null;
+      const discountCentsInput = body.discountCents ?? null;
+      if (discountPercent !== null && discountPercent > 0 &&
+          discountCentsInput !== null && discountCentsInput > 0)
+        throw badRequest(
+          "Desconto em percentual e em reais não podem coexistir");
+      const subtotalCents = view.itemsSubtotalCents;
+      const discountCents = discountPercent !== null && discountPercent > 0
+        ? Math.round(subtotalCents * discountPercent / 100)
+        : (discountCentsInput ?? 0);
+      if (discountCents > subtotalCents)
+        throw badRequest("Desconto maior que o subtotal");
+      const serviceFeePercent = body.serviceFeePercent ?? 0;
+      const serviceFeeCents = Math.round(
+        (subtotalCents - discountCents) * serviceFeePercent / 100);
+      const totalCents = subtotalCents - discountCents + serviceFeeCents;
+      const payments = body.payments ?? [];
+      const paidCents = payments.reduce(
+        (sum, p) => sum + p.amountCents, 0);
+      if (paidCents < totalCents)
+        throw badRequest("Pagamento insuficiente", {
+          totalCents, paidCents, remainingCents: totalCents - paidCents,
+        });
+      const splitCount = body.splitCount ?? 1;
+      const closed = await store.closeOrder(
+        req.params.tenantId, req.params.id, {
+          discountCents,
+          discountPercent: discountPercent !== null && discountPercent > 0
+            ? discountPercent : null,
+          serviceFeePercent, serviceFeeCents, subtotalCents, totalCents,
+          splitCount, changeCents: paidCents - totalCents, payments,
+        });
+      if (!closed) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id, "order.close",
+        { orderId: req.params.id, subtotalCents, discountCents,
+          serviceFeeCents, totalCents, paidCents, splitCount,
+          cashSessionId: closed.order.cashSessionId });
+      events.emit("order.closed", req.params.tenantId,
+        { orderId: req.params.id,
+          tableId: closed.order.tableId ?? undefined });
+      if (closed.order.tableId)
+        events.emit("table.updated", req.params.tenantId,
+          { tableId: closed.order.tableId });
+      if (closed.order.cashSessionId)
+        events.emit("cash.updated", req.params.tenantId,
+          { orderId: req.params.id });
+      return { order: publicOrderDetail(closed) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/cancel", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ["owner", "manager"]);
+      requireUuidId(req.params.id, "Comanda não encontrada");
+      const body = cancelOrderSchema.parse(req.body ?? {});
+      const view = await store.cancelOrder(
+        req.params.tenantId, req.params.id, body.reason ?? null);
+      if (!view) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id, "order.cancel",
+        { orderId: req.params.id, reason: body.reason ?? null });
+      events.emit("order.cancelled", req.params.tenantId,
+        { orderId: req.params.id,
+          tableId: view.order.tableId ?? undefined });
+      if (view.order.tableId)
+        events.emit("table.updated", req.params.tenantId,
+          { tableId: view.order.tableId });
+      return { order: publicOrderDetail(view) };
+    },
+  );
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/kds", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const query = kdsQuerySchema.parse(req.query);
+      const statuses = query.status
+        ? query.status.split(",").map((s) => s.trim()).filter(Boolean)
+        : ["pending", "preparing", "ready"];
+      if (statuses.length === 0 ||
+          statuses.some((s) => !ITEM_STATUSES.includes(s as ItemStatus)))
+        throw badRequest("status inválido para o KDS");
+      const items = await store.listKdsItems(req.params.tenantId, {
+        station: query.station,
+        statuses: statuses as ItemStatus[],
+      });
+      const now = Date.now();
+      return {
+        items: items.map((v) => ({
+          ...publicOrderItem(v.item),
+          tableLabel: v.tableLabel, orderType: v.orderType,
+          elapsedSeconds: Math.max(0, Math.floor(
+            (now - v.item.createdAt.getTime()) / 1000)),
+        })),
+      };
+    },
+  );
+
+  app.post<{ Params: { tenantId: string; itemId: string } }>(
+    "/tenants/:tenantId/kds/items/:itemId/advance", async (req) => {
+      const { user } = await requireRoles(req, req.params.tenantId,
+        ["owner", "manager", "kitchen", "cashier", "waiter"]);
+      requireUuidId(req.params.itemId, "Item não encontrado");
+      const item = await store.advanceOrderItem(
+        req.params.tenantId, req.params.itemId);
+      if (!item) throw notFound("Item não encontrado");
+      await store.audit(req.params.tenantId, user.id, "kds.item_advance",
+        { orderId: item.orderId, itemId: item.id, status: item.status });
+      const order = await store.getOrder(req.params.tenantId, item.orderId);
+      const tableId = order?.order.tableId ?? undefined;
+      events.emit("item.updated", req.params.tenantId,
+        { orderId: item.orderId, itemId: item.id, tableId });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: item.orderId, tableId });
+      return { item: publicOrderItem(item) };
+    },
+  );
+
+  // ---- Caixa ----
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/cash/current", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const session = await store.getCurrentCashSession(req.params.tenantId);
+      if (!session) return { session: null, summary: null };
+      return {
+        session: publicCashSession(session),
+        summary: await store.cashSummary(req.params.tenantId, session),
+      };
+    },
+  );
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/cash/open", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, CASH_STAFF);
+      const body = openCashSchema.parse(req.body ?? {});
+      const session = await store.openCashSession(req.params.tenantId, {
+        openingFloatCents: body.openingFloatCents ?? 0, openedBy: user.id,
+      });
+      await store.audit(req.params.tenantId, user.id, "cash.open",
+        { sessionId: session.id,
+          openingFloatCents: session.openingFloatCents });
+      events.emit("cash.updated", req.params.tenantId);
+      return reply.status(201).send({ session: publicCashSession(session) });
+    },
+  );
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/cash/movements", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, CASH_STAFF);
+      const body = cashMovementSchema.parse(req.body);
+      const movement = await store.addCashMovement(req.params.tenantId, {
+        kind: body.kind, amountCents: body.amountCents,
+        note: body.note ?? "", createdBy: user.id,
+      });
+      await store.audit(req.params.tenantId, user.id, "cash.movement",
+        { sessionId: movement.sessionId, movementId: movement.id,
+          kind: movement.kind, amountCents: movement.amountCents });
+      events.emit("cash.updated", req.params.tenantId);
+      return reply.status(201).send(
+        { movement: publicCashMovement(movement) });
+    },
+  );
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/cash/close", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, CASH_STAFF);
+      const body = closeCashSchema.parse(req.body ?? {});
+      const { session, summary } = await store.closeCashSession(
+        req.params.tenantId,
+        { countedCents: body.countedCents ?? null, closedBy: user.id });
+      await store.audit(req.params.tenantId, user.id, "cash.close",
+        { sessionId: session.id, countedCents: session.countedCents,
+          expectedCashCents: summary.expectedCashCents,
+          differenceCents: summary.differenceCents });
+      events.emit("cash.updated", req.params.tenantId);
+      return { session: publicCashSession(session), summary };
+    },
+  );
+
+  // ---- Token QR da mesa ----
+  // Só o hash fica guardado: o token em claro aparece na geração/rotação.
+  // GET com token já existente retorna {token:null,path:null,exists:true}.
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/tables/:id/qr-token", async (req) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Mesa não encontrada");
+      const table = await store.getTable(req.params.tenantId, req.params.id);
+      if (!table) throw notFound("Mesa não encontrada");
+      if (table.qrTokenHash)
+        return { token: null, path: null, exists: true };
+      const token = newOpaqueToken();
+      await store.setTableQrTokenHash(
+        req.params.tenantId, req.params.id, hashOpaqueToken(token));
+      await store.audit(req.params.tenantId, user.id, "table.qr_token_create",
+        { tableId: req.params.id });
+      return { token, path: `/menu/${token}`, exists: true };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/tables/:id/qr-token", async (req) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Mesa não encontrada");
+      const table = await store.getTable(req.params.tenantId, req.params.id);
+      if (!table) throw notFound("Mesa não encontrada");
+      const token = newOpaqueToken();
+      await store.setTableQrTokenHash(
+        req.params.tenantId, req.params.id, hashOpaqueToken(token));
+      await store.audit(req.params.tenantId, user.id, "table.qr_token_rotate",
+        { tableId: req.params.id });
+      return { token, path: `/menu/${token}`, exists: true };
+    },
+  );
+
+  // ---- Público (QR do cliente, sem autenticação) ----
+  // Token inválido = 404 genérico. Rate-limit por IP+token nos POST.
+  const publicAttempts = new Map<string, { count: number; resetAt: number }>();
+  function checkPublicRate(req: FastifyRequest, token: string) {
+    const key = `${req.ip}:${hashOpaqueToken(token)}`;
+    const now = Date.now();
+    const entry = publicAttempts.get(key);
+    if (!entry || entry.resetAt <= now) {
+      publicAttempts.set(key, { count: 1, resetAt: now + 60 * 1000 });
+      return;
+    }
+    entry.count += 1;
+    if (entry.count > 60)
+      throw new ApiError(429, "rate_limited",
+        "Muitas requisições; tente novamente em alguns instantes");
+  }
+  async function resolveQrTable(token: string) {
+    if (token.length < 10 || token.length > 200) throw notFound();
+    const found = await store.findTableByQrTokenHash(hashOpaqueToken(token));
+    if (!found) throw notFound();
+    return found;
+  }
+
+  app.get<{ Params: { token: string } }>(
+    "/public/menu/:token", async (req) => {
+      const { tenant, table } = await resolveQrTable(req.params.token);
+      const [categories, products] = await Promise.all([
+        store.listCategories(tenant.id),
+        store.listProducts(tenant.id, { active: true }),
+      ]);
+      return {
+        tenant: { name: tenant.name },
+        table: { label: table.label },
+        categories: categories.filter((c) => c.active)
+          .map((c) => ({ id: c.id, name: c.name })),
+        products: products.map((p) => ({
+          id: p.id, categoryId: p.categoryId, name: p.name,
+          description: p.description, priceCents: p.priceCents,
+          station: p.station,
+        })),
+      };
+    },
+  );
+
+  app.post<{ Params: { token: string } }>(
+    "/public/menu/:token/orders", async (req, reply) => {
+      checkPublicRate(req, req.params.token);
+      const { tenant, table } = await resolveQrTable(req.params.token);
+      const body = publicOrderSchema.parse(req.body);
+      const inputs = [];
+      for (const line of body.items) {
+        const product = await store.getProduct(tenant.id, line.productId);
+        if (!product || !product.active)
+          throw notFound("Produto não encontrado");
+        inputs.push({
+          productId: product.id, productName: product.name,
+          unitPriceCents: product.priceCents, quantity: line.quantity,
+          note: line.note ?? "", station: product.station,
+          source: "qr" as const,
+        });
+      }
+      const { order, items } = await store.addQrOrderItems(
+        tenant.id, table.id, inputs);
+      await store.audit(tenant.id, null, "order.qr_items_add",
+        { orderId: order.id, tableId: table.id, itemCount: items.length });
+      for (const item of items)
+        events.emit("item.updated", tenant.id,
+          { orderId: order.id, itemId: item.id, tableId: table.id });
+      events.emit("order.updated", tenant.id,
+        { orderId: order.id, tableId: table.id });
+      events.emit("table.updated", tenant.id, { tableId: table.id });
+      return reply.status(201).send({
+        orderId: order.id, items: items.map(publicOrderItem),
+      });
+    },
+  );
+
+  app.post<{ Params: { token: string } }>(
+    "/public/menu/:token/call", async (req, reply) => {
+      checkPublicRate(req, req.params.token);
+      const { tenant, table } = await resolveQrTable(req.params.token);
+      const body = publicCallSchema.parse(req.body);
+      if (body.kind === "bill") {
+        const open = await store.getOpenOrderForTable(tenant.id, table.id);
+        if (open) await store.requestBill(tenant.id, open.order.id);
+        else await store.setTableStatus(tenant.id, table.id, "bill_requested");
+        await store.audit(tenant.id, null, "alert.bill_requested",
+          { tableId: table.id, orderId: open?.order.id ?? null });
+        events.emit("alert.bill_requested", tenant.id,
+          { tableId: table.id, orderId: open?.order.id });
+        if (open)
+          events.emit("order.updated", tenant.id,
+            { orderId: open.order.id, tableId: table.id });
+        events.emit("table.updated", tenant.id, { tableId: table.id });
+      } else {
+        if (table.status === "occupied")
+          await store.setTableStatus(tenant.id, table.id, "waiting_service");
+        await store.audit(tenant.id, null, "alert.call_waiter",
+          { tableId: table.id });
+        events.emit("alert.call_waiter", tenant.id, { tableId: table.id });
+        if (table.status === "occupied")
+          events.emit("table.updated", tenant.id, { tableId: table.id });
+      }
+      return reply.status(202).send({ ok: true });
+    },
+  );
+
+  // ---- SSE (tempo real) ----
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/events/ticket", async (req) => {
+      const { user } = await requireMembership(req, req.params.tenantId);
+      return {
+        ticket: signEventTicket(
+          user.id, req.params.tenantId, config.jwtSecret, 60),
+        expiresIn: 60,
+      };
+    },
+  );
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/events", async (req, reply) => {
+      const query = eventsQuerySchema.parse(req.query);
+      const claims = verifyEventTicket(query.ticket, config.jwtSecret);
+      if (!claims) throw unauthorized("Ticket inválido ou expirado");
+      if (claims.tenantId !== req.params.tenantId) throw notFound();
+      // Membership revalidada na abertura do stream.
+      const membership = await store.getMembership(
+        req.params.tenantId, claims.userId);
+      if (!membership) throw notFound("Estabelecimento não encontrado");
+
+      reply.hijack();
+      const headers: Record<string, string> = {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+      };
+      // Preserva os headers de CORS já definidos no hook onRequest.
+      for (const [name, value] of Object.entries(reply.getHeaders())) {
+        if (value !== undefined) headers[name] = String(value);
+      }
+      reply.raw.writeHead(200, headers);
+      reply.raw.write(": connected\n\n");
+      const unsubscribe = events.subscribe(req.params.tenantId, (event) => {
+        reply.raw.write(
+          `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      });
+      const heartbeat = setInterval(() => {
+        reply.raw.write(": heartbeat\n\n");
+      }, 25_000);
+      heartbeat.unref?.();
+      req.raw.on("close", () => {
+        clearInterval(heartbeat);
+        unsubscribe();
+      });
+    },
+  );
+
 
   return app;
 }

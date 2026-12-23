@@ -19,6 +19,8 @@ import {
   useToast,
 } from "../components";
 import { clamp } from "../lib";
+import { alertMessage, useTenantEvents } from "../realtime";
+import { TableQrModal } from "./TableQrModal";
 import {
   createArea,
   createTable,
@@ -65,6 +67,7 @@ export function SalonPage() {
   const [deletingArea, setDeletingArea] = useState<Area | null>(null);
   const [deletingTable, setDeletingTable] = useState<DiningTable | null>(null);
   const [viewingTable, setViewingTable] = useState<DiningTable | null>(null);
+  const [qrTable, setQrTable] = useState<DiningTable | null>(null);
 
   const mapRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<DragState | null>(null);
@@ -91,6 +94,12 @@ export function SalonPage() {
     setAreaFilter("all");
     void load();
   }, [load]);
+
+  // Status das mesas muda com as comandas: acompanha em tempo real.
+  useTenantEvents(tenantId, {
+    onRefresh: () => void load(),
+    onAlert: (event) => toast("info", alertMessage(event)),
+  });
 
   const visibleTables = useMemo(() => {
     if (!tables) return [];
@@ -323,6 +332,9 @@ export function SalonPage() {
                   </div>
                   {writable && (
                     <div className="item-actions">
+                      <button type="button" className="button button-small button-secondary" onClick={() => setQrTable(table)}>
+                        QR da mesa
+                      </button>
                       <button type="button" className="button button-small button-ghost" onClick={() => setTableForm(table)}>
                         Editar
                       </button>
@@ -387,6 +399,14 @@ export function SalonPage() {
             </button>
           </div>
         </Modal>
+      )}
+
+      {qrTable && (
+        <TableQrModal
+          tenantId={tenantId}
+          table={qrTable}
+          onClose={() => setQrTable(null)}
+        />
       )}
 
       {deletingArea && (

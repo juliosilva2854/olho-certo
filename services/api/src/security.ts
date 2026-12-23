@@ -103,3 +103,61 @@ export function newRefreshToken(): { token: string; hash: string } {
 export function hashRefreshToken(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
+
+// Ticket curto para o stream SSE (EventSource não manda Authorization).
+// Assinado com o mesmo segredo do JWT, mas NÃO é access nem refresh
+// token: carrega typ="events", usuário, tenant e expira em ~60s. A rota
+// do stream revalida a membership antes de abrir a conexão.
+export function signEventTicket(
+  userId: string,
+  tenantId: string,
+  secret: string,
+  ttlSeconds = 60,
+  now = Math.floor(Date.now() / 1000),
+): string {
+  const payload = b64url(JSON.stringify({
+    typ: "events", sub: userId, tenantId, iat: now, exp: now + ttlSeconds,
+  }));
+  const signature = createHmac("sha256", secret)
+    .update(`events.${payload}`)
+    .digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+export function verifyEventTicket(
+  ticket: string,
+  secret: string,
+  now = Math.floor(Date.now() / 1000),
+): { userId: string; tenantId: string } | null {
+  const parts = ticket.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, signature] = parts as [string, string];
+  const expected = createHmac("sha256", secret)
+    .update(`events.${payload}`)
+    .digest();
+  const given = Buffer.from(signature, "base64url");
+  if (given.length !== expected.length || !timingSafeEqual(given, expected))
+    return null;
+  try {
+    const claims = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8"),
+    ) as { typ?: unknown; sub?: unknown; tenantId?: unknown; exp?: unknown };
+    if (claims.typ !== "events" || typeof claims.sub !== "string" ||
+        typeof claims.tenantId !== "string" ||
+        typeof claims.exp !== "number")
+      return null;
+    if (claims.exp <= now) return null;
+    return { userId: claims.sub, tenantId: claims.tenantId };
+  } catch {
+    return null;
+  }
+}
+
+/** Hash SHA-256 de token opaco (QR da mesa), guardado no banco. */
+export function hashOpaqueToken(token: string): string {
+  return createHash("sha256").update(token).digest("hex");
+}
+
+export function newOpaqueToken(bytes = 24): string {
+  return randomBytes(bytes).toString("base64url");
+}

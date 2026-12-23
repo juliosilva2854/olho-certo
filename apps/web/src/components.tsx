@@ -54,7 +54,7 @@ export function Brand({ compact = false }: { compact?: boolean }) {
 
 interface Toast {
   id: number;
-  kind: "success" | "error";
+  kind: "success" | "error" | "info";
   message: string;
 }
 
@@ -99,11 +99,14 @@ export function Modal({
   onClose,
   children,
   wide = false,
+  xl = false,
 }: {
   title: string;
   onClose: () => void;
   children: ReactNode;
   wide?: boolean;
+  /** Modal bem largo (comanda do PDV). */
+  xl?: boolean;
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -121,7 +124,7 @@ export function Modal({
       }}
     >
       <div
-        className={`modal${wide ? " modal-wide" : ""}`}
+        className={`modal${wide ? " modal-wide" : ""}${xl ? " modal-xl" : ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={title}
@@ -229,5 +232,74 @@ export function ReadOnlyNotice() {
     <div className="alert alert-info">
       Você está em modo leitura: só dono e gerente podem alterar cadastros.
     </div>
+  );
+}
+
+/** Relógio ao vivo para tempos decorridos (PDV/KDS). */
+export function useNow(intervalMs = 1000): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), intervalMs);
+    return () => window.clearInterval(timer);
+  }, [intervalMs]);
+  return now;
+}
+
+/** Indicador discreto do tempo real: conectado ou atualizando por polling. */
+export function LiveIndicator({ connected }: { connected: boolean }) {
+  return (
+    <span
+      className={`live-pill${connected ? " live-pill-on" : " live-pill-off"}`}
+      role="status"
+      title={
+        connected
+          ? "Tempo real conectado: a tela atualiza sozinha."
+          : "Tempo real reconectando: a tela atualiza a cada 15 segundos."
+      }
+    >
+      <span className="live-dot" aria-hidden="true" />
+      {connected ? "Tempo real" : "Reconectando…"}
+    </span>
+  );
+}
+
+/** Seletor de quantidade com botões grandes para toque (- valor +). */
+export function QtyStepper({
+  value,
+  onChange,
+  min = 0,
+  max = 99,
+  label,
+}: {
+  value: number;
+  onChange: (value: number) => void;
+  min?: number;
+  max?: number;
+  label: string;
+}) {
+  return (
+    <span className="qty-stepper" role="group" aria-label={label}>
+      <button
+        type="button"
+        className="qty-button"
+        onClick={() => onChange(Math.max(min, value - 1))}
+        disabled={value <= min}
+        aria-label={`Diminuir ${label}`}
+      >
+        −
+      </button>
+      <span className="qty-value" aria-live="polite">
+        {value}
+      </span>
+      <button
+        type="button"
+        className="qty-button"
+        onClick={() => onChange(Math.min(max, value + 1))}
+        disabled={value >= max}
+        aria-label={`Aumentar ${label}`}
+      >
+        +
+      </button>
+    </span>
   );
 }

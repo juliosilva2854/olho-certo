@@ -6,10 +6,12 @@ Takeat, Sischef, Colibri/TOTVS) e com um diferencial: **visão computacional no
 salão** para detectar mesa vaga, cliente esperando, mesa pedindo atenção e
 outros eventos, cruzando câmera + estado do pedido no PDV.
 
-> Status: **fase 2 (web + catálogo + salão) implementada** em 22/12/2026 —
-> API multi-tenant com login, estabelecimentos, papéis, catálogo e salão,
-> mais web React (login, troca de estabelecimento, catálogo, mapa do salão
-> arrastável, equipe), testada. Nome de trabalho: **Olho
+> Status: **fase 3 (pedidos/PDV/KDS/QR) implementada** em 22/12/2026 —
+> sobre a fundação multi-tenant e o catálogo/salão: comandas
+> mesa/balcão/retirada/delivery, KDS por praça, fechamento com
+> desconto/taxa/divisão/pagamentos/troco, caixa com
+> abertura/sangria/fechamento, cardápio QR público por mesa e tempo real
+> via SSE, no web React. 21 testes de API passando. Nome de trabalho: **Olho
 > Certo** ("Seu salão, no olho certo."). Nada aqui emite nota fiscal nem cobra
 > cartão ainda — fiscal e TEF entram como módulos/adaptadores em fase própria.
 > Arquitetura e roadmap: [`docs/arquitetura.md`](docs/arquitetura.md).
@@ -94,7 +96,7 @@ Adaptadores: iFood · Pix/TEF · NFC-e/SAT · impressora ESC/POS · WhatsApp
   loja; descobre câmera ONVIF, lê RTSP, roda detecção, publica eventos.
 - **Multi-loja**: tenant por empresa/loja desde o dia 1 (redes e franquias).
 
-## Como rodar (fase 2)
+## Como rodar (fase 3)
 
 Dois processos em dev: **API na porta 3333** e **web na porta 5173**.
 
@@ -102,7 +104,7 @@ Dois processos em dev: **API na porta 3333** e **web na porta 5173**.
 # terminal 1 — API (Node 24 + Fastify + PostgreSQL 16)
 cd services/api
 npm install
-npm test                                  # 15 testes, store em memória
+npm test                                  # 21 testes, store em memória
 cp .env.example .env                      # ajuste DATABASE_URL/JWT_SECRET
 export $(grep -v '^#' .env | xargs)
 npm run migrate && npm run dev            # http://localhost:3333/health
@@ -131,8 +133,12 @@ Detalhes: [`services/api/README.md`](services/api/README.md) e
   centavos, praça cozinha/bar) e áreas/mesas com mapa visual arrastável,
   web React com login/cadastro, troca de estabelecimento e equipe.
   Cardápio QR ficou para a fase 3, junto com pedidos.
-- **Fase 3 — Pedidos/PDV/KDS**: comandas, garçom, KDS por praça, caixa,
-  WebSocket/Redis, offline-first no salão.
+- **Fase 3 — Pedidos/PDV/KDS** ✅: comandas mesa/balcão/retirada/delivery,
+  itens com snapshot e praça, KDS com avanço de status, fechamento com
+  desconto %/R$, taxa de serviço, divisão, pagamentos múltiplos e troco,
+  caixa (abertura/sangria/suprimento/fechamento com resumo), cardápio QR
+  público por mesa (pedir, chamar garçom, pedir conta) e tempo real via
+  SSE com ticket curto (Redis/pub-sub e offline-first ficam para evolução).
 - **Fase 4 — Pagamentos/fiscal**: adaptadores Pix, TEF/Smart POS, NFC-e/SAT,
   impressora ESC/POS.
 - **Fase 5 — Câmera/alertas**: edge RTSP/ONVIF, zonas por mesa, regras de

@@ -1,27 +1,49 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { errorMessage } from "./api";
 import { useAuth } from "./auth";
 import { Brand, Loading, Logo, Modal, useToast } from "./components";
 import { initials } from "./lib";
 import { AuthPage } from "./pages/AuthPage";
+import { CashPage } from "./pages/CashPage";
 import { CatalogPage } from "./pages/CatalogPage";
 import { HomePage } from "./pages/HomePage";
+import { KdsPage } from "./pages/KdsPage";
+import { PdvPage } from "./pages/PdvPage";
 import { SalonPage } from "./pages/SalonPage";
 import { TeamPage } from "./pages/TeamPage";
-import { ROLE_LABELS } from "./types";
+import { ROLE_LABELS, canOperateCash } from "./types";
 
-export type Page = "home" | "catalog" | "salon" | "team";
+export type Page =
+  | "home"
+  | "pdv"
+  | "kds"
+  | "catalog"
+  | "salon"
+  | "cash"
+  | "team";
 
 const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "home", label: "Início", icon: "⌂" },
+  { page: "pdv", label: "PDV", icon: "▤" },
+  { page: "kds", label: "KDS", icon: "♨" },
   { page: "catalog", label: "Catálogo", icon: "▦" },
   { page: "salon", label: "Salão", icon: "◎" },
+  { page: "cash", label: "Caixa", icon: "▣" },
   { page: "team", label: "Equipe", icon: "☰" },
 ];
 
 export function App() {
   const { status, activeTenant } = useAuth();
   const [page, setPage] = useState<Page>("home");
+  const landedTenantId = useRef<string | null>(null);
+
+  // Ao entrar num estabelecimento, cozinha cai direto no KDS (a tela dela);
+  // os demais papéis começam no Início.
+  useEffect(() => {
+    if (!activeTenant || landedTenantId.current === activeTenant.id) return;
+    landedTenantId.current = activeTenant.id;
+    setPage(activeTenant.role === "kitchen" ? "kds" : "home");
+  }, [activeTenant]);
 
   if (status === "loading") {
     return (
@@ -36,6 +58,23 @@ export function App() {
 
   if (!activeTenant) return <TenantChooser />;
 
+  const cashLocked = !canOperateCash(activeTenant.role);
+  const navClass = (item: (typeof NAV)[number], base: string) =>
+    [
+      base,
+      page === item.page ? `${base}-active` : "",
+      item.page === "kds" && activeTenant.role === "kitchen" ? "nav-highlight" : "",
+      item.page === "cash" && cashLocked ? "nav-locked" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+  const navTitle = (item: (typeof NAV)[number]) =>
+    item.page === "cash" && cashLocked
+      ? "Caixa é para dono, gerente e caixa"
+      : item.page === "kds" && activeTenant.role === "kitchen"
+        ? "Sua tela principal"
+        : undefined;
+
   return (
     <div className="shell">
       <aside className="sidebar">
@@ -46,12 +85,19 @@ export function App() {
             <button
               key={item.page}
               type="button"
-              className={`nav-item${page === item.page ? " nav-item-active" : ""}`}
+              className={navClass(item, "nav-item")}
               aria-current={page === item.page ? "page" : undefined}
+              title={navTitle(item)}
               onClick={() => setPage(item.page)}
             >
               <span className="nav-icon" aria-hidden="true">{item.icon}</span>
               {item.label}
+              {item.page === "kds" && activeTenant.role === "kitchen" && (
+                <span className="nav-badge">principal</span>
+              )}
+              {item.page === "cash" && cashLocked && (
+                <span className="nav-badge nav-badge-locked">restrito</span>
+              )}
             </button>
           ))}
         </nav>
@@ -66,10 +112,16 @@ export function App() {
         </header>
 
         {/* key por tenant: trocar de estabelecimento recarrega as telas. */}
-        <main className="shell-content" key={activeTenant.id}>
+        <main
+          className={`shell-content${page === "pdv" || page === "kds" ? " shell-content-wide" : ""}`}
+          key={activeTenant.id}
+        >
           {page === "home" && <HomePage onNavigate={setPage} />}
+          {page === "pdv" && <PdvPage onNavigate={setPage} />}
+          {page === "kds" && <KdsPage />}
           {page === "catalog" && <CatalogPage />}
           {page === "salon" && <SalonPage />}
+          {page === "cash" && <CashPage />}
           {page === "team" && <TeamPage />}
         </main>
 
@@ -78,8 +130,9 @@ export function App() {
             <button
               key={item.page}
               type="button"
-              className={`mobile-nav-item${page === item.page ? " mobile-nav-item-active" : ""}`}
+              className={navClass(item, "mobile-nav-item")}
               aria-current={page === item.page ? "page" : undefined}
+              title={navTitle(item)}
               onClick={() => setPage(item.page)}
             >
               <span className="nav-icon" aria-hidden="true">{item.icon}</span>

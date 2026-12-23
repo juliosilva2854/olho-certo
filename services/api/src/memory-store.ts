@@ -1,14 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { conflict } from "./errors.js";
 import {
-  AREA_HAS_TABLES_MSG, CATEGORY_HAS_PRODUCTS_MSG, DUPLICATE_AREA_MSG,
-  DUPLICATE_CATEGORY_MSG, DUPLICATE_TABLE_MSG,
+  AREA_HAS_TABLES_MSG, CASH_ALREADY_OPEN_MSG, CASH_NOT_OPEN_MSG,
+  CATEGORY_HAS_PRODUCTS_MSG, DUPLICATE_AREA_MSG, DUPLICATE_CATEGORY_MSG,
+  DUPLICATE_TABLE_MSG, OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG,
 } from "./store.js";
 import type {
-  Area, AreaInput, AreaPatch, Category, CategoryInput, CategoryPatch,
-  DiningTable, MemberView, Membership, Product, ProductFilters,
-  ProductInput, ProductPatch, RefreshTokenRecord, Role, Store, TableFilters,
-  TableInput, TablePatch, Tenant, User,
+  Area, AreaInput, AreaPatch, CashMovement, CashMovementKind, CashSession,
+  CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
+  ItemStatus, KdsItemView, MemberView, Membership, Order, OrderDetailView,
+  OrderItem, OrderItemInput, OrderStatus, OrderType, OrderView, Payment,
+  PaymentMethod, Product, ProductFilters, ProductInput, ProductPatch,
+  RefreshTokenRecord, Role, Station, Store, TableFilters, TableInput,
+  TablePatch, TableStatus, Tenant, User,
 } from "./store.js";
 
 const lower = (s: string) => s.toLowerCase();
@@ -32,6 +36,11 @@ export class MemoryStore implements Store {
   products: Product[] = [];
   areas: Area[] = [];
   tables: DiningTable[] = [];
+  orders: Order[] = [];
+  orderItems: OrderItem[] = [];
+  payments: Payment[] = [];
+  cashSessions: CashSession[] = [];
+  cashMovements: CashMovement[] = [];
   auditLog: Array<Record<string, unknown>> = [];
 
   async ping() { return true; }
@@ -369,6 +378,431 @@ export class MemoryStore implements Store {
     );
     return this.tables.length < before;
   }
+
+  // ---- Pedidos/PDV/KDS/caixa (fase 3) ----
+
+  async getTenant(tenantId: string) {
+    return this.tenants.get(tenantId) ?? null;
+  }
+  async getProduct(tenantId: string, id: string) {
+    const p = this.products.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return p ? { ...p } : null;
+  }
+  async getTable(tenantId: string, id: string) {
+    const t = this.tables.find((x) => x.tenantId === tenantId && x.id === id);
+    return t ? { ...t } : null;
+  }
+  async setTableStatus(tenantId: string, id: string, status: TableStatus) {
+    const t = this.tables.find((x) => x.tenantId === tenantId && x.id === id);
+    if (!t) return null;
+    t.status = status;
+    t.updatedAt = touch(t.updatedAt);
+    return { ...t };
+  }
+
+  private orderView(order: Order): OrderView {
+    const items = this.orderItems.filter(
+      (i) => i.tenantId === order.tenantId && i.orderId === order.id &&
+        i.status !== "cancelled");
+    return {
+      order: { ...order },
+      tableLabel: order.tableId
+        ? this.tables.find((t) => t.tenantId === order.tenantId &&
+            t.id === order.tableId)?.label ?? null
+        : null,
+      itemCount: items.reduce((sum, i) => sum + i.quantity, 0),
+      itemsSubtotalCents: items.reduce(
+        (sum, i) => sum + i.quantity * i.unitPriceCents, 0),
+    };
+  }
+  private orderDetail(order: Order): OrderDetailView {
+    return {
+      ...this.orderView(order),
+      items: this.orderItems
+        .filter((i) => i.tenantId === order.tenantId && i.orderId === order.id)
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+        .map((i) => ({ ...i })),
+      payments: this.payments
+        .filter((x) => x.tenantId === order.tenantId && x.orderId === order.id)
+        .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+        .map((x) => ({ ...x })),
+    };
+  }
+  private findOrder(tenantId: string, id: string) {
+    return this.orders.find(
+      (o) => o.tenantId === tenantId && o.id === id) ?? null;
+  }
+  private openOrderOnTable(tenantId: string, tableId: string) {
+    return this.orders.find((o) => o.tenantId === tenantId &&
+      o.tableId === tableId && o.status === "open") ?? null;
+  }
+  private setTableStatusSync(
+    tenantId: string, tableId: string | null, status: TableStatus,
+  ) {
+    if (!tableId) return;
+    const t = this.tables.find(
+      (x) => x.tenantId === tenantId && x.id === tableId);
+    if (t) { t.status = status; t.updatedAt = touch(t.updatedAt); }
+  }
+  private newOrder(tenantId: string, input: {
+    type: OrderType; tableId: string | null;
+    customerName: string | null; waiterId: string | null;
+  }): Order {
+    const now = new Date();
+    const order: Order = {
+      id: randomUUID(), tenantId, type: input.type, status: "open",
+      tableId: input.tableId, customerName: input.customerName,
+      waiterId: input.waiterId, cashSessionId: null, billRequestedAt: null,
+      discountCents: 0, discountPercent: null, serviceFeePercent: 0,
+      serviceFeeCents: 0, subtotalCents: 0, totalCents: 0, splitCount: 1,
+      changeCents: 0, cancelReason: null, openedAt: now, closedAt: null,
+      cancelledAt: null, createdAt: now, updatedAt: now,
+    };
+    this.orders.push(order);
+    if (input.tableId)
+      this.setTableStatusSync(tenantId, input.tableId, "occupied");
+    return order;
+  }
+  private newItem(
+    tenantId: string, orderId: string, input: OrderItemInput,
+  ): OrderItem {
+    const now = new Date();
+    // Praça "none" não passa por preparo: nasce entregue.
+    const delivered = input.station === "none";
+    const item: OrderItem = {
+      id: randomUUID(), tenantId, orderId, productId: input.productId,
+      productName: input.productName, unitPriceCents: input.unitPriceCents,
+      quantity: input.quantity, note: input.note, station: input.station,
+      status: delivered ? "delivered" : "pending", source: input.source,
+      createdAt: now, startedAt: null, readyAt: null,
+      deliveredAt: delivered ? now : null, cancelledAt: null,
+      updatedAt: now,
+    };
+    this.orderItems.push(item);
+    return item;
+  }
+
+  async createOrder(tenantId: string, input: {
+    type: OrderType; tableId: string | null;
+    customerName: string | null; waiterId: string | null;
+  }) {
+    if (input.tableId) {
+      const existing = this.openOrderOnTable(tenantId, input.tableId);
+      if (existing)
+        throw conflict(OPEN_ORDER_ON_TABLE_MSG, { orderId: existing.id });
+    }
+    return this.orderDetail(this.newOrder(tenantId, input));
+  }
+
+  async listOrders(tenantId: string, status: OrderStatus) {
+    return this.orders
+      .filter((o) => o.tenantId === tenantId && o.status === status)
+      .sort((a, b) => b.openedAt.getTime() - a.openedAt.getTime())
+      .map((o) => this.orderView(o));
+  }
+
+  async getOrder(tenantId: string, id: string) {
+    const order = this.findOrder(tenantId, id);
+    return order ? this.orderDetail(order) : null;
+  }
+
+  async getOpenOrderForTable(tenantId: string, tableId: string) {
+    const order = this.openOrderOnTable(tenantId, tableId);
+    return order ? this.orderDetail(order) : null;
+  }
+
+  async addOrderItem(
+    tenantId: string, orderId: string, input: OrderItemInput,
+  ) {
+    const order = this.findOrder(tenantId, orderId);
+    if (!order) return null;
+    if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    const item = this.newItem(tenantId, orderId, input);
+    order.updatedAt = touch(order.updatedAt);
+    return { ...item };
+  }
+
+  async cancelOrderItem(tenantId: string, orderId: string, itemId: string) {
+    const order = this.findOrder(tenantId, orderId);
+    const item = this.orderItems.find((i) => i.tenantId === tenantId &&
+      i.orderId === orderId && i.id === itemId);
+    if (!order || !item) return null;
+    if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    if (item.status !== "pending")
+      throw conflict("Só item pendente pode ser cancelado");
+    const now = new Date();
+    item.status = "cancelled";
+    item.cancelledAt = now;
+    item.updatedAt = touch(item.updatedAt);
+    return { ...item };
+  }
+
+  async transferOrder(tenantId: string, orderId: string, tableId: string) {
+    const order = this.findOrder(tenantId, orderId);
+    if (!order) return null;
+    if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    if (order.tableId === tableId) return this.orderDetail(order);
+    const existing = this.openOrderOnTable(tenantId, tableId);
+    if (existing)
+      throw conflict(OPEN_ORDER_ON_TABLE_MSG, { orderId: existing.id });
+    const oldTableId = order.tableId;
+    order.tableId = tableId;
+    order.type = "table";
+    order.updatedAt = touch(order.updatedAt);
+    this.setTableStatusSync(tenantId, oldTableId, "free");
+    this.setTableStatusSync(tenantId, tableId,
+      order.billRequestedAt ? "bill_requested" : "occupied");
+    return this.orderDetail(order);
+  }
+
+  async requestBill(tenantId: string, orderId: string) {
+    const order = this.findOrder(tenantId, orderId);
+    if (!order) return null;
+    if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    if (!order.billRequestedAt) order.billRequestedAt = new Date();
+    order.updatedAt = touch(order.updatedAt);
+    this.setTableStatusSync(tenantId, order.tableId, "bill_requested");
+    return this.orderDetail(order);
+  }
+
+  async closeOrder(tenantId: string, orderId: string, input: {
+    discountCents: number; discountPercent: number | null;
+    serviceFeePercent: number; serviceFeeCents: number;
+    subtotalCents: number; totalCents: number; splitCount: number;
+    changeCents: number;
+    payments: Array<{ method: PaymentMethod; amountCents: number }>;
+  }) {
+    const order = this.findOrder(tenantId, orderId);
+    if (!order) return null;
+    if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    const pending = this.orderItems.filter((i) =>
+      i.tenantId === tenantId && i.orderId === orderId &&
+      (i.status === "pending" || i.status === "preparing" ||
+       i.status === "ready"));
+    if (pending.length > 0)
+      throw conflict(
+        "Há itens não entregues; entregue ou cancele antes de fechar",
+        { itemIds: pending.map((i) => i.id) });
+    const now = new Date();
+    for (const p of input.payments) {
+      this.payments.push({
+        id: randomUUID(), tenantId, orderId, method: p.method,
+        amountCents: p.amountCents, createdAt: now,
+      });
+    }
+    const session = this.cashSessions.find(
+      (s) => s.tenantId === tenantId && s.status === "open");
+    Object.assign(order, {
+      status: "closed" as const, closedAt: now,
+      discountCents: input.discountCents,
+      discountPercent: input.discountPercent,
+      serviceFeePercent: input.serviceFeePercent,
+      serviceFeeCents: input.serviceFeeCents,
+      subtotalCents: input.subtotalCents, totalCents: input.totalCents,
+      splitCount: input.splitCount, changeCents: input.changeCents,
+      cashSessionId: session?.id ?? null,
+      updatedAt: touch(order.updatedAt),
+    });
+    this.setTableStatusSync(tenantId, order.tableId, "free");
+    return this.orderDetail(order);
+  }
+
+  async cancelOrder(tenantId: string, orderId: string, reason: string | null) {
+    const order = this.findOrder(tenantId, orderId);
+    if (!order) return null;
+    if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    const now = new Date();
+    for (const item of this.orderItems) {
+      if (item.tenantId === tenantId && item.orderId === orderId &&
+          item.status !== "delivered" && item.status !== "cancelled") {
+        item.status = "cancelled";
+        item.cancelledAt = now;
+        item.updatedAt = touch(item.updatedAt);
+      }
+    }
+    order.status = "cancelled";
+    order.cancelledAt = now;
+    order.cancelReason = reason;
+    order.updatedAt = touch(order.updatedAt);
+    this.setTableStatusSync(tenantId, order.tableId, "free");
+    return this.orderDetail(order);
+  }
+
+  async listKdsItems(tenantId: string, filters: {
+    station?: Station; statuses: ItemStatus[];
+  }): Promise<KdsItemView[]> {
+    return this.orderItems
+      .filter((i) => i.tenantId === tenantId &&
+        filters.statuses.includes(i.status) &&
+        (filters.station === undefined || i.station === filters.station))
+      .flatMap((item) => {
+        const order = this.findOrder(tenantId, item.orderId);
+        if (!order || order.status !== "open") return [];
+        return [{
+          item: { ...item },
+          tableLabel: order.tableId
+            ? this.tables.find((t) => t.tenantId === tenantId &&
+                t.id === order.tableId)?.label ?? null
+            : null,
+          orderType: order.type,
+        }];
+      })
+      .sort((a, b) =>
+        a.item.createdAt.getTime() - b.item.createdAt.getTime());
+  }
+
+  async advanceOrderItem(tenantId: string, itemId: string) {
+    const item = this.orderItems.find(
+      (i) => i.tenantId === tenantId && i.id === itemId);
+    if (!item) return null;
+    const order = this.findOrder(tenantId, item.orderId);
+    if (!order || order.status !== "open")
+      throw conflict(ORDER_NOT_OPEN_MSG);
+    const now = new Date();
+    if (item.status === "pending") {
+      item.status = "preparing"; item.startedAt = now;
+    } else if (item.status === "preparing") {
+      item.status = "ready"; item.readyAt = now;
+    } else if (item.status === "ready") {
+      item.status = "delivered"; item.deliveredAt = now;
+    } else {
+      throw conflict("Item já entregue ou cancelado não avança");
+    }
+    item.updatedAt = touch(item.updatedAt);
+    return { ...item };
+  }
+
+  async getCurrentCashSession(tenantId: string) {
+    const s = this.cashSessions.find(
+      (x) => x.tenantId === tenantId && x.status === "open");
+    return s ? { ...s } : null;
+  }
+
+  async openCashSession(tenantId: string, input: {
+    openingFloatCents: number; openedBy: string;
+  }) {
+    const existing = await this.getCurrentCashSession(tenantId);
+    if (existing)
+      throw conflict(CASH_ALREADY_OPEN_MSG, { sessionId: existing.id });
+    const now = new Date();
+    const session: CashSession = {
+      id: randomUUID(), tenantId, status: "open",
+      openingFloatCents: input.openingFloatCents, countedCents: null,
+      openedBy: input.openedBy, closedBy: null, openedAt: now,
+      closedAt: null, createdAt: now, updatedAt: now,
+    };
+    this.cashSessions.push(session);
+    return { ...session };
+  }
+
+  async addCashMovement(tenantId: string, input: {
+    kind: CashMovementKind; amountCents: number; note: string;
+    createdBy: string;
+  }) {
+    const session = this.cashSessions.find(
+      (x) => x.tenantId === tenantId && x.status === "open");
+    if (!session) throw conflict(CASH_NOT_OPEN_MSG);
+    const movement: CashMovement = {
+      id: randomUUID(), tenantId, sessionId: session.id, kind: input.kind,
+      amountCents: input.amountCents, note: input.note,
+      createdBy: input.createdBy, createdAt: new Date(),
+    };
+    this.cashMovements.push(movement);
+    return { ...movement };
+  }
+
+  async cashSummary(
+    tenantId: string, session: CashSession,
+  ): Promise<CashSummary> {
+    const closedOrders = this.orders.filter((o) =>
+      o.tenantId === tenantId && o.cashSessionId === session.id &&
+      o.status === "closed");
+    const salesByMethod: Record<PaymentMethod, number> = {
+      cash: 0, pix: 0, card: 0, other: 0,
+    };
+    for (const order of closedOrders) {
+      for (const p of this.payments.filter((x) =>
+        x.tenantId === tenantId && x.orderId === order.id))
+        salesByMethod[p.method] += p.amountCents;
+      // Troco sai da gaveta: dinheiro líquido.
+      salesByMethod.cash -= order.changeCents;
+    }
+    const movements = this.cashMovements.filter((m) =>
+      m.tenantId === tenantId && m.sessionId === session.id);
+    const withdrawalsCents = movements
+      .filter((m) => m.kind === "withdrawal")
+      .reduce((sum, m) => sum + m.amountCents, 0);
+    const suppliesCents = movements
+      .filter((m) => m.kind === "supply")
+      .reduce((sum, m) => sum + m.amountCents, 0);
+    const salesTotalCents = Object.values(salesByMethod)
+      .reduce((sum, v) => sum + v, 0);
+    const expectedCashCents = session.openingFloatCents + salesByMethod.cash -
+      withdrawalsCents + suppliesCents;
+    return {
+      openingFloatCents: session.openingFloatCents, salesByMethod,
+      salesTotalCents, withdrawalsCents, suppliesCents, expectedCashCents,
+      countedCents: session.countedCents,
+      differenceCents: session.countedCents === null
+        ? null : session.countedCents - expectedCashCents,
+      ordersClosedCount: closedOrders.length,
+    };
+  }
+
+  async closeCashSession(tenantId: string, input: {
+    countedCents: number | null; closedBy: string;
+  }) {
+    const session = this.cashSessions.find(
+      (x) => x.tenantId === tenantId && x.status === "open");
+    if (!session) throw conflict(CASH_NOT_OPEN_MSG);
+    session.status = "closed";
+    session.countedCents = input.countedCents;
+    session.closedBy = input.closedBy;
+    session.closedAt = new Date();
+    session.updatedAt = touch(session.updatedAt);
+    return {
+      session: { ...session },
+      summary: await this.cashSummary(tenantId, session),
+    };
+  }
+
+  async setTableQrTokenHash(tenantId: string, tableId: string, hash: string) {
+    const t = this.tables.find(
+      (x) => x.tenantId === tenantId && x.id === tableId);
+    if (!t) return null;
+    t.qrTokenHash = hash;
+    t.updatedAt = touch(t.updatedAt);
+    return { ...t };
+  }
+
+  async findTableByQrTokenHash(hash: string) {
+    const table = this.tables.find(
+      (t) => t.qrTokenHash === hash && t.active);
+    if (!table) return null;
+    const tenant = this.tenants.get(table.tenantId);
+    if (!tenant) return null;
+    return { tenant, table: { ...table } };
+  }
+
+  async addQrOrderItems(
+    tenantId: string, tableId: string, items: OrderItemInput[],
+  ) {
+    const order = this.openOrderOnTable(tenantId, tableId) ??
+      this.newOrder(tenantId, {
+        type: "table", tableId, customerName: null, waiterId: null,
+      });
+    const created = items.map((input) =>
+      this.newItem(tenantId, order.id, input));
+    order.updatedAt = touch(order.updatedAt);
+    this.setTableStatusSync(tenantId, tableId,
+      order.billRequestedAt ? "bill_requested" : "occupied");
+    return {
+      order: { ...order },
+      items: created.map((i) => ({ ...i })),
+    };
+  }
+
 
   async audit(
     tenantId: string | null, userId: string | null, action: string,

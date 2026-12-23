@@ -14,7 +14,7 @@
 | Cache/filas | Redis 7 | entra na fase 3+ (filas, rate-limit distribuído, pub/sub) |
 | Web | React (PWA) | fase seguinte; caixa, garçom, KDS, QR do cliente |
 | Câmera | Python (edge local) | RTSP/ONVIF na rede do cliente; sobem só eventos |
-| Tempo real | WebSocket | fase 3 (pedidos/KDS/alertas) |
+| Tempo real | SSE (ticket curto) | fase 3; Redis pub/sub quando houver >1 instância |
 
 Sem Docker o código roda igual: API e testes só precisam de Node 24; o
 PostgreSQL pode ser local ou o `docker-compose.yml` da raiz (máquina do Julio).
@@ -65,15 +65,17 @@ PostgreSQL pode ser local ou o `docker-compose.yml` da raiz (máquina do Julio).
 
 ## Módulos e roadmap em fases
 
-1. **Fundação/auth** *(esta fase)*: tenants, usuários, memberships/papéis,
+1. **Fundação/auth** ✅: tenants, usuários, memberships/papéis,
    login/refresh/logout, auditoria, healthcheck; schema-base de catálogo e
    salão já modelado (tabelas da fase 2).
-2. **Catálogo + salão**: CRUD de categorias/produtos/adicionais, áreas e
-   mesas com mapa configurável, cardápio QR, web React (login, troca de
-   estabelecimento, cadastros).
-3. **Pedidos/PDV/KDS**: comandas, pedidos por mesa/balcão/retirada/delivery,
-   app do garçom, KDS por praça, caixa (abertura/sangria/fechamento),
-   WebSocket, Redis para filas/eventos.
+2. **Catálogo + salão** ✅: CRUD de categorias/produtos, áreas e mesas com
+   mapa configurável, web React (login, troca de estabelecimento, cadastros).
+3. **Pedidos/PDV/KDS** ✅: comandas mesa/balcão/retirada/delivery, itens com
+   snapshot/praça/status, KDS, fechamento (desconto, taxa, divisão,
+   pagamentos, troco), caixa (abertura/sangria/suprimento/fechamento),
+   cardápio QR público por mesa e tempo real via SSE com ticket HMAC de
+   60s (sem Redis por ora; barramento em memória por processo, evolução
+   para pub/sub documentada em `services/api/src/events.ts`).
 4. **Pagamentos/fiscal (adaptadores)**: Pix, TEF/Smart POS, NFC-e/SAT/MFE,
    impressora ESC/POS — interfaces plugáveis, um provedor por vez.
 5. **Câmera/alertas**: edge Python RTSP/ONVIF, zonas por mesa, motor de

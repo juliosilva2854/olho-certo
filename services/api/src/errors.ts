@@ -16,4 +16,5 @@ export const forbidden = (msg = "Sem permissão para esta ação") =>
   new ApiError(403, "forbidden", msg);
 export const notFound = (msg = "Não encontrado") =>
   new ApiError(404, "not_found", msg);
-export const conflict = (msg: string) => new ApiError(409, "conflict", msg);
+export const conflict = (msg: string, details?: unknown) =>
+  new ApiError(409, "conflict", msg, details);
