@@ -72,9 +72,10 @@ npm run preview     # serve o dist/ na porta 5173
   no celular. Estados de carregando/erro/vazio em todas as listas,
   formulários em modal e confirmações em diálogo.
 
-## O que tem (fase 3)
+## O que tem (fases 3-4)
 
-- **Navegação** — Início, PDV, KDS, Catálogo, Salão, Caixa e Equipe.
+- **Navegação** — Início, PDV, KDS, Catálogo, Salão, Caixa, Equipe e
+  Integrações.
   Papel `kitchen` cai direto no KDS (marcado "principal" na navegação);
   Caixa aparece como "restrito" para garçom/cozinha e a tela explica a
   regra (fechar conta e operar caixa é de dono/gerente/caixa; o servidor
@@ -152,3 +153,11 @@ src/styles.css      identidade visual completa (CSS próprio)
   telas mostram o erro da API.
 - O status "estourado" (vermelho) ainda não existe na API; aparece só na
   legenda como reserva para os alertas da fase da câmera.
+
+- **Integrações** (fase 4, sandbox) — cards Pix/TEF/Fiscal/Impressoras por
+  praça com avisos de modo simulado; só owner/manager edita. Fila de
+  impressão com reimprimir e marcar impresso/falho (simulação do agente
+  local). No fechamento da comanda: gerar Pix (QR + copia-e-cola, status
+  ao vivo, simular pagamento), cartão via TEF simulado com NSU/autorização,
+  estorno; após fechar, emitir NFC-e simulada, ver DANFE e imprimir
+  conta/comanda de praça. Catálogo ganha NCM/CFOP/CSOSN opcionais.

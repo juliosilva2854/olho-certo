@@ -1,7 +1,12 @@
 // Comanda aberta (modal grande do PDV): itens, lançamento, transferência,
 // pedir conta, cancelamento e fechamento com desconto/taxa/divisão e
-// pagamentos múltiplos. O servidor é a autoridade: valores da prévia são
-// calculados aqui só para conferência; o fechamento vale pelo retorno.
+// pagamentos múltiplos. Fase 4: Pix/TEF simulados no fechamento (QR,
+// copia-e-cola, status ao vivo), estorno, emissão fiscal simulada com
+// DANFE e impressão por praça após fechar. O servidor é a autoridade:
+// valores da prévia são calculados aqui só para conferência; o
+// fechamento vale pelo retorno. Pagamentos eletrônicos confirmados já
+// contam no pago/restante do detalhe; o corpo do fechamento leva só o
+// restante manual.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { errorMessage } from "../api";
@@ -17,6 +22,7 @@ import {
 import {
   centsToInput,
   elapsedSecondsSince,
+  formatDateTime,
   formatElapsed,
   formatPrice,
   formatTime,
@@ -25,19 +31,40 @@ import {
 } from "../lib";
 import {
   addOrderItem,
+  cancelFiscalDocument,
   cancelOrder,
   cancelOrderItem,
+  cancelPaymentIntent,
   closeOrder,
+  createPixIntent,
+  createPrintJob,
+  createTefPayment,
+  getFiscalDanfe,
   getOrder,
+  getPaymentIntent,
+  issueFiscalDocument,
   listCategories,
+  listIntegrations,
+  listOrderFiscalDocuments,
+  listOrderPaymentIntents,
+  listPrintJobs,
   listProducts,
+  refundPaymentIntent,
+  reprintPrintJob,
   requestBill,
+  simulatePayPaymentIntent,
   transferOrder,
+  updatePrintJobStatus,
 } from "../resources";
 import {
+  FISCAL_DOCUMENT_STATUS_LABELS,
+  FISCAL_DOCUMENT_TYPE_LABELS,
   ORDER_ITEM_STATUS_LABELS,
   ORDER_ITEM_STATUS_ORDER,
+  PAYMENT_INTENT_STATUS_LABELS,
   PAYMENT_METHOD_LABELS,
+  PRINT_JOB_KIND_LABELS,
+  PRINT_JOB_STATUS_LABELS,
   STATION_LABELS,
   STATUS_LABELS,
   canCloseOrder,
@@ -45,8 +72,14 @@ import {
   orderTitle,
   type Category,
   type DiningTable,
+  type FiscalConfig,
+  type FiscalDocument,
+  type Integration,
   type OrderDetail,
+  type PaymentIntent,
   type PaymentMethod,
+  type PrintJob,
+  type PrintJobKind,
   type Product,
   type Role,
 } from "../types";
@@ -117,13 +150,53 @@ export function OrderModal({
   const [confirmingClose, setConfirmingClose] = useState(false);
   const nextLineId = useRef(1);
 
-  const loadDetail = useCallback(async () => {
+  // Fase 4: integrações + intenções de pagamento eletrônico.
+  const [integrations, setIntegrations] = useState<Integration[] | null>(null);
+  const [integrationsError, setIntegrationsError] = useState<string | null>(null);
+  const [intents, setIntents] = useState<PaymentIntent[]>([]);
+  const [electronicAmount, setElectronicAmount] = useState("");
+  const [electronicError, setElectronicError] = useState<string | null>(null);
+  const [refundConfirmId, setRefundConfirmId] = useState<string | null>(null);
+  const notifiedPaidRef = useRef<Set<string>>(new Set());
+  const intentsSeededRef = useRef(false);
+  const pixPayloadRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const loadDetail = useCallback(async (): Promise<OrderDetail | null> => {
     try {
       const loaded = await getOrder(tenantId, orderId);
       setDetail(loaded);
       setError(null);
+      return loaded;
     } catch (err) {
       setError(errorMessage(err));
+      return null;
+    }
+  }, [tenantId, orderId]);
+
+  const loadIntegrations = useCallback(async () => {
+    try {
+      setIntegrations(await listIntegrations(tenantId));
+      setIntegrationsError(null);
+    } catch (err) {
+      setIntegrationsError(errorMessage(err));
+    }
+  }, [tenantId]);
+
+  const loadIntents = useCallback(async (): Promise<PaymentIntent[]> => {
+    try {
+      const loaded = await listOrderPaymentIntents(tenantId, orderId);
+      setIntents(loaded);
+      if (!intentsSeededRef.current) {
+        // Pagamentos já confirmados antes de abrir não geram toast.
+        intentsSeededRef.current = true;
+        for (const intent of loaded) {
+          if (intent.status === "paid") notifiedPaidRef.current.add(intent.id);
+        }
+      }
+      return loaded;
+    } catch {
+      // Sem intenções a tela manual continua funcionando.
+      return [];
     }
   }, [tenantId, orderId]);
 
@@ -146,6 +219,11 @@ export function OrderModal({
       cancelled = true;
     };
   }, [tenantId, toast]);
+
+  useEffect(() => {
+    void loadIntegrations();
+    void loadIntents();
+  }, [loadIntegrations, loadIntents]);
 
   const visibleProducts = useMemo(() => {
     const term = normalizeSearch(search.trim());
@@ -210,6 +288,118 @@ export function OrderModal({
       changeCents,
     };
   }, [detail, discountMode, discountValue, serviceFeeValue, splitValue, paymentLines]);
+
+  // ---- Fase 4: derivados e sincronização do pagamento eletrônico ----
+  const pixIntegration = integrations?.find((i) => i.type === "pix");
+  const tefIntegration = integrations?.find((i) => i.type === "tef");
+  const pixActive = pixIntegration?.enabled === true;
+  const tefActive = tefIntegration?.enabled === true;
+  const electronicActive = pixActive || tefActive;
+  const activePixIntent =
+    intents.find((i) => i.method === "pix" && i.status === "pending") ?? null;
+  const nowFast = useNow(activePixIntent ? 1000 : 5000);
+
+  const previewRef = useRef(preview);
+  previewRef.current = preview;
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
+
+  /** Corta as linhas manuais para não passar do restante após o eletrônico. */
+  const trimManualLines = useCallback((paidCents: number, totalCents: number) => {
+    let allowed = Math.max(0, totalCents - paidCents);
+    setPaymentLines((lines) =>
+      lines.flatMap((line) => {
+        const amount = parsePriceToCents(line.amount) ?? 0;
+        if (amount <= 0) return [line];
+        if (allowed <= 0) return [];
+        const kept = Math.min(amount, allowed);
+        allowed -= kept;
+        return [{ ...line, amount: centsToInput(kept) }];
+      }),
+    );
+  }, []);
+
+  const syncAfterElectronicChange = useCallback(async () => {
+    const [loaded] = await Promise.all([loadDetail(), loadIntents()]);
+    if (loaded) {
+      const total = previewRef.current?.totalCents ?? loaded.totalCents;
+      trimManualLines(loaded.paidCents, total);
+      const remaining = Math.min(
+        loaded.remainingCents,
+        Math.max(0, total - loaded.paidCents),
+      );
+      setElectronicAmount(centsToInput(Math.max(0, remaining)));
+    }
+    onChangedRef.current();
+  }, [loadDetail, loadIntents, trimManualLines]);
+
+  const notifyPaid = useCallback(
+    (intent: PaymentIntent) => {
+      if (notifiedPaidRef.current.has(intent.id)) return;
+      notifiedPaidRef.current.add(intent.id);
+      toast(
+        "success",
+        intent.method === "pix"
+          ? `Pix de ${formatPrice(intent.amountCents)} confirmado (simulado).`
+          : `Cartão de ${formatPrice(intent.amountCents)} aprovado (simulado)${
+              intent.nsu ? ` · NSU ${intent.nsu}` : ""
+            }.`,
+      );
+    },
+    [toast],
+  );
+
+  // Polling de 3s enquanto houver Pix pendente (o SSE também atualiza).
+  const activePixId = activePixIntent?.id;
+  useEffect(() => {
+    if (!activePixId) return;
+    let cancelled = false;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const intent = await getPaymentIntent(tenantId, activePixId);
+          if (cancelled || intent.status === "pending") return;
+          setIntents((current) =>
+            current.map((i) => (i.id === intent.id ? intent : i)),
+          );
+          if (intent.status === "paid") {
+            notifyPaid(intent);
+            await syncAfterElectronicChange();
+          } else {
+            toast(
+              "info",
+              `Pix ${PAYMENT_INTENT_STATUS_LABELS[intent.status].toLowerCase()}. Gere um novo se precisar.`,
+            );
+            await loadIntents();
+          }
+        } catch {
+          // Falha passageira de rede: o próximo ciclo tenta de novo.
+        }
+      })();
+    }, 3000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activePixId, tenantId, loadIntents, notifyPaid, syncAfterElectronicChange, toast]);
+
+  // SSE (payment.updated etc.) chega pelo refreshKey do PDV: recarrega as
+  // intenções e avisa se um pagamento confirmou fora desta tela.
+  const lastRefreshKeyRef = useRef(refreshKey);
+  useEffect(() => {
+    if (refreshKey === lastRefreshKeyRef.current) return;
+    lastRefreshKeyRef.current = refreshKey;
+    void (async () => {
+      const loaded = await loadIntents();
+      const newlyPaid = loaded.filter(
+        (i) => i.status === "paid" && !notifiedPaidRef.current.has(i.id),
+      );
+      if (newlyPaid.length > 0) {
+        newlyPaid.forEach(notifyPaid);
+        await syncAfterElectronicChange();
+      }
+    })();
+  }, [refreshKey, loadIntents, notifyPaid, syncAfterElectronicChange]);
 
   if (!detail && !error) {
     return (
@@ -301,18 +491,129 @@ export function OrderModal({
     });
   }
 
+  // Teto do eletrônico: total final da prévia (desconto/taxa) menos o já
+  // pago — passar disso é o "excesso eletrônico" que o fechamento recusa.
+  const electronicCapCents = preview
+    ? Math.max(0, preview.totalCents - detail.paidCents)
+    : detail.remainingCents;
+  const defaultElectronicCents = Math.min(
+    detail.remainingCents,
+    electronicCapCents,
+  );
+
   function openClosePanel() {
     setCloseOpen(true);
     setConfirmingClose(false);
     setCloseError(null);
-    if (paymentLines.length === 0 && preview) {
-      setPaymentLines([
-        {
-          id: nextLineId.current++,
-          method: "pix",
-          amount: centsToInput(Math.max(0, preview.totalCents - detail!.paidCents)),
-        },
+    setElectronicError(null);
+    setElectronicAmount(centsToInput(Math.max(0, defaultElectronicCents)));
+    if (paymentLines.length === 0 && preview && !electronicActive) {
+      // Sem Pix/TEF ativos, mantém o comportamento antigo: uma linha
+      // manual já preenchida com o restante. Com eletrônico ativo, as
+      // linhas manuais começam vazias para não contar o valor duas vezes.
+      const remaining = Math.max(0, preview.totalCents - detail!.paidCents);
+      if (remaining > 0) {
+        setPaymentLines([
+          { id: nextLineId.current++, method: "pix", amount: centsToInput(remaining) },
+        ]);
+      }
+    }
+  }
+
+  function validateElectronicAmount(): number | null {
+    const amountCents = parsePriceToCents(electronicAmount);
+    if (amountCents === null || amountCents <= 0) {
+      setElectronicError("Informe um valor maior que zero para o Pix/cartão.");
+      return null;
+    }
+    if (amountCents > electronicCapCents) {
+      setElectronicError(
+        `O valor passa do restante final (${formatPrice(electronicCapCents)}, já com desconto/taxa da prévia). Reduza para não gerar excesso eletrônico.`,
+      );
+      return null;
+    }
+    setElectronicError(null);
+    return amountCents;
+  }
+
+  function handleGeneratePix() {
+    const amountCents = validateElectronicAmount();
+    if (amountCents === null) return;
+    void run("pix-intent", async () => {
+      const intent = await createPixIntent(tenantId, orderId, { amountCents });
+      setIntents((current) => [
+        intent,
+        ...current.filter((i) => i.id !== intent.id),
       ]);
+      toast(
+        "info",
+        `Pix de ${formatPrice(intent.amountCents)} gerado (simulado). Mostre o QR ao cliente.`,
+      );
+    });
+  }
+
+  function handleSimulatePay(intent: PaymentIntent) {
+    void run(`simulate-pay-${intent.id}`, async () => {
+      const result = await simulatePayPaymentIntent(tenantId, intent.id);
+      if (result.duplicate) {
+        toast("info", "Esse Pix já estava confirmado — nada foi cobrado duas vezes.");
+      } else {
+        notifyPaid(result.intent);
+      }
+      await syncAfterElectronicChange();
+    });
+  }
+
+  function handleCancelPix(intent: PaymentIntent) {
+    void run(`cancel-intent-${intent.id}`, async () => {
+      const cancelled = await cancelPaymentIntent(tenantId, intent.id);
+      setIntents((current) =>
+        current.map((i) => (i.id === cancelled.id ? cancelled : i)),
+      );
+      toast("success", "Pix cancelado.");
+    });
+  }
+
+  function handleTef() {
+    const amountCents = validateElectronicAmount();
+    if (amountCents === null) return;
+    void run("tef", async () => {
+      const intent = await createTefPayment(tenantId, orderId, { amountCents });
+      setIntents((current) => [
+        intent,
+        ...current.filter((i) => i.id !== intent.id),
+      ]);
+      if (intent.status === "paid") {
+        notifyPaid(intent);
+        await syncAfterElectronicChange();
+      } else {
+        toast(
+          "error",
+          `Cartão recusado (simulado)${intent.failureReason ? `: ${intent.failureReason}` : "."} Tente outro meio de pagamento.`,
+        );
+        await loadIntents();
+      }
+    });
+  }
+
+  function handleRefund(intentId: string) {
+    void run(`refund-${intentId}`, async () => {
+      await refundPaymentIntent(tenantId, intentId);
+      setRefundConfirmId(null);
+      toast("success", "Pagamento estornado (simulado). O restante foi recalculado.");
+      await syncAfterElectronicChange();
+    });
+  }
+
+  async function handleCopyPayload() {
+    const payload = activePixIntent?.payload;
+    if (!payload) return;
+    try {
+      await navigator.clipboard.writeText(payload);
+      toast("success", "Copia-e-cola do Pix copiado.");
+    } catch {
+      pixPayloadRef.current?.select();
+      toast("info", "Selecione e copie o código manualmente.");
     }
   }
 
@@ -363,6 +664,11 @@ export function OrderModal({
     if (preview.remainingCents > 0) {
       return setCloseError(
         `Ainda faltam ${formatPrice(preview.remainingCents)} para fechar a conta.`,
+      );
+    }
+    if (detail!.paidCents > preview.totalCents) {
+      return setCloseError(
+        "Excesso eletrônico: o já pago passa do total final. Ajuste desconto/taxa ou estorne parte do pagamento.",
       );
     }
     setCloseError(null);
@@ -432,6 +738,15 @@ export function OrderModal({
               </div>
             )}
           </dl>
+          <ClosedOrderExtras
+            tenantId={tenantId}
+            orderId={orderId}
+            role={role}
+            integrations={integrations}
+            integrationsError={integrationsError}
+            onRetryIntegrations={() => void loadIntegrations()}
+            refreshKey={refreshKey}
+          />
           <button type="button" className="button button-primary button-block" onClick={onClose}>
             Voltar ao PDV
           </button>
@@ -532,9 +847,54 @@ export function OrderModal({
             {detail.payments.length > 0 && (
               <ul className="payment-history">
                 {detail.payments.map((payment) => (
-                  <li key={payment.id}>
-                    {PAYMENT_METHOD_LABELS[payment.method]} · {formatTime(payment.createdAt)}
+                  <li
+                    key={payment.id}
+                    className={payment.reversedAt ? "payment-reversed" : undefined}
+                  >
+                    <span className="payment-history-main">
+                      {PAYMENT_METHOD_LABELS[payment.method]} ·{" "}
+                      {formatTime(payment.createdAt)}
+                      {payment.provider ? ` · ${payment.provider}` : ""}
+                      {payment.nsu ? ` · NSU ${payment.nsu}` : ""}
+                      {payment.authCode ? ` · aut. ${payment.authCode}` : ""}
+                      {payment.reversedAt && (
+                        <span className="badge badge-off">estornado</span>
+                      )}
+                    </span>
                     <strong>{formatPrice(payment.amountCents)}</strong>
+                    {payment.paymentIntentId &&
+                      !payment.reversedAt &&
+                      canCancel &&
+                      (refundConfirmId === payment.paymentIntentId ? (
+                        <span className="item-actions">
+                          <button
+                            type="button"
+                            className="button button-small button-danger"
+                            disabled={busy !== null}
+                            onClick={() => handleRefund(payment.paymentIntentId!)}
+                          >
+                            {busy === `refund-${payment.paymentIntentId}`
+                              ? "Estornando…"
+                              : "Confirmar estorno"}
+                          </button>
+                          <button
+                            type="button"
+                            className="button button-small button-ghost"
+                            onClick={() => setRefundConfirmId(null)}
+                          >
+                            Voltar
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          className="button button-small button-ghost button-text-danger"
+                          disabled={busy !== null}
+                          onClick={() => setRefundConfirmId(payment.paymentIntentId!)}
+                        >
+                          Estornar
+                        </button>
+                      ))}
                   </li>
                 ))}
               </ul>
@@ -814,8 +1174,289 @@ export function OrderModal({
                         )}
                       </label>
 
+                      <div className="electronic-panel">
+                        <span className="field-label">
+                          Pagamento eletrônico{" "}
+                          <span className="badge badge-sandbox">Simulado</span>
+                        </span>
+                        {!integrations && !integrationsError ? (
+                          <p className="muted small-note">
+                            Consultando as integrações…
+                          </p>
+                        ) : integrationsError ? (
+                          <div className="alert alert-warning" role="alert">
+                            Não deu para consultar Pix/TEF ({integrationsError}).
+                            O fechamento manual abaixo continua funcionando.{" "}
+                            <button
+                              type="button"
+                              className="link-button"
+                              onClick={() => void loadIntegrations()}
+                            >
+                              Tentar de novo
+                            </button>
+                          </div>
+                        ) : !electronicActive ? (
+                          <p className="muted small-note">
+                            Pix e TEF não estão ativados. Ative em{" "}
+                            <strong>Integrações</strong> (modo simulado) para
+                            gerar QR Pix ou cobrar no cartão por aqui.
+                          </p>
+                        ) : (
+                          <>
+                            <p className="muted small-note">
+                              Sandbox: nenhum provedor real é acionado. O
+                              valor confirmado entra no pago/restante na hora;
+                              o fechamento leva só o restante manual.
+                            </p>
+                            <div className="electronic-amount-row">
+                              <label className="field field-grow">
+                                <span>Valor (Pix ou cartão)</span>
+                                <input
+                                  value={electronicAmount}
+                                  onChange={(e) =>
+                                    setElectronicAmount(e.target.value)
+                                  }
+                                  inputMode="decimal"
+                                  placeholder="0,00"
+                                  aria-label="Valor do pagamento eletrônico em R$"
+                                />
+                                <small>
+                                  Restante da comanda:{" "}
+                                  {formatPrice(detail.remainingCents)} · teto
+                                  com desconto/taxa:{" "}
+                                  {formatPrice(electronicCapCents)}
+                                </small>
+                              </label>
+                              <button
+                                type="button"
+                                className="button button-small button-ghost"
+                                onClick={() =>
+                                  setElectronicAmount(
+                                    centsToInput(defaultElectronicCents),
+                                  )
+                                }
+                                title="Preencher com o restante da comanda"
+                              >
+                                Restante
+                              </button>
+                              {electronicCapCents > defaultElectronicCents && (
+                                <button
+                                  type="button"
+                                  className="button button-small button-ghost"
+                                  onClick={() =>
+                                    setElectronicAmount(
+                                      centsToInput(electronicCapCents),
+                                    )
+                                  }
+                                  title="Incluir a taxa de serviço da prévia no valor eletrônico"
+                                >
+                                  Total final
+                                </button>
+                              )}
+                            </div>
+                            {electronicError && (
+                              <div className="alert alert-error" role="alert">
+                                {electronicError}
+                              </div>
+                            )}
+                            <div className="order-actions-row">
+                              {pixActive && (
+                                <button
+                                  type="button"
+                                  className="button button-secondary"
+                                  disabled={busy !== null || Boolean(activePixIntent)}
+                                  title={
+                                    activePixIntent
+                                      ? "Já há um Pix aguardando pagamento abaixo"
+                                      : undefined
+                                  }
+                                  onClick={handleGeneratePix}
+                                >
+                                  {busy === "pix-intent"
+                                    ? "Gerando Pix…"
+                                    : "Gerar Pix"}
+                                </button>
+                              )}
+                              {tefActive && (
+                                <button
+                                  type="button"
+                                  className="button button-secondary"
+                                  disabled={busy !== null}
+                                  onClick={handleTef}
+                                >
+                                  {busy === "tef"
+                                    ? "Passando o cartão…"
+                                    : "Cartão (TEF simulado)"}
+                                </button>
+                              )}
+                            </div>
+
+                            {activePixIntent && (
+                              <div className="pix-panel">
+                                <div className="pix-panel-head">
+                                  <strong>
+                                    Pix de {formatPrice(activePixIntent.amountCents)}
+                                  </strong>
+                                  <span className="badge badge-intent-pending">
+                                    {PAYMENT_INTENT_STATUS_LABELS[activePixIntent.status]}
+                                  </span>
+                                </div>
+                                {activePixIntent.payload ? (
+                                  <>
+                                    <PixQrImage payload={activePixIntent.payload} />
+                                    <label className="field">
+                                      <span>Pix copia-e-cola</span>
+                                      <textarea
+                                        ref={pixPayloadRef}
+                                        value={activePixIntent.payload}
+                                        readOnly
+                                        rows={3}
+                                        onFocus={(e) => e.target.select()}
+                                      />
+                                    </label>
+                                    <button
+                                      type="button"
+                                      className="button button-small button-secondary"
+                                      onClick={() => void handleCopyPayload()}
+                                    >
+                                      Copiar código
+                                    </button>
+                                  </>
+                                ) : (
+                                  <p className="muted small-note">
+                                    A API não devolveu o copia-e-cola deste Pix.
+                                  </p>
+                                )}
+                                {activePixIntent.expiresAt && (
+                                  <p className="muted small-note" role="status">
+                                    {(() => {
+                                      const secondsLeft = Math.floor(
+                                        (Date.parse(activePixIntent.expiresAt) -
+                                          nowFast) /
+                                          1000,
+                                      );
+                                      return secondsLeft > 0
+                                        ? `Expira em ${formatElapsed(secondsLeft)} (às ${formatTime(activePixIntent.expiresAt)}). Status atualiza sozinho.`
+                                        : "Prazo de expiração vencido — aguardando a API marcar como expirado.";
+                                    })()}
+                                  </p>
+                                )}
+                                <div className="order-actions-row">
+                                  <button
+                                    type="button"
+                                    className="button button-small button-primary"
+                                    disabled={busy !== null}
+                                    onClick={() => handleSimulatePay(activePixIntent)}
+                                  >
+                                    {busy === `simulate-pay-${activePixIntent.id}`
+                                      ? "Confirmando…"
+                                      : "Simular pagamento (sandbox)"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="button button-small button-ghost button-text-danger"
+                                    disabled={busy !== null}
+                                    onClick={() => handleCancelPix(activePixIntent)}
+                                  >
+                                    {busy === `cancel-intent-${activePixIntent.id}`
+                                      ? "Cancelando…"
+                                      : "Cancelar Pix"}
+                                  </button>
+                                </div>
+                                <p className="muted small-note">
+                                  “Simular pagamento” faz o papel do webhook do
+                                  PSP — só existe no sandbox.
+                                </p>
+                              </div>
+                            )}
+
+                            {intents.length > 0 && (
+                              <ul className="intent-history">
+                                {intents.slice(0, 5).map((intent) => (
+                                  <li key={intent.id}>
+                                    <span className="payment-history-main">
+                                      {intent.method === "pix" ? "Pix" : "Cartão"}{" "}
+                                      · {formatTime(intent.createdAt)}
+                                      {intent.provider
+                                        ? ` · ${intent.provider}`
+                                        : ""}
+                                      {intent.nsu ? ` · NSU ${intent.nsu}` : ""}
+                                      {intent.authCode
+                                        ? ` · aut. ${intent.authCode}`
+                                        : ""}
+                                      {intent.failureReason
+                                        ? ` · ${intent.failureReason}`
+                                        : ""}
+                                      {intent.refundedAt && (
+                                        <span className="badge badge-off">
+                                          estornado
+                                        </span>
+                                      )}
+                                    </span>
+                                    <span
+                                      className={`badge badge-intent-${intent.status}`}
+                                    >
+                                      {PAYMENT_INTENT_STATUS_LABELS[intent.status]}
+                                    </span>
+                                    <strong>{formatPrice(intent.amountCents)}</strong>
+                                    {intent.status === "paid" &&
+                                      !intent.refundedAt &&
+                                      canCancel &&
+                                      (refundConfirmId === intent.id ? (
+                                        <span className="item-actions">
+                                          <button
+                                            type="button"
+                                            className="button button-small button-danger"
+                                            disabled={busy !== null}
+                                            onClick={() => handleRefund(intent.id)}
+                                          >
+                                            {busy === `refund-${intent.id}`
+                                              ? "Estornando…"
+                                              : "Confirmar estorno"}
+                                          </button>
+                                          <button
+                                            type="button"
+                                            className="button button-small button-ghost"
+                                            onClick={() => setRefundConfirmId(null)}
+                                          >
+                                            Voltar
+                                          </button>
+                                        </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          className="button button-small button-ghost button-text-danger"
+                                          disabled={busy !== null}
+                                          onClick={() => setRefundConfirmId(intent.id)}
+                                        >
+                                          Estornar
+                                        </button>
+                                      ))}
+                                  </li>
+                                ))}
+                              </ul>
+                            )}
+                            {!canCancel && intents.some(
+                              (i) => i.status === "paid" && !i.refundedAt,
+                            ) && (
+                              <p className="muted small-note">
+                                Estorno de pagamento eletrônico é só para dono
+                                e gerente.
+                              </p>
+                            )}
+                          </>
+                        )}
+                      </div>
+
                       <div className="payment-lines">
-                        <span className="field-label">Pagamentos</span>
+                        <span className="field-label">Pagamentos manuais</span>
+                        {paymentLines.length === 0 && (
+                          <p className="muted small-note">
+                            {preview.remainingCents > 0
+                              ? `Faltam ${formatPrice(preview.remainingCents)} — pague pelo Pix/cartão acima ou adicione um pagamento manual.`
+                              : "Nada manual a pagar: o eletrônico já cobriu a conta."}
+                          </p>
+                        )}
                         {paymentLines.map((line) => (
                           <div key={line.id} className="payment-line">
                             <select
@@ -920,6 +1561,14 @@ export function OrderModal({
                         )}
                       </dl>
 
+                      {detail.paidCents > preview.totalCents && (
+                        <div className="alert alert-error" role="alert">
+                          Já pago ({formatPrice(detail.paidCents)}) passa do
+                          total final ({formatPrice(preview.totalCents)}) —
+                          excesso eletrônico. Ajuste desconto/taxa ou estorne
+                          parte do pagamento antes de fechar.
+                        </div>
+                      )}
                       {closeError && (
                         <div className="alert alert-error" role="alert">{closeError}</div>
                       )}
@@ -937,13 +1586,20 @@ export function OrderModal({
                           <button
                             type="button"
                             className="button button-primary"
-                            disabled={busy !== null || undelivered > 0 || preview.remainingCents > 0}
+                            disabled={
+                              busy !== null ||
+                              undelivered > 0 ||
+                              preview.remainingCents > 0 ||
+                              detail.paidCents > preview.totalCents
+                            }
                             title={
                               undelivered > 0
                                 ? "Entregue todos os itens antes de fechar."
                                 : preview.remainingCents > 0
                                   ? "Complete os pagamentos para fechar."
-                                  : undefined
+                                  : detail.paidCents > preview.totalCents
+                                    ? "Excesso eletrônico: ajuste desconto/taxa ou estorne parte do pagamento."
+                                    : undefined
                             }
                             onClick={() => setConfirmingClose(true)}
                           >
@@ -986,9 +1642,667 @@ export function OrderModal({
                 )}
               </>
             )}
+            {!isOpen && detail.status === "closed" && (
+              <ClosedOrderExtras
+                tenantId={tenantId}
+                orderId={orderId}
+                role={role}
+                integrations={integrations}
+                integrationsError={integrationsError}
+                onRetryIntegrations={() => void loadIntegrations()}
+                refreshKey={refreshKey}
+              />
+            )}
+            {!isOpen && detail.status === "cancelled" && (
+              <div className="alert alert-info">
+                Comanda cancelada — sem emissão fiscal nem impressão de conta.
+              </div>
+            )}
           </section>
         </div>
       )}
     </Modal>
+  );
+}
+
+// ---- Fase 4: QR do Pix (lib preguiçosa, como no TableQrModal) ----
+
+function PixQrImage({ payload }: { payload: string }) {
+  const [image, setImage] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    import("qrcode")
+      .then((mod) =>
+        mod.default.toDataURL(payload, {
+          width: 480,
+          margin: 2,
+          color: { dark: "#101418", light: "#ffffff" },
+        }),
+      )
+      .then((dataUrl) => {
+        if (!cancelled) setImage(dataUrl);
+      })
+      .catch(() => {
+        if (!cancelled) setImage(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [payload]);
+
+  if (!image) return <p className="muted small-note">Gerando a imagem do QR…</p>;
+  return (
+    <img
+      className="qr-image pix-qr-image"
+      src={image}
+      alt="QR code do Pix para o cliente pagar"
+      width={220}
+      height={220}
+    />
+  );
+}
+
+// ---- Fase 4: após fechar — fiscal simulado + impressão por praça ----
+
+/** Overlay por cima da comanda; Escape fecha só ele, não a comanda. */
+function NestedOverlay({
+  title,
+  onClose,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopImmediatePropagation();
+      onClose();
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
+
+  return (
+    <div
+      className="modal-backdrop modal-backdrop-nested"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="modal modal-wide" role="dialog" aria-modal="true" aria-label={title}>
+        <div className="modal-header">
+          <h2>{title}</h2>
+          <button type="button" className="icon-button" onClick={onClose} aria-label="Fechar">
+            ×
+          </button>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+/** Imprime texto monoespaçado numa janela nova (DANFE/prévia). */
+function printMonospaceText(title: string, text: string): boolean {
+  const win = window.open("", "_blank", "width=480,height=720");
+  if (!win) return false;
+  win.document.write(
+    `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">` +
+      `<title>${escapeHtml(title)}</title>` +
+      `<style>body{font-family:ui-monospace,Menlo,Consolas,monospace;` +
+      `font-size:13px;line-height:1.45;margin:16px}pre{white-space:pre-wrap;` +
+      `word-break:break-word}</style></head><body><pre>${escapeHtml(text)}</pre>` +
+      `</body></html>`,
+  );
+  win.document.close();
+  win.focus();
+  win.print();
+  return true;
+}
+
+function downloadTextFile(filename: string, text: string) {
+  const url = URL.createObjectURL(
+    new Blob([text], { type: "text/plain;charset=utf-8" }),
+  );
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function ClosedOrderExtras({
+  tenantId,
+  orderId,
+  role,
+  integrations,
+  integrationsError,
+  onRetryIntegrations,
+  refreshKey,
+}: {
+  tenantId: string;
+  orderId: string;
+  role: Role | undefined;
+  integrations: Integration[] | null;
+  integrationsError: string | null;
+  onRetryIntegrations: () => void;
+  refreshKey: number;
+}) {
+  const toast = useToast();
+  const canManage = canWrite(role);
+  const [documents, setDocuments] = useState<FiscalDocument[] | null>(null);
+  const [documentsError, setDocumentsError] = useState<string | null>(null);
+  const [jobs, setJobs] = useState<PrintJob[] | null>(null);
+  const [jobsError, setJobsError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [danfe, setDanfe] = useState<{ doc: FiscalDocument; text: string } | null>(null);
+  const [previewJob, setPreviewJob] = useState<PrintJob | null>(null);
+  const [cancelDocId, setCancelDocId] = useState<string | null>(null);
+  const [cancelReason, setCancelReason] = useState("");
+
+  const fiscalIntegration = integrations?.find((i) => i.type === "fiscal");
+  const fiscalActive = fiscalIntegration?.enabled === true;
+  const fiscalConfig = (fiscalIntegration?.config ?? {}) as FiscalConfig;
+  const fiscalType = fiscalConfig.documentType ?? "nfce";
+  const printerActive =
+    integrations?.find((i) => i.type === "printer")?.enabled === true;
+
+  const loadDocuments = useCallback(async () => {
+    try {
+      setDocuments(await listOrderFiscalDocuments(tenantId, orderId));
+      setDocumentsError(null);
+    } catch (err) {
+      setDocumentsError(errorMessage(err));
+    }
+  }, [tenantId, orderId]);
+
+  const loadJobs = useCallback(async () => {
+    try {
+      const all = await listPrintJobs(tenantId);
+      setJobs(all.filter((job) => job.orderId === orderId));
+      setJobsError(null);
+    } catch (err) {
+      setJobsError(errorMessage(err));
+    }
+  }, [tenantId, orderId]);
+
+  // Recarrega ao abrir e a cada evento de tempo real (fiscal.updated /
+  // print.updated chegam pelo refreshKey do PDV).
+  useEffect(() => {
+    void loadDocuments();
+    void loadJobs();
+  }, [loadDocuments, loadJobs, refreshKey]);
+
+  async function run(key: string, action: () => Promise<void>) {
+    setBusy(key);
+    try {
+      await action();
+    } catch (err) {
+      toast("error", errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  function handleIssue() {
+    void run("issue-fiscal", async () => {
+      const doc = await issueFiscalDocument(tenantId, orderId, fiscalType);
+      toast(
+        doc.status === "rejected" ? "error" : "success",
+        doc.status === "authorized"
+          ? `${FISCAL_DOCUMENT_TYPE_LABELS[doc.type]} autorizada (simulada)${doc.protocol ? ` · protocolo ${doc.protocol}` : ""}.`
+          : doc.status === "contingency"
+            ? `${FISCAL_DOCUMENT_TYPE_LABELS[doc.type]} em contingência (simulada, offline).`
+            : `${FISCAL_DOCUMENT_TYPE_LABELS[doc.type]} ${FISCAL_DOCUMENT_STATUS_LABELS[doc.status].toLowerCase()} (simulada)${doc.reason ? `: ${doc.reason}` : ""}.`,
+      );
+      await loadDocuments();
+    });
+  }
+
+  function handleCancelDocument(doc: FiscalDocument) {
+    void run(`cancel-doc-${doc.id}`, async () => {
+      await cancelFiscalDocument(
+        tenantId,
+        doc.id,
+        cancelReason.trim() || undefined,
+      );
+      setCancelDocId(null);
+      setCancelReason("");
+      toast("success", "Documento fiscal cancelado (simulado).");
+      await loadDocuments();
+    });
+  }
+
+  function handleViewDanfe(doc: FiscalDocument) {
+    void run(`danfe-${doc.id}`, async () => {
+      try {
+        const result = await getFiscalDanfe(tenantId, doc.id);
+        setDanfe({ doc, text: result.text || doc.danfeText || "" });
+      } catch (err) {
+        if (doc.danfeText) {
+          setDanfe({ doc, text: doc.danfeText });
+        } else {
+          throw err;
+        }
+      }
+    });
+  }
+
+  function handlePrint(kind: PrintJobKind) {
+    void run(`print-${kind}`, async () => {
+      const job = await createPrintJob(tenantId, orderId, kind);
+      setPreviewJob(job);
+      toast(
+        "success",
+        `${PRINT_JOB_KIND_LABELS[kind]} entrou na fila de impressão (sandbox).`,
+      );
+      await loadJobs();
+    });
+  }
+
+  function handleJobAction(
+    job: PrintJob,
+    action: () => Promise<PrintJob>,
+    success: string,
+  ) {
+    void run(`job-${job.id}`, async () => {
+      const updated = await action();
+      setPreviewJob((current) =>
+        current && current.id === job.id ? updated : current,
+      );
+      toast("success", success);
+      await loadJobs();
+    });
+  }
+
+  const hasAuthorized = documents?.some((d) => d.status === "authorized");
+
+  return (
+    <div className="closed-extras">
+      <section className="closed-extras-section" aria-label="Documento fiscal">
+        <h3 className="order-section-title">
+          Nota fiscal <span className="badge badge-sandbox">Simulada</span>
+        </h3>
+        {integrationsError ? (
+          <div className="alert alert-warning" role="alert">
+            Não deu para consultar as integrações ({integrationsError}).{" "}
+            <button type="button" className="link-button" onClick={onRetryIntegrations}>
+              Tentar de novo
+            </button>
+          </div>
+        ) : !integrations ? (
+          <p className="muted small-note">Consultando as integrações…</p>
+        ) : !fiscalActive ? (
+          <p className="muted small-note">
+            Fiscal não está ativado. Ative em <strong>Integrações</strong>{" "}
+            (modo simulado) para emitir a {FISCAL_DOCUMENT_TYPE_LABELS[fiscalType]}{" "}
+            desta comanda.
+          </p>
+        ) : (
+          <>
+            <p className="muted small-note">
+              Sandbox: a autorização é simulada pela API — emissão real exige
+              certificado A1, CSC e SEFAZ.
+            </p>
+            <button
+              type="button"
+              className={hasAuthorized ? "button button-secondary" : "button button-primary"}
+              disabled={busy !== null}
+              onClick={handleIssue}
+            >
+              {busy === "issue-fiscal"
+                ? "Emitindo…"
+                : hasAuthorized
+                  ? `Emitir outro documento (simulado)`
+                  : `Emitir ${FISCAL_DOCUMENT_TYPE_LABELS[fiscalType]} (simulada)`}
+            </button>
+          </>
+        )}
+
+        {documentsError && !documents ? (
+          <ErrorState message={documentsError} onRetry={() => void loadDocuments()} />
+        ) : !documents ? (
+          <Loading label="Carregando documentos fiscais…" />
+        ) : documents.length === 0 ? (
+          fiscalActive && (
+            <p className="muted small-note">Nenhum documento emitido para esta comanda ainda.</p>
+          )
+        ) : (
+          <ul className="fiscal-doc-list">
+            {documents.map((doc) => (
+              <li key={doc.id} className="fiscal-doc">
+                <div className="fiscal-doc-head">
+                  <strong>
+                    {FISCAL_DOCUMENT_TYPE_LABELS[doc.type]} · {formatPrice(doc.totalCents)}
+                  </strong>
+                  <span className={`badge badge-fiscal-${doc.status}`}>
+                    {FISCAL_DOCUMENT_STATUS_LABELS[doc.status]}
+                  </span>
+                  {doc.simulated && <span className="badge badge-sandbox">Simulada</span>}
+                </div>
+                <span className="item-meta">
+                  {doc.issuedAt
+                    ? `Emitida em ${formatDateTime(doc.issuedAt)}`
+                    : `Criada em ${formatDateTime(doc.createdAt)}`}
+                  {doc.cancelledAt
+                    ? ` · cancelada em ${formatDateTime(doc.cancelledAt)}`
+                    : ""}
+                </span>
+                {doc.accessKey && (
+                  <span className="fiscal-key">Chave: {doc.accessKey}</span>
+                )}
+                {doc.protocol && (
+                  <span className="item-meta">Protocolo: {doc.protocol}</span>
+                )}
+                {doc.reason && <span className="item-meta">{doc.reason}</span>}
+                <div className="order-actions-row">
+                  <button
+                    type="button"
+                    className="button button-small button-secondary"
+                    disabled={busy !== null}
+                    onClick={() => handleViewDanfe(doc)}
+                  >
+                    {busy === `danfe-${doc.id}` ? "Abrindo DANFE…" : "Ver DANFE"}
+                  </button>
+                  {canManage &&
+                    doc.status !== "cancelled" &&
+                    doc.status !== "rejected" &&
+                    (cancelDocId === doc.id ? (
+                      <span className="item-actions">
+                        <input
+                          value={cancelReason}
+                          onChange={(e) => setCancelReason(e.target.value)}
+                          placeholder="Motivo (opcional)"
+                          aria-label="Motivo do cancelamento"
+                          className="inline-input"
+                        />
+                        <button
+                          type="button"
+                          className="button button-small button-danger"
+                          disabled={busy !== null}
+                          onClick={() => handleCancelDocument(doc)}
+                        >
+                          {busy === `cancel-doc-${doc.id}`
+                            ? "Cancelando…"
+                            : "Confirmar cancelamento"}
+                        </button>
+                        <button
+                          type="button"
+                          className="button button-small button-ghost"
+                          onClick={() => setCancelDocId(null)}
+                        >
+                          Voltar
+                        </button>
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="button button-small button-ghost button-text-danger"
+                        disabled={busy !== null}
+                        onClick={() => setCancelDocId(doc.id)}
+                      >
+                        Cancelar documento
+                      </button>
+                    ))}
+                </div>
+                {!canManage &&
+                  doc.status !== "cancelled" &&
+                  doc.status !== "rejected" && (
+                    <p className="muted small-note">
+                      Cancelar documento fiscal é só para dono e gerente.
+                    </p>
+                  )}
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="closed-extras-section" aria-label="Impressão">
+        <h3 className="order-section-title">
+          Impressão <span className="badge badge-sandbox">Fila sandbox</span>
+        </h3>
+        <p className="muted small-note">
+          Sem agente local conectado às impressoras, o trabalho fica{" "}
+          <strong>na fila</strong> — a prévia abaixo mostra exatamente o que
+          sairia no papel.
+          {!printerActive &&
+            " As impressoras estão desativadas em Integrações; configure as praças por lá."}
+        </p>
+        <div className="order-actions-row">
+          {(
+            [
+              ["bill", "Imprimir conta"],
+              ["kitchen", "Comanda cozinha"],
+              ["bar", "Comanda bar"],
+              ["counter", "Comanda balcão"],
+            ] as [PrintJobKind, string][]
+          ).map(([kind, label]) => (
+            <button
+              key={kind}
+              type="button"
+              className="button button-small button-secondary"
+              disabled={busy !== null}
+              onClick={() => handlePrint(kind)}
+            >
+              {busy === `print-${kind}` ? "Enfileirando…" : label}
+            </button>
+          ))}
+        </div>
+
+        {jobsError && !jobs ? (
+          <ErrorState message={jobsError} onRetry={() => void loadJobs()} />
+        ) : !jobs ? (
+          <Loading label="Carregando a fila desta comanda…" />
+        ) : jobs.length === 0 ? (
+          <p className="muted small-note">
+            Nenhum trabalho de impressão para esta comanda ainda.
+          </p>
+        ) : (
+          <ul className="intent-history">
+            {jobs.map((job) => (
+              <li key={job.id}>
+                <span className="payment-history-main">
+                  {PRINT_JOB_KIND_LABELS[job.kind]} · {formatDateTime(job.createdAt)}
+                  {job.destination ? ` · ${job.destination}` : ""}
+                </span>
+                <span className={`badge badge-job-${job.status}`}>
+                  {PRINT_JOB_STATUS_LABELS[job.status]}
+                </span>
+                <span className="item-actions">
+                  <button
+                    type="button"
+                    className="button button-small button-ghost"
+                    onClick={() => setPreviewJob(job)}
+                  >
+                    Prévia
+                  </button>
+                  <button
+                    type="button"
+                    className="button button-small button-ghost"
+                    disabled={busy !== null}
+                    onClick={() =>
+                      handleJobAction(
+                        job,
+                        () => reprintPrintJob(tenantId, job.id),
+                        "Reimpressão entrou na fila.",
+                      )
+                    }
+                  >
+                    Reimprimir
+                  </button>
+                  {job.status === "queued" && (
+                    <>
+                      <button
+                        type="button"
+                        className="button button-small button-ghost"
+                        disabled={busy !== null}
+                        title="Simula o agente local imprimindo (sandbox)"
+                        onClick={() =>
+                          handleJobAction(
+                            job,
+                            () => updatePrintJobStatus(tenantId, job.id, "printed"),
+                            "Trabalho marcado como impresso (simulação).",
+                          )
+                        }
+                      >
+                        Marcar impresso
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-small button-ghost button-text-danger"
+                        disabled={busy !== null}
+                        onClick={() =>
+                          handleJobAction(
+                            job,
+                            () => updatePrintJobStatus(tenantId, job.id, "failed"),
+                            "Trabalho marcado como falho.",
+                          )
+                        }
+                      >
+                        Marcar falha
+                      </button>
+                    </>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      {danfe && (
+        <NestedOverlay
+          title={`DANFE ${FISCAL_DOCUMENT_TYPE_LABELS[danfe.doc.type]} (simulada)`}
+          onClose={() => setDanfe(null)}
+        >
+          <div className="danfe-panel">
+            <p className="muted small-note">
+              Documento simulado (sandbox), sem valor fiscal.{" "}
+              {danfe.doc.accessKey ? `Chave: ${danfe.doc.accessKey}` : ""}
+            </p>
+            {danfe.text ? (
+              <pre className="mono-preview">{danfe.text}</pre>
+            ) : (
+              <p className="muted">A API não devolveu o texto do DANFE.</p>
+            )}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="button button-ghost"
+                onClick={() =>
+                  downloadTextFile(
+                    `danfe-${danfe.doc.id}.txt`,
+                    danfe.text,
+                  )
+                }
+                disabled={!danfe.text}
+              >
+                Baixar .txt
+              </button>
+              <button
+                type="button"
+                className="button button-secondary"
+                disabled={!danfe.text}
+                onClick={() => {
+                  if (!printMonospaceText("DANFE (simulada)", danfe.text)) {
+                    toast(
+                      "info",
+                      "O navegador bloqueou a janela de impressão — baixe o .txt ou permita pop-ups.",
+                    );
+                  }
+                }}
+              >
+                Imprimir
+              </button>
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => setDanfe(null)}
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        </NestedOverlay>
+      )}
+
+      {previewJob && (
+        <NestedOverlay
+          title={`${PRINT_JOB_KIND_LABELS[previewJob.kind]} — prévia`}
+          onClose={() => setPreviewJob(null)}
+        >
+          <div className="danfe-panel">
+            <p className="muted small-note">
+              Status:{" "}
+              <strong>{PRINT_JOB_STATUS_LABELS[previewJob.status]}</strong>
+              {previewJob.destination
+                ? ` · destino ${previewJob.destination}`
+                : ""}
+              {previewJob.status === "queued" &&
+                " · aguardando o agente local (sandbox: nada sai no papel ainda)"}
+            </p>
+            {previewJob.contentText ? (
+              <pre className="mono-preview">{previewJob.contentText}</pre>
+            ) : (
+              <p className="muted">A API não devolveu o conteúdo deste trabalho.</p>
+            )}
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="button button-ghost"
+                disabled={busy !== null}
+                onClick={() =>
+                  handleJobAction(
+                    previewJob,
+                    () => reprintPrintJob(tenantId, previewJob.id),
+                    "Reimpressão entrou na fila.",
+                  )
+                }
+              >
+                Reimprimir
+              </button>
+              <button
+                type="button"
+                className="button button-secondary"
+                disabled={!previewJob.contentText}
+                onClick={() => {
+                  if (
+                    !printMonospaceText(
+                      PRINT_JOB_KIND_LABELS[previewJob.kind],
+                      previewJob.contentText,
+                    )
+                  ) {
+                    toast(
+                      "info",
+                      "O navegador bloqueou a janela de impressão — permita pop-ups para imprimir a prévia.",
+                    );
+                  }
+                }}
+              >
+                Imprimir prévia
+              </button>
+              <button
+                type="button"
+                className="button button-primary"
+                onClick={() => setPreviewJob(null)}
+              >
+                Fechar
+              </button>
+            </div>
+          </div>
+        </NestedOverlay>
+      )}
+    </div>
   );
 }

@@ -1,4 +1,4 @@
-// Tipos do contrato da API (fases 1 e 2). Ver docs/arquitetura.md.
+// Tipos do contrato da API (fases 1 a 4). Ver docs/arquitetura.md.
 
 export type Role = "owner" | "manager" | "cashier" | "waiter" | "kitchen";
 
@@ -27,6 +27,10 @@ export interface Category {
   sortOrder: number;
   active: boolean;
   productCount: number;
+  /** Classificação fiscal padrão da categoria (fase 4, opcional). */
+  ncm?: string | null;
+  cfop?: string | null;
+  csosn?: string | null;
 }
 
 export type Station = "kitchen" | "bar" | "counter" | "none";
@@ -39,6 +43,10 @@ export interface Product {
   priceCents: number;
   station: Station;
   active: boolean;
+  /** Classificação fiscal do produto (fase 4, opcional). */
+  ncm?: string | null;
+  cfop?: string | null;
+  csosn?: string | null;
 }
 
 export interface Area {
@@ -165,6 +173,14 @@ export interface OrderPayment {
   method: PaymentMethod;
   amountCents: number;
   createdAt: string;
+  /** Fase 4: origem eletrônica (Pix/TEF), quando houver. */
+  provider?: string | null;
+  externalId?: string | null;
+  nsu?: string | null;
+  authCode?: string | null;
+  paymentIntentId?: string | null;
+  /** Preenchido quando estornado: não conta no pago/restante. */
+  reversedAt?: string | null;
 }
 
 export interface OrderDetail extends OrderSummary {
@@ -284,3 +300,220 @@ export function orderTitle(order: {
   const base = ORDER_TYPE_LABELS[order.type];
   return order.customerName ? `${base} — ${order.customerName}` : base;
 }
+
+// ---- Fase 4: integrações, Pix/TEF, fiscal e impressão ----
+// Tudo em modo simulado (sandbox) nesta fase: nenhum provedor real é
+// chamado; os campos abaixo espelham o contrato para a troca futura.
+
+export type IntegrationType = "pix" | "tef" | "fiscal" | "printer";
+
+export interface PixConfig {
+  pixKey?: string;
+  merchantName?: string;
+  merchantCity?: string;
+  expiresInSeconds?: number;
+}
+
+export interface TefConfig {
+  simulateOutcome?: "approved" | "declined";
+  terminalId?: string;
+}
+
+export type FiscalRegime = "simples" | "presumido" | "real";
+export type FiscalEnvironment = "homologacao" | "producao";
+export type FiscalDocumentType = "nfce" | "sat" | "mfe";
+
+export interface FiscalConfig {
+  cnpj?: string;
+  ie?: string;
+  regime?: FiscalRegime;
+  uf?: string;
+  environment?: FiscalEnvironment;
+  documentType?: FiscalDocumentType;
+  simulateOutcome?: "authorize" | "reject" | "offline";
+  defaultNcm?: string;
+  defaultCfop?: string;
+  defaultCsosn?: string;
+  cancelWindowMinutes?: number;
+}
+
+export type PrintStationKey = "kitchen" | "bar" | "counter" | "bill";
+export type PrinterWidth = 32 | 42 | 48;
+
+export interface PrinterStationConfig {
+  name?: string;
+  address?: string;
+  width?: PrinterWidth;
+}
+
+export interface PrinterConfig {
+  stations?: Partial<Record<PrintStationKey, PrinterStationConfig>>;
+}
+
+export type IntegrationConfig =
+  | PixConfig
+  | TefConfig
+  | FiscalConfig
+  | PrinterConfig;
+
+export interface Integration {
+  id: string;
+  type: IntegrationType;
+  provider: string;
+  enabled: boolean;
+  config: IntegrationConfig;
+  secretRef: string | null;
+  simulated: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const INTEGRATION_TYPE_LABELS: Record<IntegrationType, string> = {
+  pix: "Pix",
+  tef: "TEF (cartão)",
+  fiscal: "Fiscal",
+  printer: "Impressoras",
+};
+
+export const FISCAL_REGIME_LABELS: Record<FiscalRegime, string> = {
+  simples: "Simples Nacional",
+  presumido: "Lucro presumido",
+  real: "Lucro real",
+};
+
+export const FISCAL_ENVIRONMENT_LABELS: Record<FiscalEnvironment, string> = {
+  homologacao: "Homologação (teste)",
+  producao: "Produção",
+};
+
+export const FISCAL_DOCUMENT_TYPE_LABELS: Record<FiscalDocumentType, string> = {
+  nfce: "NFC-e",
+  sat: "SAT",
+  mfe: "MFE",
+};
+
+export const PRINT_STATION_LABELS: Record<PrintStationKey, string> = {
+  kitchen: "Cozinha",
+  bar: "Bar",
+  counter: "Balcão",
+  bill: "Conta (caixa)",
+};
+
+// Pagamentos eletrônicos (intenções Pix/TEF)
+
+export type PaymentIntentMethod = "pix" | "card";
+export type PaymentIntentStatus =
+  | "pending"
+  | "paid"
+  | "expired"
+  | "cancelled"
+  | "failed";
+
+export interface PaymentIntent {
+  id: string;
+  orderId: string;
+  method: PaymentIntentMethod;
+  amountCents: number;
+  status: PaymentIntentStatus;
+  provider: string | null;
+  externalId: string | null;
+  txid: string | null;
+  /** Copia-e-cola do Pix (payload BR Code), quando método é pix. */
+  payload: string | null;
+  expiresAt: string | null;
+  paidAt: string | null;
+  refundedAt: string | null;
+  nsu: string | null;
+  authCode: string | null;
+  failureReason: string | null;
+  simulated: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const PAYMENT_INTENT_STATUS_LABELS: Record<PaymentIntentStatus, string> = {
+  pending: "Aguardando pagamento",
+  paid: "Pago",
+  expired: "Expirado",
+  cancelled: "Cancelado",
+  failed: "Recusado/falhou",
+};
+
+// Documento fiscal
+
+export type FiscalDocumentStatus =
+  | "pending"
+  | "authorized"
+  | "rejected"
+  | "cancelled"
+  | "contingency";
+
+export interface FiscalDocumentItem {
+  productName?: string;
+  name?: string;
+  quantity?: number;
+  unitPriceCents?: number;
+  totalCents?: number;
+  ncm?: string | null;
+  cfop?: string | null;
+  csosn?: string | null;
+  [key: string]: unknown;
+}
+
+export interface FiscalDocument {
+  id: string;
+  orderId: string;
+  type: FiscalDocumentType;
+  status: FiscalDocumentStatus;
+  accessKey: string | null;
+  protocol: string | null;
+  xmlRef: string | null;
+  reason: string | null;
+  totalCents: number;
+  items: FiscalDocumentItem[];
+  danfeText: string | null;
+  simulated: boolean;
+  issuedAt: string | null;
+  cancelledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const FISCAL_DOCUMENT_STATUS_LABELS: Record<FiscalDocumentStatus, string> = {
+  pending: "Pendente",
+  authorized: "Autorizada",
+  rejected: "Rejeitada",
+  cancelled: "Cancelada",
+  contingency: "Contingência (offline)",
+};
+
+// Impressão
+
+export type PrintJobKind = PrintStationKey;
+export type PrintJobStatus = "queued" | "printed" | "failed";
+
+export interface PrintJob {
+  id: string;
+  orderId: string;
+  kind: PrintJobKind;
+  destination: string | null;
+  status: PrintJobStatus;
+  contentText: string;
+  contentBase64: string | null;
+  printedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const PRINT_JOB_KIND_LABELS: Record<PrintJobKind, string> = {
+  kitchen: "Comanda da cozinha",
+  bar: "Comanda do bar",
+  counter: "Comanda do balcão",
+  bill: "Conta",
+};
+
+export const PRINT_JOB_STATUS_LABELS: Record<PrintJobStatus, string> = {
+  queued: "Na fila",
+  printed: "Impresso",
+  failed: "Falhou",
+};

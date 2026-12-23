@@ -99,9 +99,13 @@ Detalhes do contrato:
   `active` padrão `true`.
 - Validação com zod: nome de categoria/área 1–80, produto 1–120, `label`
   1–40 caracteres → `400 validation_error`. PATCH sem nenhum campo → `400`.
-- Respostas: `{category}` = `{id, name, sortOrder, active, productCount,
-  createdAt, updatedAt}`; `{product}` = `{id, categoryId, name, description,
-  priceCents, station, active, createdAt, updatedAt}`; `{area}` = `{id,
+- Categoria e produto aceitam classificação fiscal opcional
+  `ncm` (8 dígitos), `cfop` (4) e `csosn` (3), `null` p/ limpar
+  (fase 4); no lançamento do item vale produto ?? categoria.
+- Respostas: `{category}` = `{id, name, sortOrder, active, ncm, cfop,
+  csosn, productCount, createdAt, updatedAt}`; `{product}` = `{id,
+  categoryId, name, description, priceCents, station, active, ncm, cfop,
+  csosn, createdAt, updatedAt}`; `{area}` = `{id,
   name, sortOrder, tableCount, createdAt, updatedAt}`; `{table}` = `{id,
   areaId, label, seats, shape, posX, posY, status, active, createdAt,
   updatedAt}`. Listas: `{categories}`, `{products}`, `{areas}`, `{tables}`.
@@ -157,11 +161,13 @@ Formas de resposta:
   totalCents, paidCents, remainingCents, splitCount, perPersonCents,
   changeCents, cashSessionId, cancelReason, cancelledAt}`.
 - **Item** `{id, orderId, productId, productName, unitPriceCents,
-  quantity, note, station, status, source, createdAt, startedAt,
-  readyAt, deliveredAt, cancelledAt}`. Praça `none` nasce `delivered`
+  quantity, note, station, status, source, ncm, cfop, csosn, createdAt,
+  startedAt, readyAt, deliveredAt, cancelledAt}` (snapshot fiscal). Praça `none` nasce `delivered`
   (não passa por preparo); as demais nascem `pending`.
 - **Pagamento** `{id, orderId, method: cash|pix|card|other,
-  amountCents, createdAt}`.
+  amountCents, provider, externalId, nsu, authCode, paymentIntentId,
+  reversedAt, createdAt}`. Pagamento estornado (`reversedAt`) não conta
+  em `paidCents` nem no resumo de caixa.
 - **Sessão de caixa** `{id, status, openedBy, openedAt, closedBy,
   closedAt, openingFloatCents, countedCents}` e **resumo**
   `{openingFloatCents, salesByMethod: {cash, pix, card, other},
@@ -185,8 +191,12 @@ Regras do fechamento (`POST .../close`):
 - Item `pending|preparing|ready` (não entregue) **impede fechar**
   (`409` com `details.itemIds`): entregue ou cancele antes.
 - Soma dos pagamentos precisa cobrir o total, senão `400` com
-  `details {totalCents, paidCents, remainingCents}`.
-  `changeCents = pago − total` (calculado sempre).
+  `details {totalCents, paidCents, remainingCents}`. Pagamentos já
+  registrados e não estornados (Pix/TEF confirmados na fase 4) contam
+  junto com os do corpo — o corpo pode vir vazio/parcial.
+  `changeCents = pago − total`, mas troco só sai do excesso em
+  dinheiro do corpo: excesso eletrônico → `400`
+  "Pagamento eletrônico excede o total".
   `perPersonCents = ceil(total / splitCount)`, `splitCount ≥ 1`.
 - Fecha a comanda, grava os pagamentos, libera a mesa (`free`) e
   vincula à sessão de caixa aberta, se houver (`cashSessionId`).
@@ -214,13 +224,129 @@ eventos num pub/sub (Redis) e cada instância repassar aos seus
 assinantes, sem mudar o contrato SSE.
 
 
+## Endpoints (fase 4 — pagamentos/fiscal/impressão, adaptadores simulados)
+
+> **Sandbox:** todos os provedores desta fase são **simulados**
+> (`simulated`/`static`/`escpos`). Nada chama PSP, adquirente ou SEFAZ,
+> nenhuma credencial real é usada e documento fiscal gerado aqui
+> **não tem valor fiscal**. A interface do adaptador
+> (`src/integrations.ts`) é o contrato p/ um provedor real entrar
+> depois. **Segredo nunca em claro**: a integração guarda só
+> `secretRef` (referência p/ cofre/env); a API devolve `"***"` e a
+> config é estrita (chave desconhecida, ex. `secret`, → `400`).
+
+Papéis: configurar integração/estornar/cancelar fiscal =
+`owner|manager`; criar cobrança Pix/TEF, cancelar intent,
+`simulate-pay` e emitir fiscal = `owner|manager|cashier`; imprimir =
+`owner|manager|cashier|waiter`; leitura = qualquer membro; não-membro
+= `404`. Escritas gravam auditoria (`integration.update` só com
+type/provider/enabled, `payment.webhook_pix`, `fiscal.issue`,
+`print.create` etc.) e emitem SSE `payment.updated`, `fiscal.updated`,
+`print.updated` (com `paymentIntentId`/`fiscalDocumentId`/`printJobId`).
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET | `/tenants/:tenantId/integrations` | lista `{integrations}` (`secretRef` mascarado, `simulated`) |
+| PUT | `/tenants/:tenantId/integrations/:type` | owner/manager; `type` = `pix\|tef\|fiscal\|printer`, corpo `{provider, enabled, config?, secretRef?}` → `{integration}` |
+| POST | `/tenants/:tenantId/orders/:id/pix/intents` | `{amountCents, expiresInSeconds?}` → `201 {intent}` com BR Code copia-e-cola; integração Pix desligada/ausente ou comanda fechada → `409`; `static` exige `config.pixKey` |
+| GET | `/tenants/:tenantId/orders/:id/pix/static?amountCents=` | BR Code estático da chave configurada → `{brCode, amountCents}` |
+| GET | `/tenants/:tenantId/orders/:id/payment-intents` | `{intents}` da comanda |
+| GET | `/tenants/:tenantId/payment-intents/:id` | `{intent}` (pending vencida vira `expired` na leitura) |
+| POST | `/tenants/:tenantId/payment-intents/:id/cancel` | só `pending`, senão `409` → `{intent}` |
+| POST | `/tenants/:tenantId/payment-intents/:id/simulate-pay` | sandbox: confirma como webhook → `{intent, duplicate}`; provedor não simulado → `409` |
+| POST | `/tenants/:tenantId/payment-intents/:id/refund` | owner/manager; só `paid` com comanda aberta (fechada → `409`); estorna o pagamento → `{intent}` |
+| POST | `/tenants/:tenantId/orders/:id/tef` | `{amountCents, simulateOutcome?}` → `201 {intent}` aprovado (NSU/auth, pagamento `card` registrado) ou recusado (`failed` + `failureReason`, sem pagamento) |
+| POST | `/webhooks/pix/:provider` | sem auth; header `x-signature` = HMAC-SHA256 hex do corpo cru; corpo `{externalId, status:"paid", amountCents?}` |
+| POST | `/tenants/:tenantId/orders/:id/fiscal` | `{type?}`; comanda **fechada** + integração fiscal ligada (senão `409`) → `201 {document}` |
+| GET | `/tenants/:tenantId/orders/:id/fiscal` | `{documents}` da comanda |
+| GET | `/tenants/:tenantId/fiscal-documents/:id` | `{document}` |
+| GET | `/tenants/:tenantId/fiscal-documents/:id/danfe` | `{text, html}` DANFE simplificado (HTML escapado) |
+| POST | `/tenants/:tenantId/fiscal-documents/:id/cancel` | owner/manager; `{reason?}`; só `authorized`/`contingency` dentro de `cancelWindowMinutes` (padrão 30), senão `409` |
+| POST | `/tenants/:tenantId/orders/:id/print` | `{kind: kitchen\|bar\|counter\|bill}` → `201 {job}` texto + ESC/POS base64 |
+| GET | `/tenants/:tenantId/print-jobs?status=queued\|printed\|failed` | `{jobs}` |
+| PATCH | `/tenants/:tenantId/print-jobs/:id` | membro; `{status: printed\|failed}` (`printed` grava `printedAt`) → `{job}` |
+| POST | `/tenants/:tenantId/print-jobs/:id/reprint` | novo job cópia → `201 {job}` |
+
+Config por tipo (`config` do PUT, tudo opcional):
+
+- `pix`: `{pixKey, merchantName, merchantCity, expiresInSeconds}`.
+  Provider `simulated` gera cobrança dinâmica fictícia (BR Code EMV
+  apontando p/ domínio simulado); `static` gera BR Code estático com a
+  chave (a chave Pix é pública, pode ficar na config).
+- `tef`: `{simulateOutcome: approved|declined, terminalId}` — outcome
+  do corpo da rota vence o da config; NSU/código de autorização são
+  determinísticos, derivados do `external_id`.
+- `fiscal`: `{cnpj, ie, regime: simples|presumido|real, uf,
+  environment: homologacao|producao, documentType: nfce|sat|mfe,
+  simulateOutcome: authorize|reject|offline, defaultNcm, defaultCfop,
+  defaultCsosn, cancelWindowMinutes}`. `offline` = contingência com
+  chave e motivo. Chave de acesso de 44 dígitos plausível
+  (UF+AAMM+CNPJ+modelo 65/59+série+número+tpEmis+código+DV mod11),
+  protocolo e `xmlRef` (`simulated://...`) fictícios.
+- `printer`: `{stations: {kitchen|bar|counter|bill: {name, address,
+  width: 32|42|48}}}`. Sem estação configurada, destino é
+  "Impressora simulada (sandbox)" e largura 42. Quem entrega os bytes
+  ESC/POS ao hardware é um agente de impressão local (futuro); a API
+  só enfileira o job.
+
+Formas de resposta:
+
+- **Integração** `{id, type, provider, enabled, config, secretRef:
+  "***"|null, simulated, createdAt, updatedAt}`.
+- **Intent** `{id, orderId, method: pix|card, amountCents, status:
+  pending|paid|expired|cancelled|failed, provider, externalId, txid,
+  payload, expiresAt, paidAt, refundedAt, nsu, authCode,
+  failureReason, simulated, createdAt, updatedAt}`. Confirmar
+  (webhook/`simulate-pay`/TEF aprovado) cria o pagamento ligado
+  (`paymentIntentId`) de forma atômica e idempotente: repetir não
+  duplica pagamento. Estorno marca `reversedAt` no pagamento e
+  `cancelled`+`refundedAt` no intent.
+- **Documento fiscal** `{id, orderId, type: nfce|sat|mfe, status:
+  pending|authorized|rejected|cancelled|contingency, accessKey,
+  protocol, xmlRef, reason, totalCents, items, danfeText, simulated,
+  issuedAt, cancelledAt, createdAt, updatedAt}`. `items` é o snapshot
+  emitido (nome/qtd/preço/NCM/CFOP/CSOSN): classificação resolvida por
+  item (produto ?? categoria) > `default*` da config > placeholder
+  genérico documentado (NCM `21069090`, CFOP `5102`, CSOSN `102` no
+  Simples; regime não-Simples sem CSOSN fica `null`) — **placeholder
+  precisa de revisão do contador** antes de qualquer emissão real.
+- **Job de impressão** `{id, orderId, kind, destination, status:
+  queued|printed|failed, contentText, contentBase64, printedAt,
+  createdAt, updatedAt}`. Praça filtra itens não cancelados da praça;
+  `bill` é a conta com itens/total/pago/restante. ESC/POS: init
+  `ESC @`, título centralizado/negrito, corte `GS V` no fim.
+
+Webhook Pix: segredo em `PIX_WEBHOOK_SECRET` (ver `.env.example`).
+Sem segredo configurado, só `provider=simulated` aceita webhook, com o
+segredo sandbox documentado `olho-certo-sandbox-webhook-secret`
+(sem valor real — troque via env p/ qualquer uso além de teste);
+provedor real sem segredo → `503`. Assinatura inválida → `401`;
+intent inexistente → `404` genérico; `amountCents` divergente → `400`;
+expirada/cancelada → `409`; já paga → `200 {ok:true, duplicate:true,
+intentId, orderId}` sem duplicar pagamento.
+
+```bash
+# Configurar Pix simulado e gerar cobrança
+curl -s -X PUT localhost:3333/tenants/$TENANT_ID/integrations/pix \
+  -H "Authorization: Bearer $ACCESS_TOKEN" -H 'content-type: application/json' \
+  -d '{ "provider": "simulated", "enabled": true,
+        "config": { "merchantName": "Bar do Julio", "merchantCity": "Sao Paulo" },
+        "secretRef": "vault:pix/bar-do-julio" }'
+curl -s -X POST localhost:3333/tenants/$TENANT_ID/orders/$ORDER_ID/pix/intents \
+  -H "Authorization: Bearer $ACCESS_TOKEN" -H 'content-type: application/json' \
+  -d '{ "amountCents": 5000 }'
+# Confirmar no sandbox (ou assinar o webhook com o segredo sandbox)
+curl -s -X POST localhost:3333/tenants/$TENANT_ID/payment-intents/$INTENT_ID/simulate-pay \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+```
+
 ### CORS
 
 O web dev roda em `http://localhost:5173` e chama a API em `:3333`. As
 origens liberadas vêm de `CORS_ORIGINS` (lista separada por vírgula; padrão
-`http://localhost:5173`), com métodos `GET/POST/PATCH/DELETE/OPTIONS` e
-headers `Authorization`/`Content-Type`. Origem fora da lista não recebe
-headers de liberação.
+`http://localhost:5173`), com métodos `GET/POST/PUT/PATCH/DELETE/OPTIONS` e
+headers `Authorization`/`Content-Type`/`X-Signature`. Origem fora da lista
+não recebe headers de liberação.
 
 ## Exemplos
 
@@ -275,15 +401,20 @@ curl -s -X PATCH localhost:3333/tenants/$TENANT_ID/tables/$TABLE_ID \
 ```
 migrations/        SQL versionado (0001 fundação, 0002 catálogo+salão,
                    0003 unicidade case-insensitive de nomes/label,
-                   0004 comandas/itens/pagamentos/caixa/token QR)
+                   0004 comandas/itens/pagamentos/caixa/token QR,
+                   0005 integrações/intents/fiscal/print + NCM/CFOP/CSOSN)
 src/app.ts         rotas Fastify + autorização por papel + CORS
 src/store.ts       interface de persistência
 src/pg-store.ts    PostgreSQL (produção, DATABASE_URL)
 src/memory-store.ts memória (testes/experimento)
 src/security.ts    scrypt, JWT HS256, refresh tokens, ticket SSE
 src/events.ts      barramento SSE em memória (pub/sub futuro)
+src/integrations.ts adaptadores fase 4: BR Code Pix, TEF/fiscal
+                   simulados, snapshot fiscal/DANFE, ESC/POS, HMAC
 src/migrate.ts     runner de migrations
 test/api.test.ts   testes de auth, isolamento e papéis
 test/catalog-salon.test.ts  testes de catálogo/salão, isolamento e CORS
 test/orders-pdv-kds.test.ts  fase 3: fluxo, papéis, QR, caixa, SSE
+test/payments-fiscal.test.ts fase 4: BR Code, webhook, TEF, fiscal,
+                   impressão, isolamento (store em memória)
 ```

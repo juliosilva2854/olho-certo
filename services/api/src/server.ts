@@ -23,6 +23,7 @@ if (config.databaseUrl) {
 const app = buildApp(store, {
   jwtSecret: config.jwtSecret,
   corsOrigins: config.corsOrigins,
+  pixWebhookSecret: config.pixWebhookSecret,
 });
 await app.listen({ port: config.port, host: config.host });
 console.log(`Olho Certo API ouvindo em http://${config.host}:${config.port}`);

@@ -6,15 +6,16 @@ Takeat, Sischef, Colibri/TOTVS) e com um diferencial: **visão computacional no
 salão** para detectar mesa vaga, cliente esperando, mesa pedindo atenção e
 outros eventos, cruzando câmera + estado do pedido no PDV.
 
-> Status: **fase 3 (pedidos/PDV/KDS/QR) implementada** em 22/12/2026 —
-> sobre a fundação multi-tenant e o catálogo/salão: comandas
-> mesa/balcão/retirada/delivery, KDS por praça, fechamento com
-> desconto/taxa/divisão/pagamentos/troco, caixa com
-> abertura/sangria/fechamento, cardápio QR público por mesa e tempo real
-> via SSE, no web React. 21 testes de API passando. Nome de trabalho: **Olho
-> Certo** ("Seu salão, no olho certo."). Nada aqui emite nota fiscal nem cobra
-> cartão ainda — fiscal e TEF entram como módulos/adaptadores em fase própria.
-> Arquitetura e roadmap: [`docs/arquitetura.md`](docs/arquitetura.md).
+> Status: **fase 4 (pagamentos/fiscal como adaptadores) implementada** em
+> 22/12/2026 — sobre fundação multi-tenant, catálogo/salão e
+> pedidos/PDV/KDS/QR: Pix com BR Code válido e webhook idempotente,
+> TEF/cartão, NFC-e/SAT/MFE com DANFE simplificado e fila de impressão
+> ESC/POS, tudo configurável por estabelecimento e **simulado (sandbox)**:
+> nenhum provedor real conectado, nenhuma nota com valor fiscal.
+> 28 testes de API passando. Nome de trabalho: **Olho Certo**
+> ("Seu salão, no olho certo."). Arquitetura e roadmap:
+> [`docs/arquitetura.md`](docs/arquitetura.md); adaptadores e o que falta
+> para plugar os reais: [`docs/integracoes.md`](docs/integracoes.md).
 
 ## Princípios
 
@@ -96,7 +97,7 @@ Adaptadores: iFood · Pix/TEF · NFC-e/SAT · impressora ESC/POS · WhatsApp
   loja; descobre câmera ONVIF, lê RTSP, roda detecção, publica eventos.
 - **Multi-loja**: tenant por empresa/loja desde o dia 1 (redes e franquias).
 
-## Como rodar (fase 3)
+## Como rodar (fase 4)
 
 Dois processos em dev: **API na porta 3333** e **web na porta 5173**.
 
@@ -104,7 +105,7 @@ Dois processos em dev: **API na porta 3333** e **web na porta 5173**.
 # terminal 1 — API (Node 24 + Fastify + PostgreSQL 16)
 cd services/api
 npm install
-npm test                                  # 21 testes, store em memória
+npm test                                  # 28 testes, store em memória
 cp .env.example .env                      # ajuste DATABASE_URL/JWT_SECRET
 export $(grep -v '^#' .env | xargs)
 npm run migrate && npm run dev            # http://localhost:3333/health
@@ -139,8 +140,13 @@ Detalhes: [`services/api/README.md`](services/api/README.md) e
   caixa (abertura/sangria/suprimento/fechamento com resumo), cardápio QR
   público por mesa (pedir, chamar garçom, pedir conta) e tempo real via
   SSE com ticket curto (Redis/pub-sub e offline-first ficam para evolução).
-- **Fase 4 — Pagamentos/fiscal**: adaptadores Pix, TEF/Smart POS, NFC-e/SAT,
-  impressora ESC/POS.
+- **Fase 4 — Pagamentos/fiscal (adaptadores)** ✅: configuração por
+  estabelecimento (só `secret_ref`, nunca segredo em claro), Pix estático/
+  dinâmico com BR Code + CRC e webhook HMAC idempotente, TEF simulado com
+  NSU/autorização e estorno, fiscal simulado (autorizado/rejeitado/
+  contingência/cancelamento, DANFE simplificado, NCM/CFOP/CSOSN por
+  produto/categoria) e fila de impressão ESC/POS por praça — tudo sandbox,
+  pronto para plugar provedor real (ver `docs/integracoes.md`).
 - **Fase 5 — Câmera/alertas**: edge RTSP/ONVIF, zonas por mesa, regras de
   alerta ligadas aos eventos reais.
 - **Fase 6 — Delivery/integrações**: iFood/99Food, WhatsApp, estoque/CMV,

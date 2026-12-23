@@ -212,6 +212,7 @@ export function CatalogPage() {
                     {category.productCount}{" "}
                     {category.productCount === 1 ? "produto" : "produtos"} · ordem{" "}
                     {category.sortOrder}
+                    {category.ncm ? ` · NCM ${category.ncm}` : ""}
                   </span>
                 </div>
                 <span className={`badge ${category.active ? "badge-on" : "badge-off"}`}>
@@ -306,6 +307,7 @@ export function CatalogPage() {
                     <span className="item-meta">
                       {categoryName(product.categoryId)} · {STATION_LABELS[product.station]}
                       {product.description ? ` · ${product.description}` : ""}
+                      {product.ncm ? ` · NCM ${product.ncm}` : ""}
                     </span>
                   </div>
                   <span className="price">{formatPrice(product.priceCents)}</span>
@@ -385,6 +387,60 @@ export function CatalogPage() {
   );
 }
 
+/** NCM/CFOP/CSOSN opcionais (fase 4): usados na emissão fiscal simulada. */
+function FiscalFields({
+  ncm,
+  cfop,
+  csosn,
+  onChange,
+  hint,
+}: {
+  ncm: string;
+  cfop: string;
+  csosn: string;
+  onChange: (field: "ncm" | "cfop" | "csosn", value: string) => void;
+  hint: string;
+}) {
+  return (
+    <fieldset className="fiscal-fields">
+      <legend>Classificação fiscal (opcional)</legend>
+      <div className="form-row form-row-3">
+        <label className="field">
+          <span>NCM</span>
+          <input
+            value={ncm}
+            onChange={(e) => onChange("ncm", e.target.value)}
+            inputMode="numeric"
+            placeholder="Ex.: 21069090"
+            maxLength={10}
+          />
+        </label>
+        <label className="field">
+          <span>CFOP</span>
+          <input
+            value={cfop}
+            onChange={(e) => onChange("cfop", e.target.value)}
+            inputMode="numeric"
+            placeholder="Ex.: 5102"
+            maxLength={6}
+          />
+        </label>
+        <label className="field">
+          <span>CSOSN</span>
+          <input
+            value={csosn}
+            onChange={(e) => onChange("csosn", e.target.value)}
+            inputMode="numeric"
+            placeholder="Ex.: 102"
+            maxLength={6}
+          />
+        </label>
+      </div>
+      <small className="muted">{hint}</small>
+    </fieldset>
+  );
+}
+
 function CategoryForm({
   tenantId,
   category,
@@ -402,6 +458,11 @@ function CategoryForm({
   const [name, setName] = useState(category?.name ?? "");
   const [sortOrder, setSortOrder] = useState(String(category?.sortOrder ?? nextSortOrder));
   const [active, setActive] = useState(category?.active ?? true);
+  const [fiscal, setFiscal] = useState({
+    ncm: category?.ncm ?? "",
+    cfop: category?.cfop ?? "",
+    csosn: category?.csosn ?? "",
+  });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -415,7 +476,14 @@ function CategoryForm({
     setBusy(true);
     setError(null);
     try {
-      const input = { name: name.trim(), sortOrder: order, active };
+      const input = {
+        name: name.trim(),
+        sortOrder: order,
+        active,
+        ncm: fiscal.ncm.trim() || null,
+        cfop: fiscal.cfop.trim() || null,
+        csosn: fiscal.csosn.trim() || null,
+      };
       if (category) await updateCategory(tenantId, category.id, input);
       else await createCategory(tenantId, input);
       toast("success", category ? "Categoria atualizada." : "Categoria criada.");
@@ -439,6 +507,11 @@ function CategoryForm({
           <input type="number" min={0} step={1} value={sortOrder} onChange={(e) => setSortOrder(e.target.value)} required />
           <small>Menor aparece primeiro.</small>
         </label>
+        <FiscalFields
+          {...fiscal}
+          onChange={(field, value) => setFiscal((f) => ({ ...f, [field]: value }))}
+          hint="Padrão fiscal dos produtos desta categoria; o produto pode sobrescrever."
+        />
         <label className="checkbox-field">
           <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} />
           <span>Categoria ativa</span>
@@ -475,6 +548,11 @@ function ProductForm({
   const [price, setPrice] = useState(product ? centsToInput(product.priceCents) : "");
   const [station, setStation] = useState<Station>(product?.station ?? "kitchen");
   const [active, setActive] = useState(product?.active ?? true);
+  const [fiscal, setFiscal] = useState({
+    ncm: product?.ncm ?? "",
+    cfop: product?.cfop ?? "",
+    csosn: product?.csosn ?? "",
+  });
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -496,6 +574,9 @@ function ProductForm({
         priceCents,
         station,
         active,
+        ncm: fiscal.ncm.trim() || null,
+        cfop: fiscal.cfop.trim() || null,
+        csosn: fiscal.csosn.trim() || null,
       };
       if (product) await updateProduct(tenantId, product.id, input);
       else await createProduct(tenantId, input);
@@ -557,6 +638,11 @@ function ProductForm({
           </select>
           <small>Para onde o pedido deste produto é enviado.</small>
         </label>
+        <FiscalFields
+          {...fiscal}
+          onChange={(field, value) => setFiscal((f) => ({ ...f, [field]: value }))}
+          hint="Em branco, vale o padrão da categoria (ou o padrão fiscal da loja)."
+        />
         <label className="checkbox-field">
           <input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} />
           <span>Produto ativo</span>

@@ -5,6 +5,7 @@ export interface ServerConfig {
   databaseUrl: string | null;
   allowMemoryStore: boolean;
   corsOrigins: string[];
+  pixWebhookSecret?: string;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
@@ -21,5 +22,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     // Origens do web autorizadas via CORS, separadas por vírgula.
     corsOrigins: (env.CORS_ORIGINS ?? "http://localhost:5173")
       .split(",").map((o) => o.trim()).filter(Boolean),
+    // Segredo HMAC do webhook Pix; sem ele, só o provedor simulado
+    // aceita webhook (com o segredo sandbox documentado).
+    pixWebhookSecret: env.PIX_WEBHOOK_SECRET || undefined,
   };
 }

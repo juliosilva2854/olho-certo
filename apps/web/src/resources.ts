@@ -1,5 +1,6 @@
-// Chamadas tipadas aos recursos das fases 2 (catálogo + salão + equipe)
-// e 3 (comandas, KDS, caixa, QR de mesa e cardápio público).
+// Chamadas tipadas aos recursos das fases 2 (catálogo + salão + equipe),
+// 3 (comandas, KDS, caixa, QR de mesa e cardápio público) e 4
+// (integrações, Pix/TEF, fiscal e impressão — modo simulado/sandbox).
 // Todas as rotas são escopadas pelo tenant: /tenants/:tid/...
 
 import { api, unwrapItem, unwrapList } from "./api";
@@ -10,13 +11,22 @@ import type {
   CashSummary,
   Category,
   DiningTable,
+  FiscalDocument,
+  FiscalDocumentType,
+  Integration,
+  IntegrationConfig,
+  IntegrationType,
   KdsItem,
   Member,
   OrderDetail,
   OrderItem,
   OrderSummary,
   OrderType,
+  PaymentIntent,
   PaymentMethod,
+  PrintJob,
+  PrintJobKind,
+  PrintJobStatus,
   Product,
   PublicMenu,
   Role,
@@ -34,12 +44,23 @@ export interface CategoryInput {
   name: string;
   sortOrder: number;
   active: boolean;
+  /** Classificação fiscal padrão (fase 4, opcional). */
+  ncm?: string | null;
+  cfop?: string | null;
+  csosn?: string | null;
 }
 
 export async function listCategories(tenantId: string): Promise<Category[]> {
   const data = await api<unknown>(`${base(tenantId)}/categories`);
   return unwrapList<Category>(data, "categories")
-    .map((c) => ({ ...c, sortOrder: Number(c.sortOrder) || 0, productCount: Number(c.productCount) || 0 }))
+    .map((c) => ({
+      ...c,
+      sortOrder: Number(c.sortOrder) || 0,
+      productCount: Number(c.productCount) || 0,
+      ncm: c.ncm ?? null,
+      cfop: c.cfop ?? null,
+      csosn: c.csosn ?? null,
+    }))
     .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, "pt-BR"));
 }
 
@@ -70,12 +91,23 @@ export interface ProductInput {
   priceCents: number;
   station: Station;
   active: boolean;
+  /** Classificação fiscal (fase 4, opcional). */
+  ncm?: string | null;
+  cfop?: string | null;
+  csosn?: string | null;
 }
 
 export async function listProducts(tenantId: string): Promise<Product[]> {
   const data = await api<unknown>(`${base(tenantId)}/products`);
   return unwrapList<Product>(data, "products")
-    .map((p) => ({ ...p, priceCents: Number(p.priceCents) || 0, description: p.description ?? null }))
+    .map((p) => ({
+      ...p,
+      priceCents: Number(p.priceCents) || 0,
+      description: p.description ?? null,
+      ncm: p.ncm ?? null,
+      cfop: p.cfop ?? null,
+      csosn: p.csosn ?? null,
+    }))
     .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
 }
 
@@ -243,7 +275,16 @@ function normalizeOrderDetail(raw: OrderDetail): OrderDetail {
     ...normalizeOrderSummary(raw),
     items: Array.isArray(raw.items) ? raw.items.map(normalizeOrderItem) : [],
     payments: Array.isArray(raw.payments)
-      ? raw.payments.map((p) => ({ ...p, amountCents: num(p.amountCents) }))
+      ? raw.payments.map((p) => ({
+          ...p,
+          amountCents: num(p.amountCents),
+          provider: strOrNull(p.provider),
+          externalId: strOrNull(p.externalId),
+          nsu: strOrNull(p.nsu),
+          authCode: strOrNull(p.authCode),
+          paymentIntentId: strOrNull(p.paymentIntentId),
+          reversedAt: strOrNull(p.reversedAt),
+        }))
       : [],
     subtotalCents: num(raw.subtotalCents),
     discountCents: num(raw.discountCents),
@@ -554,4 +595,283 @@ export async function createEventsTicket(
     `${base(tenantId)}/events/ticket`,
     { method: "POST", body: {} },
   );
+}
+
+// ---- Fase 4: integrações (Pix, TEF, fiscal, impressoras) ----
+// Modo simulado (sandbox): a API não chama nenhum provedor real.
+
+function normalizeIntegration(raw: Integration): Integration {
+  return {
+    ...raw,
+    provider: typeof raw.provider === "string" ? raw.provider : "",
+    enabled: raw.enabled === true,
+    config:
+      raw.config && typeof raw.config === "object" ? raw.config : {},
+    secretRef: strOrNull(raw.secretRef),
+    simulated: raw.simulated !== false,
+  };
+}
+
+export async function listIntegrations(
+  tenantId: string,
+): Promise<Integration[]> {
+  const data = await api<unknown>(`${base(tenantId)}/integrations`);
+  return unwrapList<Integration>(data, "integrations").map(
+    normalizeIntegration,
+  );
+}
+
+export interface IntegrationInput {
+  provider: string;
+  enabled: boolean;
+  config: IntegrationConfig;
+  secretRef?: string | null;
+}
+
+/** Salva (cria ou atualiza) a integração de um tipo. Só dono/gerente. */
+export async function saveIntegration(
+  tenantId: string,
+  type: IntegrationType,
+  input: IntegrationInput,
+): Promise<Integration> {
+  const data = await api<unknown>(`${base(tenantId)}/integrations/${type}`, {
+    method: "PUT",
+    body: input,
+  });
+  return normalizeIntegration(unwrapItem<Integration>(data, "integration"));
+}
+
+// ---- Fase 4: pagamentos eletrônicos (Pix / TEF simulados) ----
+
+function normalizePaymentIntent(raw: PaymentIntent): PaymentIntent {
+  return {
+    ...raw,
+    amountCents: num(raw.amountCents),
+    provider: strOrNull(raw.provider),
+    externalId: strOrNull(raw.externalId),
+    txid: strOrNull(raw.txid),
+    payload: strOrNull(raw.payload),
+    expiresAt: strOrNull(raw.expiresAt),
+    paidAt: strOrNull(raw.paidAt),
+    refundedAt: strOrNull(raw.refundedAt),
+    nsu: strOrNull(raw.nsu),
+    authCode: strOrNull(raw.authCode),
+    failureReason: strOrNull(raw.failureReason),
+    simulated: raw.simulated !== false,
+  };
+}
+
+export async function createPixIntent(
+  tenantId: string,
+  orderId: string,
+  input: { amountCents: number; expiresInSeconds?: number },
+): Promise<PaymentIntent> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/orders/${orderId}/pix/intents`,
+    { method: "POST", body: input },
+  );
+  return normalizePaymentIntent(unwrapItem<PaymentIntent>(data, "intent"));
+}
+
+export async function listOrderPaymentIntents(
+  tenantId: string,
+  orderId: string,
+): Promise<PaymentIntent[]> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/orders/${orderId}/payment-intents`,
+  );
+  return unwrapList<PaymentIntent>(data, "intents")
+    .map(normalizePaymentIntent)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export async function getPaymentIntent(
+  tenantId: string,
+  intentId: string,
+): Promise<PaymentIntent> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/payment-intents/${intentId}`,
+  );
+  return normalizePaymentIntent(unwrapItem<PaymentIntent>(data, "intent"));
+}
+
+export async function cancelPaymentIntent(
+  tenantId: string,
+  intentId: string,
+): Promise<PaymentIntent> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/payment-intents/${intentId}/cancel`,
+    { method: "POST", body: {} },
+  );
+  return normalizePaymentIntent(unwrapItem<PaymentIntent>(data, "intent"));
+}
+
+/** Sandbox: confirma o Pix como se o cliente tivesse pago. */
+export async function simulatePayPaymentIntent(
+  tenantId: string,
+  intentId: string,
+): Promise<{ intent: PaymentIntent; duplicate: boolean }> {
+  const data = await api<{ intent: PaymentIntent; duplicate?: boolean }>(
+    `${base(tenantId)}/payment-intents/${intentId}/simulate-pay`,
+    { method: "POST", body: {} },
+  );
+  return {
+    intent: normalizePaymentIntent(data.intent),
+    duplicate: data.duplicate === true,
+  };
+}
+
+/** Estorna um pagamento eletrônico confirmado. Só dono/gerente. */
+export async function refundPaymentIntent(
+  tenantId: string,
+  intentId: string,
+): Promise<PaymentIntent> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/payment-intents/${intentId}/refund`,
+    { method: "POST", body: {} },
+  );
+  return normalizePaymentIntent(unwrapItem<PaymentIntent>(data, "intent"));
+}
+
+/** TEF simulado: aprova/recusa conforme a configuração da integração. */
+export async function createTefPayment(
+  tenantId: string,
+  orderId: string,
+  input: {
+    amountCents: number;
+    simulateOutcome?: "approved" | "declined";
+  },
+): Promise<PaymentIntent> {
+  const data = await api<unknown>(`${base(tenantId)}/orders/${orderId}/tef`, {
+    method: "POST",
+    body: input,
+  });
+  return normalizePaymentIntent(unwrapItem<PaymentIntent>(data, "intent"));
+}
+
+// ---- Fase 4: documento fiscal (simulado) ----
+
+function normalizeFiscalDocument(raw: FiscalDocument): FiscalDocument {
+  return {
+    ...raw,
+    accessKey: strOrNull(raw.accessKey),
+    protocol: strOrNull(raw.protocol),
+    xmlRef: strOrNull(raw.xmlRef),
+    reason: strOrNull(raw.reason),
+    totalCents: num(raw.totalCents),
+    items: Array.isArray(raw.items) ? raw.items : [],
+    danfeText: typeof raw.danfeText === "string" ? raw.danfeText : null,
+    simulated: raw.simulated !== false,
+    issuedAt: strOrNull(raw.issuedAt),
+    cancelledAt: strOrNull(raw.cancelledAt),
+  };
+}
+
+export async function issueFiscalDocument(
+  tenantId: string,
+  orderId: string,
+  type?: FiscalDocumentType,
+): Promise<FiscalDocument> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/orders/${orderId}/fiscal`,
+    { method: "POST", body: type ? { type } : {} },
+  );
+  return normalizeFiscalDocument(
+    unwrapItem<FiscalDocument>(data, "document"),
+  );
+}
+
+export async function listOrderFiscalDocuments(
+  tenantId: string,
+  orderId: string,
+): Promise<FiscalDocument[]> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/orders/${orderId}/fiscal`,
+  );
+  return unwrapList<FiscalDocument>(data, "documents")
+    .map(normalizeFiscalDocument)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export async function getFiscalDanfe(
+  tenantId: string,
+  documentId: string,
+): Promise<{ text: string; html: string }> {
+  const data = await api<{ text?: string; html?: string }>(
+    `${base(tenantId)}/fiscal-documents/${documentId}/danfe`,
+  );
+  return { text: data.text ?? "", html: data.html ?? "" };
+}
+
+/** Cancela o documento fiscal. Só dono/gerente. */
+export async function cancelFiscalDocument(
+  tenantId: string,
+  documentId: string,
+  reason?: string,
+): Promise<FiscalDocument> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/fiscal-documents/${documentId}/cancel`,
+    { method: "POST", body: reason ? { reason } : {} },
+  );
+  return normalizeFiscalDocument(
+    unwrapItem<FiscalDocument>(data, "document"),
+  );
+}
+
+// ---- Fase 4: impressão (fila de jobs; agente local consome depois) ----
+
+function normalizePrintJob(raw: PrintJob): PrintJob {
+  return {
+    ...raw,
+    destination: strOrNull(raw.destination),
+    contentText: typeof raw.contentText === "string" ? raw.contentText : "",
+    contentBase64: strOrNull(raw.contentBase64),
+    printedAt: strOrNull(raw.printedAt),
+  };
+}
+
+export async function createPrintJob(
+  tenantId: string,
+  orderId: string,
+  kind: PrintJobKind,
+): Promise<PrintJob> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/orders/${orderId}/print`,
+    { method: "POST", body: { kind } },
+  );
+  return normalizePrintJob(unwrapItem<PrintJob>(data, "job"));
+}
+
+export async function listPrintJobs(
+  tenantId: string,
+  status?: PrintJobStatus,
+): Promise<PrintJob[]> {
+  const query = status ? `?status=${status}` : "";
+  const data = await api<unknown>(`${base(tenantId)}/print-jobs${query}`);
+  return unwrapList<PrintJob>(data, "jobs")
+    .map(normalizePrintJob)
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+}
+
+export async function updatePrintJobStatus(
+  tenantId: string,
+  jobId: string,
+  status: "printed" | "failed",
+): Promise<PrintJob> {
+  const data = await api<unknown>(`${base(tenantId)}/print-jobs/${jobId}`, {
+    method: "PATCH",
+    body: { status },
+  });
+  return normalizePrintJob(unwrapItem<PrintJob>(data, "job"));
+}
+
+export async function reprintPrintJob(
+  tenantId: string,
+  jobId: string,
+): Promise<PrintJob> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/print-jobs/${jobId}/reprint`,
+    { method: "POST", body: {} },
+  );
+  return normalizePrintJob(unwrapItem<PrintJob>(data, "job"));
 }

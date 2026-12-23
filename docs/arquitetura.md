@@ -76,8 +76,11 @@ PostgreSQL pode ser local ou o `docker-compose.yml` da raiz (máquina do Julio).
    cardápio QR público por mesa e tempo real via SSE com ticket HMAC de
    60s (sem Redis por ora; barramento em memória por processo, evolução
    para pub/sub documentada em `services/api/src/events.ts`).
-4. **Pagamentos/fiscal (adaptadores)**: Pix, TEF/Smart POS, NFC-e/SAT/MFE,
-   impressora ESC/POS — interfaces plugáveis, um provedor por vez.
+4. **Pagamentos/fiscal (adaptadores)** ✅: configuração por tenant (só
+   `secret_ref`), Pix com BR Code/CRC e webhook HMAC idempotente, TEF,
+   NFC-e/SAT/MFE com DANFE simplificado e fila ESC/POS — interfaces
+   plugáveis com provedores **simulados (sandbox)**; o que falta para os
+   reais está em `integracoes.md`.
 5. **Câmera/alertas**: edge Python RTSP/ONVIF, zonas por mesa, motor de
    regras (`services/camera-edge/alerts.py`) ligado aos eventos reais,
    painel de alertas. Vídeo fica na rede do cliente; sobem só eventos.

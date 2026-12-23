@@ -59,6 +59,10 @@ export interface Category {
   name: string;
   sortOrder: number;
   active: boolean;
+  /** Classificação fiscal padrão da categoria (fase 4). */
+  ncm: string | null;
+  cfop: string | null;
+  csosn: string | null;
   productCount: number;
   createdAt: Date;
   updatedAt: Date;
@@ -67,6 +71,9 @@ export interface CategoryInput {
   name: string;
   sortOrder: number;
   active: boolean;
+  ncm: string | null;
+  cfop: string | null;
+  csosn: string | null;
 }
 export type CategoryPatch = Partial<CategoryInput>;
 
@@ -79,6 +86,10 @@ export interface Product {
   priceCents: number;
   station: Station;
   active: boolean;
+  /** Classificação fiscal do produto (fase 4); null = herda categoria. */
+  ncm: string | null;
+  cfop: string | null;
+  csosn: string | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -89,6 +100,9 @@ export interface ProductInput {
   priceCents: number;
   station: Station;
   active: boolean;
+  ncm: string | null;
+  cfop: string | null;
+  csosn: string | null;
 }
 export type ProductPatch = Partial<ProductInput>;
 export interface ProductFilters {
@@ -204,6 +218,10 @@ export interface OrderItem {
   station: Station;
   status: ItemStatus;
   source: ItemSource;
+  /** Snapshot fiscal (produto ?? categoria) do lançamento (fase 4). */
+  ncm: string | null;
+  cfop: string | null;
+  csosn: string | null;
   createdAt: Date;
   startedAt: Date | null;
   readyAt: Date | null;
@@ -218,7 +236,25 @@ export interface Payment {
   orderId: string;
   method: PaymentMethod;
   amountCents: number;
+  /** Origem eletrônica (fase 4): provedor/NSU/autorização/intent. */
+  provider: string | null;
+  externalId: string | null;
+  nsu: string | null;
+  authCode: string | null;
+  paymentIntentId: string | null;
+  /** Estorno: pagamento revertido não conta em paidCents/caixa. */
+  reversedAt: Date | null;
   createdAt: Date;
+}
+
+/** Pagamento informado no fechamento (eletrônico pode trazer origem). */
+export interface PaymentInput {
+  method: PaymentMethod;
+  amountCents: number;
+  provider?: string | null;
+  externalId?: string | null;
+  nsu?: string | null;
+  authCode?: string | null;
 }
 
 /** Comanda + agregados dos itens não cancelados (resumo/detalhe). */
@@ -243,12 +279,174 @@ export interface OrderItemInput {
   note: string;
   station: Station;
   source: ItemSource;
+  /** Snapshot fiscal já resolvido pela rota (produto ?? categoria). */
+  ncm: string | null;
+  cfop: string | null;
+  csosn: string | null;
 }
 
 export interface KdsItemView {
   item: OrderItem;
   tableLabel: string | null;
   orderType: OrderType;
+}
+
+// ---- Pagamentos/fiscal/impressão (fase 4, adaptadores simulados) ----
+
+export type IntegrationType = "pix" | "tef" | "fiscal" | "printer";
+export const INTEGRATION_TYPES: IntegrationType[] = [
+  "pix", "tef", "fiscal", "printer",
+];
+
+export interface TenantIntegration {
+  id: string;
+  tenantId: string;
+  type: IntegrationType;
+  provider: string;
+  enabled: boolean;
+  /** Config NÃO sensível; segredo nunca entra aqui. */
+  config: Record<string, unknown>;
+  /** Só a referência do segredo (cofre/env), nunca o segredo em claro. */
+  secretRef: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface IntegrationInput {
+  type: IntegrationType;
+  provider: string;
+  enabled: boolean;
+  config: Record<string, unknown>;
+  secretRef: string | null;
+}
+
+export type PaymentIntentMethod = "pix" | "card";
+export type PaymentIntentStatus =
+  | "pending" | "paid" | "expired" | "cancelled" | "failed";
+export const PAYMENT_INTENT_STATUSES: PaymentIntentStatus[] = [
+  "pending", "paid", "expired", "cancelled", "failed",
+];
+
+export interface PaymentIntent {
+  id: string;
+  tenantId: string;
+  orderId: string;
+  method: PaymentIntentMethod;
+  amountCents: number;
+  status: PaymentIntentStatus;
+  provider: string;
+  externalId: string | null;
+  txid: string | null;
+  /** BR Code Pix copia-e-cola. */
+  payload: string | null;
+  expiresAt: Date | null;
+  paidAt: Date | null;
+  refundedAt: Date | null;
+  nsu: string | null;
+  authCode: string | null;
+  failureReason: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface PaymentIntentInput {
+  orderId: string;
+  method: PaymentIntentMethod;
+  amountCents: number;
+  provider: string;
+  externalId: string | null;
+  txid: string | null;
+  payload: string | null;
+  expiresAt: Date | null;
+}
+
+export type FiscalDocumentType = "nfce" | "sat" | "mfe";
+export const FISCAL_DOCUMENT_TYPES: FiscalDocumentType[] = [
+  "nfce", "sat", "mfe",
+];
+export type FiscalDocumentStatus =
+  | "pending" | "authorized" | "rejected" | "cancelled" | "contingency";
+
+export interface FiscalSnapshotItem {
+  productId: string | null;
+  name: string;
+  quantity: number;
+  unitPriceCents: number;
+  totalCents: number;
+  ncm: string;
+  cfop: string;
+  csosn: string | null;
+}
+
+export interface FiscalDocument {
+  id: string;
+  tenantId: string;
+  orderId: string;
+  type: FiscalDocumentType;
+  status: FiscalDocumentStatus;
+  accessKey: string | null;
+  protocol: string | null;
+  xmlRef: string | null;
+  reason: string | null;
+  totalCents: number;
+  items: FiscalSnapshotItem[];
+  danfeText: string | null;
+  issuedAt: Date | null;
+  cancelledAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface FiscalDocumentInput {
+  orderId: string;
+  type: FiscalDocumentType;
+  status: FiscalDocumentStatus;
+  accessKey: string | null;
+  protocol: string | null;
+  xmlRef: string | null;
+  reason: string | null;
+  totalCents: number;
+  items: FiscalSnapshotItem[];
+  danfeText: string | null;
+  issuedAt: Date | null;
+}
+export interface FiscalDocumentPatch {
+  status?: FiscalDocumentStatus;
+  accessKey?: string | null;
+  protocol?: string | null;
+  xmlRef?: string | null;
+  reason?: string | null;
+  danfeText?: string | null;
+  issuedAt?: Date | null;
+  cancelledAt?: Date | null;
+}
+
+export type PrintJobKind = "kitchen" | "bar" | "counter" | "bill";
+export const PRINT_JOB_KINDS: PrintJobKind[] = [
+  "kitchen", "bar", "counter", "bill",
+];
+export type PrintJobStatus = "queued" | "printed" | "failed";
+export const PRINT_JOB_STATUSES: PrintJobStatus[] = [
+  "queued", "printed", "failed",
+];
+
+export interface PrintJob {
+  id: string;
+  tenantId: string;
+  orderId: string | null;
+  kind: PrintJobKind;
+  destination: string;
+  status: PrintJobStatus;
+  contentText: string;
+  /** Bytes ESC/POS em base64 p/ o agente de impressão local. */
+  contentBase64: string;
+  printedAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface PrintJobInput {
+  orderId: string | null;
+  kind: PrintJobKind;
+  destination: string;
+  contentText: string;
+  contentBase64: string;
 }
 
 export type CashSessionStatus = "open" | "closed";
@@ -456,7 +654,7 @@ export interface Store {
     totalCents: number;
     splitCount: number;
     changeCents: number;
-    payments: Array<{ method: PaymentMethod; amountCents: number }>;
+    payments: PaymentInput[];
   }): Promise<OrderDetailView | null>;
   /** Cancela a comanda, os itens não entregues e libera a mesa. */
   cancelOrder(
@@ -510,4 +708,84 @@ export interface Store {
   addQrOrderItems(
     tenantId: string, tableId: string, items: OrderItemInput[],
   ): Promise<{ order: Order; items: OrderItem[] }>;
+
+  // Pagamentos/fiscal/impressão (fase 4). Intent pending vencida vira
+  // expired ao ser lida/confirmada (expirePaymentIntentIfNeeded
+  // interno de cada store). Confirmar é atômico e idempotente.
+  listIntegrations(tenantId: string): Promise<TenantIntegration[]>;
+  getIntegration(
+    tenantId: string, type: IntegrationType,
+  ): Promise<TenantIntegration | null>;
+  upsertIntegration(
+    tenantId: string, input: IntegrationInput,
+  ): Promise<TenantIntegration>;
+
+  /** null = comanda inexistente neste tenant. */
+  createPaymentIntent(
+    tenantId: string, input: PaymentIntentInput,
+  ): Promise<PaymentIntent | null>;
+  getPaymentIntent(
+    tenantId: string, id: string,
+  ): Promise<PaymentIntent | null>;
+  listPaymentIntents(
+    tenantId: string, orderId: string,
+  ): Promise<PaymentIntent[]>;
+  /** Global (webhook não tem tenant): casa por provider+external_id. */
+  findPaymentIntentByExternalId(
+    provider: string, externalId: string,
+  ): Promise<PaymentIntent | null>;
+  /** Só pending; 409 senão. null = inexistente. */
+  cancelPaymentIntent(
+    tenantId: string, id: string,
+  ): Promise<PaymentIntent | null>;
+  /** Só pending; 409 senão. null = inexistente. */
+  failPaymentIntent(
+    tenantId: string, id: string, reason: string,
+  ): Promise<PaymentIntent | null>;
+  /**
+   * Confirma o pagamento do intent criando o Payment ligado.
+   * Já paid -> {intent, payment: null, alreadyPaid: true} (idempotente,
+   * sem duplicar pagamento). expired/cancelled/failed -> 409.
+   * null = inexistente neste tenant.
+   */
+  confirmPaymentIntent(
+    tenantId: string, intentId: string,
+    input?: { nsu?: string | null; authCode?: string | null },
+  ): Promise<{
+    intent: PaymentIntent; payment: Payment | null; alreadyPaid: boolean;
+  } | null>;
+  /**
+   * Estorno: só intent paid com comanda ainda aberta (409 se fechada);
+   * marca payment.reversed_at e intent cancelled+refunded_at.
+   */
+  refundPaymentIntent(
+    tenantId: string, intentId: string,
+  ): Promise<PaymentIntent | null>;
+
+  /** null = comanda inexistente neste tenant. */
+  createFiscalDocument(
+    tenantId: string, input: FiscalDocumentInput,
+  ): Promise<FiscalDocument | null>;
+  getFiscalDocument(
+    tenantId: string, id: string,
+  ): Promise<FiscalDocument | null>;
+  listFiscalDocuments(
+    tenantId: string, orderId: string,
+  ): Promise<FiscalDocument[]>;
+  updateFiscalDocument(
+    tenantId: string, id: string, patch: FiscalDocumentPatch,
+  ): Promise<FiscalDocument | null>;
+
+  /** null = comanda informada inexistente neste tenant. */
+  createPrintJob(
+    tenantId: string, input: PrintJobInput,
+  ): Promise<PrintJob | null>;
+  getPrintJob(tenantId: string, id: string): Promise<PrintJob | null>;
+  listPrintJobs(
+    tenantId: string, filters: { status?: PrintJobStatus },
+  ): Promise<PrintJob[]>;
+  /** printed grava printed_at. null = inexistente. */
+  updatePrintJobStatus(
+    tenantId: string, id: string, status: PrintJobStatus,
+  ): Promise<PrintJob | null>;
 }

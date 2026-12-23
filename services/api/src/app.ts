@@ -11,13 +11,24 @@ import {
 } from "./security.js";
 import { EventBus } from "./events.js";
 import {
-  ITEM_STATUSES, ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, ROLES,
-  STATIONS, TABLE_SHAPES, TABLE_STATUSES,
+  SANDBOX_WEBHOOK_SECRET, SimulatedFiscalProvider, SimulatedPixProvider,
+  SimulatedTefProvider, buildDanfeHtml, buildDanfeText,
+  buildEscPosReceipt, buildFiscalSnapshot, buildStaticPixBrCode,
+  formatBillText, formatStationTicketText, isSimulatedProvider,
+  verifyWebhookSignature, type FiscalConfigLike, type PrintWidth,
+} from "./integrations.js";
+import {
+  FISCAL_DOCUMENT_TYPES, INTEGRATION_TYPES, ITEM_STATUSES, ORDER_STATUSES,
+  ORDER_TYPES, PAYMENT_METHODS, PRINT_JOB_KINDS, PRINT_JOB_STATUSES,
+  ROLES, STATIONS, TABLE_SHAPES, TABLE_STATUSES,
   type Area, type CashMovement, type CashSession, type Category,
-  type DiningTable, type ItemStatus, type OrderDetailView, type OrderItem,
-  type OrderType, type OrderView, type Payment, type PaymentMethod,
-  type Product, type Role, type Station, type Store, type TableShape,
-  type TableStatus, type Tenant, type User,
+  type DiningTable, type FiscalDocument, type FiscalDocumentType,
+  type IntegrationType, type ItemStatus, type OrderDetailView,
+  type OrderItem, type OrderType, type OrderView, type Payment,
+  type PaymentIntent, type PaymentMethod, type PrintJob,
+  type PrintJobKind, type PrintJobStatus, type Product, type Role,
+  type Station, type Store, type TableShape, type TableStatus,
+  type Tenant, type TenantIntegration, type User,
 } from "./store.js";
 
 export interface AppConfig {
@@ -25,6 +36,8 @@ export interface AppConfig {
   accessTokenTtlSeconds?: number; // padrão 15 min
   refreshTokenTtlDays?: number;   // padrão 30 dias
   corsOrigins?: string[];         // padrão ["http://localhost:5173"]
+  /** Segredo HMAC do webhook Pix (env PIX_WEBHOOK_SECRET no server). */
+  pixWebhookSecret?: string;
 }
 
 const emailSchema = z.string().trim().toLowerCase().email().max(254);
@@ -70,15 +83,25 @@ const nonEmptyPatch = <T extends z.ZodRawShape>(shape: T) =>
     { message: "Informe ao menos um campo para atualizar" },
   );
 
+// Classificação fiscal (fase 4): NCM 8 dígitos, CFOP 4, CSOSN 3.
+const ncmSchema = z.string().regex(/^\d{8}$/, "NCM deve ter 8 dígitos")
+  .nullable().optional();
+const cfopSchema = z.string().regex(/^\d{4}$/, "CFOP deve ter 4 dígitos")
+  .nullable().optional();
+const csosnSchema = z.string().regex(/^\d{3}$/, "CSOSN deve ter 3 dígitos")
+  .nullable().optional();
+
 const createCategorySchema = z.object({
   name: categoryNameSchema,
   sortOrder: sortOrderSchema.optional(),
   active: z.boolean().optional(),
+  ncm: ncmSchema, cfop: cfopSchema, csosn: csosnSchema,
 });
 const patchCategorySchema = nonEmptyPatch({
   name: categoryNameSchema.optional(),
   sortOrder: sortOrderSchema.optional(),
   active: z.boolean().optional(),
+  ncm: ncmSchema, cfop: cfopSchema, csosn: csosnSchema,
 });
 
 const createProductSchema = z.object({
@@ -89,6 +112,7 @@ const createProductSchema = z.object({
   categoryId: uuidSchema.nullable().optional(),
   station: stationSchema.optional(),
   active: z.boolean().optional(),
+  ncm: ncmSchema, cfop: cfopSchema, csosn: csosnSchema,
 });
 const patchProductSchema = nonEmptyPatch({
   name: productNameSchema.optional(),
@@ -97,6 +121,7 @@ const patchProductSchema = nonEmptyPatch({
   categoryId: uuidSchema.nullable().optional(),
   station: stationSchema.optional(),
   active: z.boolean().optional(),
+  ncm: ncmSchema, cfop: cfopSchema, csosn: csosnSchema,
 });
 const listProductsQuerySchema = z.object({
   categoryId: uuidSchema.optional(),
@@ -171,6 +196,11 @@ const closeOrderSchema = z.object({
   payments: z.array(z.object({
     method: paymentMethodSchema,
     amountCents: z.number().int().min(1).max(2_147_483_647),
+    // Origem eletrônica opcional (Pix/TEF fora do intent).
+    provider: z.string().trim().min(1).max(60).nullable().optional(),
+    externalId: z.string().trim().min(1).max(200).nullable().optional(),
+    nsu: z.string().trim().min(1).max(60).nullable().optional(),
+    authCode: z.string().trim().min(1).max(60).nullable().optional(),
   })).max(20).optional(),
 });
 const cancelOrderSchema = z.object({
@@ -201,6 +231,93 @@ const publicOrderSchema = z.object({
 const publicCallSchema = z.object({ kind: z.enum(["waiter", "bill"]) });
 const eventsQuerySchema = z.object({ ticket: z.string().min(1).max(1000) });
 
+// ---- Integrações/pagamentos/fiscal/impressão (fase 4) ----
+// Config por tipo é estrita: chave desconhecida (ex.: segredo colado
+// por engano) é recusada com 400 — segredo só via secretRef.
+const pixConfigSchema = z.object({
+  pixKey: z.string().trim().min(1).max(200).optional(),
+  merchantName: z.string().trim().min(1).max(60).optional(),
+  merchantCity: z.string().trim().min(1).max(60).optional(),
+  expiresInSeconds: z.number().int().min(1).max(604_800).optional(),
+}).strict();
+const tefConfigSchema = z.object({
+  simulateOutcome: z.enum(["approved", "declined"]).optional(),
+  terminalId: z.string().trim().min(1).max(60).optional(),
+}).strict();
+const fiscalConfigSchema = z.object({
+  cnpj: z.string().trim().min(14).max(18).optional(),
+  ie: z.string().trim().min(1).max(20).optional(),
+  regime: z.enum(["simples", "presumido", "real"]).optional(),
+  uf: z.string().trim().length(2).optional(),
+  environment: z.enum(["homologacao", "producao"]).optional(),
+  documentType: z.enum(
+    FISCAL_DOCUMENT_TYPES as [FiscalDocumentType, ...FiscalDocumentType[]],
+  ).optional(),
+  simulateOutcome: z.enum(["authorize", "reject", "offline"]).optional(),
+  defaultNcm: z.string().regex(/^\d{8}$/).optional(),
+  defaultCfop: z.string().regex(/^\d{4}$/).optional(),
+  defaultCsosn: z.string().regex(/^\d{3}$/).optional(),
+  cancelWindowMinutes: z.number().int().min(0).max(10_080).optional(),
+}).strict();
+const printerStationSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  address: z.string().trim().min(1).max(200).optional(),
+  width: z.union([z.literal(32), z.literal(42), z.literal(48)]).optional(),
+}).strict();
+const printerConfigSchema = z.object({
+  stations: z.object({
+    kitchen: printerStationSchema.optional(),
+    bar: printerStationSchema.optional(),
+    counter: printerStationSchema.optional(),
+    bill: printerStationSchema.optional(),
+  }).strict().optional(),
+}).strict();
+const integrationConfigSchemas = {
+  pix: pixConfigSchema, tef: tefConfigSchema,
+  fiscal: fiscalConfigSchema, printer: printerConfigSchema,
+} as const;
+const upsertIntegrationSchema = z.object({
+  provider: z.string().trim().min(1).max(60),
+  enabled: z.boolean(),
+  config: z.record(z.string(), z.unknown()).optional(),
+  secretRef: z.string().trim().min(1).max(200).nullable().optional(),
+});
+const createPixIntentSchema = z.object({
+  amountCents: z.number().int().min(1).max(2_147_483_647),
+  expiresInSeconds: z.number().int().min(1).max(604_800).optional(),
+});
+const staticPixQuerySchema = z.object({
+  amountCents: z.coerce.number().int().min(1).max(2_147_483_647).optional(),
+});
+const createTefSchema = z.object({
+  amountCents: z.number().int().min(1).max(2_147_483_647),
+  simulateOutcome: z.enum(["approved", "declined"]).optional(),
+});
+const pixWebhookSchema = z.object({
+  externalId: z.string().trim().min(1).max(200),
+  status: z.literal("paid"),
+  amountCents: z.number().int().min(1).max(2_147_483_647).optional(),
+});
+const createFiscalSchema = z.object({
+  type: z.enum(
+    FISCAL_DOCUMENT_TYPES as [FiscalDocumentType, ...FiscalDocumentType[]],
+  ).optional(),
+});
+const cancelFiscalSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+});
+const createPrintSchema = z.object({
+  kind: z.enum(PRINT_JOB_KINDS as [PrintJobKind, ...PrintJobKind[]]),
+});
+const listPrintJobsQuerySchema = z.object({
+  status: z.enum(
+    PRINT_JOB_STATUSES as [PrintJobStatus, ...PrintJobStatus[]],
+  ).optional(),
+});
+const patchPrintJobSchema = z.object({
+  status: z.enum(["printed", "failed"]),
+});
+
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
 const publicOrderItem = (i: OrderItem) => ({
@@ -208,13 +325,51 @@ const publicOrderItem = (i: OrderItem) => ({
   productName: i.productName, unitPriceCents: i.unitPriceCents,
   quantity: i.quantity, note: i.note, station: i.station,
   status: i.status, source: i.source,
+  ncm: i.ncm, cfop: i.cfop, csosn: i.csosn,
   createdAt: i.createdAt.toISOString(), startedAt: iso(i.startedAt),
   readyAt: iso(i.readyAt), deliveredAt: iso(i.deliveredAt),
   cancelledAt: iso(i.cancelledAt),
 });
 const publicPayment = (p: Payment) => ({
   id: p.id, orderId: p.orderId, method: p.method,
-  amountCents: p.amountCents, createdAt: p.createdAt.toISOString(),
+  amountCents: p.amountCents, provider: p.provider,
+  externalId: p.externalId, nsu: p.nsu, authCode: p.authCode,
+  paymentIntentId: p.paymentIntentId, reversedAt: iso(p.reversedAt),
+  createdAt: p.createdAt.toISOString(),
+});
+/** secretRef nunca volta em claro: só "***" quando presente. */
+const publicIntegration = (i: TenantIntegration) => ({
+  id: i.id, type: i.type, provider: i.provider, enabled: i.enabled,
+  config: i.config, secretRef: i.secretRef ? "***" : null,
+  simulated: isSimulatedProvider(i.provider),
+  createdAt: i.createdAt.toISOString(), updatedAt: i.updatedAt.toISOString(),
+});
+const publicPaymentIntent = (i: PaymentIntent) => ({
+  id: i.id, orderId: i.orderId, method: i.method,
+  amountCents: i.amountCents, status: i.status, provider: i.provider,
+  externalId: i.externalId, txid: i.txid, payload: i.payload,
+  expiresAt: iso(i.expiresAt), paidAt: iso(i.paidAt),
+  refundedAt: iso(i.refundedAt), nsu: i.nsu, authCode: i.authCode,
+  failureReason: i.failureReason,
+  simulated: isSimulatedProvider(i.provider),
+  createdAt: i.createdAt.toISOString(), updatedAt: i.updatedAt.toISOString(),
+});
+const publicFiscalDocument = (
+  d: FiscalDocument, provider: string | null,
+) => ({
+  id: d.id, orderId: d.orderId, type: d.type, status: d.status,
+  accessKey: d.accessKey, protocol: d.protocol, xmlRef: d.xmlRef,
+  reason: d.reason, totalCents: d.totalCents, items: d.items,
+  danfeText: d.danfeText,
+  simulated: provider === null ? true : isSimulatedProvider(provider),
+  issuedAt: iso(d.issuedAt), cancelledAt: iso(d.cancelledAt),
+  createdAt: d.createdAt.toISOString(), updatedAt: d.updatedAt.toISOString(),
+});
+const publicPrintJob = (j: PrintJob) => ({
+  id: j.id, orderId: j.orderId, kind: j.kind, destination: j.destination,
+  status: j.status, contentText: j.contentText,
+  contentBase64: j.contentBase64, printedAt: iso(j.printedAt),
+  createdAt: j.createdAt.toISOString(), updatedAt: j.updatedAt.toISOString(),
 });
 /**
  * Resumo da comanda. totalCents: comanda aberta/cancelada = subtotal dos
@@ -235,7 +390,10 @@ const publicOrderDetail = (v: OrderDetailView) => {
   const subtotalCents = o.status === "closed"
     ? o.subtotalCents : v.itemsSubtotalCents;
   const totalCents = o.status === "closed" ? o.totalCents : subtotalCents;
-  const paidCents = v.payments.reduce((sum, p) => sum + p.amountCents, 0);
+  // Pagamento estornado (reversedAt) não conta como pago.
+  const paidCents = v.payments
+    .filter((p) => p.reversedAt === null)
+    .reduce((sum, p) => sum + p.amountCents, 0);
   return {
     ...publicOrderSummary(v),
     items: v.items.map(publicOrderItem),
@@ -278,13 +436,14 @@ const publicTenant = (t: Tenant, role?: Role) => ({
 });
 const publicCategory = (c: Category) => ({
   id: c.id, name: c.name, sortOrder: c.sortOrder, active: c.active,
+  ncm: c.ncm, cfop: c.cfop, csosn: c.csosn,
   productCount: c.productCount,
   createdAt: c.createdAt.toISOString(), updatedAt: c.updatedAt.toISOString(),
 });
 const publicProduct = (p: Product) => ({
   id: p.id, categoryId: p.categoryId, name: p.name,
   description: p.description, priceCents: p.priceCents, station: p.station,
-  active: p.active,
+  active: p.active, ncm: p.ncm, cfop: p.cfop, csosn: p.csosn,
   createdAt: p.createdAt.toISOString(), updatedAt: p.updatedAt.toISOString(),
 });
 const publicArea = (a: Area) => ({
@@ -303,6 +462,22 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   const refreshTtlMs = (config.refreshTokenTtlDays ?? 30) * 24 * 3600 * 1000;
   const app = Fastify({ logger: false });
 
+  // Corpo cru guardado p/ conferir a assinatura HMAC do webhook Pix
+  // (a assinatura é sobre os bytes recebidos, não do JSON reserializado).
+  app.addContentTypeParser(
+    "application/json", { parseAs: "string" },
+    (req, body, done) => {
+      const rawBody = typeof body === "string" ? body : "";
+      (req as FastifyRequest & { rawBody?: string }).rawBody = rawBody;
+      if (!rawBody.trim()) return done(null, {});
+      try {
+        done(null, JSON.parse(rawBody));
+      } catch {
+        done(badRequest("JSON inválido"), undefined);
+      }
+    },
+  );
+
   // CORS manual (sem dependência nova): o web dev roda em outra origem
   // (http://localhost:5173) e chama a API com Authorization: Bearer.
   // Só origens da lista (CORS_ORIGINS) recebem os headers; preflight
@@ -314,10 +489,12 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       reply.header("Access-Control-Allow-Origin", origin);
       reply.header("Vary", "Origin");
       reply.header(
-        "Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS",
+        "Access-Control-Allow-Methods",
+        "GET, POST, PUT, PATCH, DELETE, OPTIONS",
       );
       reply.header(
-        "Access-Control-Allow-Headers", "Authorization, Content-Type",
+        "Access-Control-Allow-Headers",
+        "Authorization, Content-Type, X-Signature",
       );
       reply.header("Access-Control-Max-Age", "86400");
     }
@@ -611,6 +788,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         name: body.name,
         sortOrder: body.sortOrder ?? 0,
         active: body.active ?? true,
+        ncm: body.ncm ?? null, cfop: body.cfop ?? null,
+        csosn: body.csosn ?? null,
       });
       await store.audit(req.params.tenantId, user.id, "category.create",
         { categoryId: category.id, name: category.name });
@@ -678,6 +857,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         priceCents: body.priceCents,
         station: body.station ?? "kitchen",
         active: body.active ?? true,
+        ncm: body.ncm ?? null, cfop: body.cfop ?? null,
+        csosn: body.csosn ?? null,
       });
       await store.audit(req.params.tenantId, user.id, "product.create",
         { productId: product.id, name: product.name });
@@ -862,6 +1043,17 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     return table;
   }
 
+  /** Snapshot fiscal do item: produto ?? categoria do produto. */
+  async function resolveItemFiscal(tenantId: string, product: Product) {
+    const category = product.categoryId
+      ? await store.getCategory(tenantId, product.categoryId) : null;
+    return {
+      ncm: product.ncm ?? category?.ncm ?? null,
+      cfop: product.cfop ?? category?.cfop ?? null,
+      csosn: product.csosn ?? category?.csosn ?? null,
+    };
+  }
+
   app.post<{ Params: TenantParams }>(
     "/tenants/:tenantId/orders", async (req, reply) => {
       const { user } = await requireRoles(
@@ -924,6 +1116,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           productId: product.id, productName: product.name,
           unitPriceCents: product.priceCents, quantity: body.quantity,
           note: body.note ?? "", station: product.station, source: "staff",
+          ...(await resolveItemFiscal(req.params.tenantId, product)),
         });
       if (!item) throw notFound("Comanda não encontrada");
       await store.audit(req.params.tenantId, user.id, "order.item_add",
@@ -1038,11 +1231,27 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         (subtotalCents - discountCents) * serviceFeePercent / 100);
       const totalCents = subtotalCents - discountCents + serviceFeeCents;
       const payments = body.payments ?? [];
-      const paidCents = payments.reduce(
+      // Pix/TEF já confirmados (intent pago) contam no fechamento;
+      // estornados, não. O corpo só precisa cobrir o restante.
+      const existingPaidCents = view.payments
+        .filter((p) => p.reversedAt === null)
+        .reduce((sum, p) => sum + p.amountCents, 0);
+      const bodyPaidCents = payments.reduce(
         (sum, p) => sum + p.amountCents, 0);
+      const paidCents = existingPaidCents + bodyPaidCents;
       if (paidCents < totalCents)
         throw badRequest("Pagamento insuficiente", {
           totalCents, paidCents, remainingCents: totalCents - paidCents,
+        });
+      // Troco só sai do excesso em dinheiro informado no fechamento:
+      // eletrônico a maior não vira troco (estorne/ajuste antes).
+      const excessCents = paidCents - totalCents;
+      const cashInBodyCents = payments
+        .filter((p) => p.method === "cash")
+        .reduce((sum, p) => sum + p.amountCents, 0);
+      if (excessCents > cashInBodyCents)
+        throw badRequest("Pagamento eletrônico excede o total", {
+          totalCents, paidCents, excessCents,
         });
       const splitCount = body.splitCount ?? 1;
       const closed = await store.closeOrder(
@@ -1051,13 +1260,13 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           discountPercent: discountPercent !== null && discountPercent > 0
             ? discountPercent : null,
           serviceFeePercent, serviceFeeCents, subtotalCents, totalCents,
-          splitCount, changeCents: paidCents - totalCents, payments,
+          splitCount, changeCents: excessCents, payments,
         });
       if (!closed) throw notFound("Comanda não encontrada");
       await store.audit(req.params.tenantId, user.id, "order.close",
         { orderId: req.params.id, subtotalCents, discountCents,
-          serviceFeeCents, totalCents, paidCents, splitCount,
-          cashSessionId: closed.order.cashSessionId });
+          serviceFeeCents, totalCents, paidCents, existingPaidCents,
+          splitCount, cashSessionId: closed.order.cashSessionId });
       events.emit("order.closed", req.params.tenantId,
         { orderId: req.params.id,
           tableId: closed.order.tableId ?? undefined });
@@ -1296,6 +1505,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           unitPriceCents: product.priceCents, quantity: line.quantity,
           note: line.note ?? "", station: product.station,
           source: "qr" as const,
+          ...(await resolveItemFiscal(tenant.id, product)),
         });
       }
       const { order, items } = await store.addQrOrderItems(
@@ -1395,6 +1605,615 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     },
   );
 
+
+  // ---- Integrações/pagamentos/fiscal/impressão (fase 4) ----
+  // Adaptadores plugáveis por tenant; provedores desta fase são
+  // SIMULADOS/sandbox (simulated/static/escpos) — nada chama PSP,
+  // adquirente ou SEFAZ. Segredo nunca em claro: só secretRef.
+  const MANAGER_STAFF: Role[] = ["owner", "manager"];
+
+  async function requireIntegration(
+    tenantId: string, type: IntegrationType,
+  ): Promise<TenantIntegration> {
+    const integration = await store.getIntegration(tenantId, type);
+    if (!integration || !integration.enabled)
+      throw conflict(
+        `Integração ${type} não configurada ou desativada; configure ` +
+        `em PUT /tenants/:tenantId/integrations/${type}`,
+        { integrationType: type });
+    return integration;
+  }
+  function requireSimulatedProvider(
+    integration: TenantIntegration, label: string,
+  ) {
+    if (!isSimulatedProvider(integration.provider))
+      throw conflict(
+        `Provedor ${label} "${integration.provider}" ainda não ` +
+        "suportado nesta fase (sandbox: simulated/static/escpos)");
+  }
+  async function requireOrderInTenant(tenantId: string, orderId: string) {
+    requireUuidId(orderId, "Comanda não encontrada");
+    const view = await store.getOrder(tenantId, orderId);
+    if (!view) throw notFound("Comanda não encontrada");
+    return view;
+  }
+  const newTxid = () =>
+    `oc${randomBytes(9).toString("hex")}`.slice(0, 20);
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/integrations", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const integrations = await store.listIntegrations(req.params.tenantId);
+      return { integrations: integrations.map(publicIntegration) };
+    },
+  );
+
+  app.put<{ Params: { tenantId: string; type: string } }>(
+    "/tenants/:tenantId/integrations/:type", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      if (!INTEGRATION_TYPES.includes(req.params.type as IntegrationType))
+        throw badRequest("Tipo de integração inválido");
+      const type = req.params.type as IntegrationType;
+      const body = upsertIntegrationSchema.parse(req.body ?? {});
+      // Config validada por tipo (estrita: segredo colado = 400).
+      const config = integrationConfigSchemas[type].parse(
+        body.config ?? {}) as Record<string, unknown>;
+      const integration = await store.upsertIntegration(
+        req.params.tenantId, {
+          type, provider: body.provider, enabled: body.enabled, config,
+          secretRef: body.secretRef ?? null,
+        });
+      // Auditoria sem config/secretRef: só type/provider/enabled.
+      await store.audit(req.params.tenantId, user.id, "integration.update",
+        { type, provider: body.provider, enabled: body.enabled });
+      return { integration: publicIntegration(integration) };
+    },
+  );
+
+  // ---- Pix ----
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/pix/intents", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, CASH_STAFF);
+      const body = createPixIntentSchema.parse(req.body ?? {});
+      const view = await requireOrderInTenant(
+        req.params.tenantId, req.params.id);
+      if (view.order.status !== "open")
+        throw conflict("Comanda não está aberta");
+      const integration = await requireIntegration(req.params.tenantId, "pix");
+      requireSimulatedProvider(integration, "Pix");
+      const config = integration.config as {
+        pixKey?: string; merchantName?: string; merchantCity?: string;
+        expiresInSeconds?: number;
+      };
+      const tenant = await store.getTenant(req.params.tenantId);
+      const merchantName = config.merchantName ?? tenant?.name ?? "Loja";
+      const merchantCity = config.merchantCity ?? "Cidade";
+      const expiresInSeconds = body.expiresInSeconds ??
+        config.expiresInSeconds ?? 900;
+      const txid = newTxid();
+      let charge: { externalId: string; payload: string; expiresAt: Date };
+      if (integration.provider === "static") {
+        if (!config.pixKey)
+          throw conflict(
+            "Integração Pix estática sem pixKey configurada; " +
+            "informe config.pixKey em PUT .../integrations/pix");
+        charge = {
+          externalId: txid,
+          payload: buildStaticPixBrCode({
+            pixKey: config.pixKey, merchantName, merchantCity,
+            amountCents: body.amountCents, txid,
+          }),
+          expiresAt: new Date(Date.now() + expiresInSeconds * 1000),
+        };
+      } else {
+        charge = await new SimulatedPixProvider().createDynamicCharge({
+          amountCents: body.amountCents, expiresInSeconds,
+          merchantName, merchantCity, txid, orderId: req.params.id,
+        });
+      }
+      const intent = await store.createPaymentIntent(req.params.tenantId, {
+        orderId: req.params.id, method: "pix",
+        amountCents: body.amountCents, provider: integration.provider,
+        externalId: charge.externalId, txid, payload: charge.payload,
+        expiresAt: charge.expiresAt,
+      });
+      if (!intent) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "payment.pix_intent_create",
+        { orderId: req.params.id, intentId: intent.id,
+          amountCents: body.amountCents, provider: integration.provider });
+      events.emit("payment.updated", req.params.tenantId,
+        { orderId: req.params.id, paymentIntentId: intent.id });
+      return reply.status(201).send({ intent: publicPaymentIntent(intent) });
+    },
+  );
+
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/pix/static", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const query = staticPixQuerySchema.parse(req.query);
+      await requireOrderInTenant(req.params.tenantId, req.params.id);
+      const integration = await requireIntegration(req.params.tenantId, "pix");
+      const config = integration.config as {
+        pixKey?: string; merchantName?: string; merchantCity?: string;
+      };
+      if (!config.pixKey)
+        throw conflict(
+          "Integração Pix sem pixKey configurada; informe " +
+          "config.pixKey em PUT .../integrations/pix");
+      const tenant = await store.getTenant(req.params.tenantId);
+      const brCode = buildStaticPixBrCode({
+        pixKey: config.pixKey,
+        merchantName: config.merchantName ?? tenant?.name ?? "Loja",
+        merchantCity: config.merchantCity ?? "Cidade",
+        amountCents: query.amountCents, txid: newTxid(),
+      });
+      return { brCode, amountCents: query.amountCents ?? null };
+    },
+  );
+
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/payment-intents", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      await requireOrderInTenant(req.params.tenantId, req.params.id);
+      const intents = await store.listPaymentIntents(
+        req.params.tenantId, req.params.id);
+      return { intents: intents.map(publicPaymentIntent) };
+    },
+  );
+
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/payment-intents/:id", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Cobrança não encontrada");
+      const intent = await store.getPaymentIntent(
+        req.params.tenantId, req.params.id);
+      if (!intent) throw notFound("Cobrança não encontrada");
+      return { intent: publicPaymentIntent(intent) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/payment-intents/:id/cancel", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, CASH_STAFF);
+      requireUuidId(req.params.id, "Cobrança não encontrada");
+      const intent = await store.cancelPaymentIntent(
+        req.params.tenantId, req.params.id);
+      if (!intent) throw notFound("Cobrança não encontrada");
+      await store.audit(req.params.tenantId, user.id, "payment.intent_cancel",
+        { orderId: intent.orderId, intentId: intent.id });
+      events.emit("payment.updated", req.params.tenantId,
+        { orderId: intent.orderId, paymentIntentId: intent.id });
+      return { intent: publicPaymentIntent(intent) };
+    },
+  );
+
+  // Sandbox: confirma como se o webhook tivesse chegado. Só provedor
+  // simulado — em provedor real, quem confirma é o webhook assinado.
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/payment-intents/:id/simulate-pay", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, CASH_STAFF);
+      requireUuidId(req.params.id, "Cobrança não encontrada");
+      const existing = await store.getPaymentIntent(
+        req.params.tenantId, req.params.id);
+      if (!existing) throw notFound("Cobrança não encontrada");
+      if (!isSimulatedProvider(existing.provider))
+        throw conflict(
+          "simulate-pay só existe para provedor simulado (sandbox)");
+      const result = await store.confirmPaymentIntent(
+        req.params.tenantId, req.params.id);
+      if (!result) throw notFound("Cobrança não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "payment.simulate_pay",
+        { orderId: result.intent.orderId, intentId: result.intent.id,
+          duplicate: result.alreadyPaid });
+      events.emit("payment.updated", req.params.tenantId,
+        { orderId: result.intent.orderId,
+          paymentIntentId: result.intent.id });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: result.intent.orderId });
+      return {
+        intent: publicPaymentIntent(result.intent),
+        duplicate: result.alreadyPaid,
+      };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/payment-intents/:id/refund", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Cobrança não encontrada");
+      const intent = await store.refundPaymentIntent(
+        req.params.tenantId, req.params.id);
+      if (!intent) throw notFound("Cobrança não encontrada");
+      await store.audit(req.params.tenantId, user.id, "payment.refund",
+        { orderId: intent.orderId, intentId: intent.id,
+          amountCents: intent.amountCents });
+      events.emit("payment.updated", req.params.tenantId,
+        { orderId: intent.orderId, paymentIntentId: intent.id });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: intent.orderId });
+      return { intent: publicPaymentIntent(intent) };
+    },
+  );
+
+  // ---- TEF (simulado) ----
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/tef", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, CASH_STAFF);
+      const body = createTefSchema.parse(req.body ?? {});
+      const view = await requireOrderInTenant(
+        req.params.tenantId, req.params.id);
+      if (view.order.status !== "open")
+        throw conflict("Comanda não está aberta");
+      const integration = await requireIntegration(req.params.tenantId, "tef");
+      requireSimulatedProvider(integration, "TEF");
+      const config = integration.config as {
+        simulateOutcome?: "approved" | "declined"; terminalId?: string;
+      };
+      const externalId = `sim-tef-${randomBytes(9).toString("hex")}`;
+      const created = await store.createPaymentIntent(req.params.tenantId, {
+        orderId: req.params.id, method: "card",
+        amountCents: body.amountCents, provider: integration.provider,
+        externalId, txid: null, payload: null, expiresAt: null,
+      });
+      if (!created) throw notFound("Comanda não encontrada");
+      const outcome = body.simulateOutcome ?? config.simulateOutcome ??
+        "approved";
+      const result = await new SimulatedTefProvider().start({
+        amountCents: body.amountCents, externalId, outcome,
+      });
+      let intent: PaymentIntent;
+      if (result.status === "approved") {
+        const confirmed = await store.confirmPaymentIntent(
+          req.params.tenantId, created.id,
+          { nsu: result.nsu, authCode: result.authCode });
+        intent = confirmed!.intent;
+      } else {
+        intent = (await store.failPaymentIntent(
+          req.params.tenantId, created.id,
+          result.failureReason ?? "Transação recusada (simulado)"))!;
+      }
+      await store.audit(req.params.tenantId, user.id,
+        result.status === "approved"
+          ? "payment.tef_approved" : "payment.tef_declined",
+        { orderId: req.params.id, intentId: intent.id,
+          amountCents: body.amountCents, nsu: intent.nsu,
+          terminalId: config.terminalId ?? null });
+      events.emit("payment.updated", req.params.tenantId,
+        { orderId: req.params.id, paymentIntentId: intent.id });
+      if (result.status === "approved")
+        events.emit("order.updated", req.params.tenantId,
+          { orderId: req.params.id });
+      return reply.status(201).send({ intent: publicPaymentIntent(intent) });
+    },
+  );
+
+  // ---- Webhook Pix (sem auth; HMAC do corpo cru) ----
+  app.post<{ Params: { provider: string } }>(
+    "/webhooks/pix/:provider", async (req) => {
+      const provider = req.params.provider;
+      const secret = config.pixWebhookSecret ??
+        (provider === "simulated" ? SANDBOX_WEBHOOK_SECRET : null);
+      if (!secret)
+        throw new ApiError(503, "webhook_not_configured",
+          "Webhook Pix sem segredo configurado (PIX_WEBHOOK_SECRET)");
+      const rawBody =
+        (req as FastifyRequest & { rawBody?: string }).rawBody ??
+        JSON.stringify(req.body ?? {});
+      const signature = req.headers["x-signature"];
+      if (!verifyWebhookSignature(
+        secret, rawBody,
+        Array.isArray(signature) ? signature[0] : signature))
+        throw unauthorized("Assinatura inválida");
+      const body = pixWebhookSchema.parse(req.body ?? {});
+      const found = await store.findPaymentIntentByExternalId(
+        provider, body.externalId);
+      if (!found) throw notFound();
+      if (body.amountCents !== undefined &&
+          body.amountCents !== found.amountCents)
+        throw badRequest("Valor do webhook diverge da cobrança", {
+          expectedCents: found.amountCents,
+          receivedCents: body.amountCents,
+        });
+      // Expirada/cancelada/falha -> 409; já paga -> duplicate (idempotente).
+      const result = await store.confirmPaymentIntent(
+        found.tenantId, found.id);
+      if (!result) throw notFound();
+      await store.audit(found.tenantId, null, "payment.webhook_pix",
+        { orderId: result.intent.orderId, intentId: result.intent.id,
+          provider, duplicate: result.alreadyPaid });
+      if (!result.alreadyPaid) {
+        events.emit("payment.updated", found.tenantId,
+          { orderId: result.intent.orderId,
+            paymentIntentId: result.intent.id });
+        events.emit("order.updated", found.tenantId,
+          { orderId: result.intent.orderId });
+      }
+      return {
+        ok: true, duplicate: result.alreadyPaid,
+        intentId: result.intent.id, orderId: result.intent.orderId,
+      };
+    },
+  );
+
+  // ---- Fiscal (simulado) ----
+  async function fiscalProviderName(tenantId: string) {
+    const integration = await store.getIntegration(tenantId, "fiscal");
+    return integration?.provider ?? null;
+  }
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/fiscal", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, CASH_STAFF);
+      const body = createFiscalSchema.parse(req.body ?? {});
+      const view = await requireOrderInTenant(
+        req.params.tenantId, req.params.id);
+      if (view.order.status !== "closed")
+        throw conflict("Documento fiscal exige comanda fechada");
+      const integration = await requireIntegration(
+        req.params.tenantId, "fiscal");
+      requireSimulatedProvider(integration, "fiscal");
+      const config = integration.config as FiscalConfigLike & {
+        simulateOutcome?: "authorize" | "reject" | "offline";
+      };
+      const type = body.type ?? config.documentType ?? "nfce";
+      const snapshot = buildFiscalSnapshot(
+        view.order, view.items, config);
+      const tenant = await store.getTenant(req.params.tenantId);
+      const issued = await new SimulatedFiscalProvider(
+        config.simulateOutcome ?? "authorize").issue({
+          documentType: type, totalCents: view.order.totalCents,
+          items: snapshot.items, cnpj: config.cnpj, uf: config.uf,
+          regime: config.regime, environment: config.environment,
+          seed: `${view.order.id}:${randomBytes(6).toString("hex")}`,
+        });
+      const danfeText = buildDanfeText({
+        tenantName: tenant?.name, cnpj: config.cnpj, type,
+        status: issued.status, accessKey: issued.accessKey,
+        protocol: issued.protocol, reason: issued.reason,
+        totalCents: view.order.totalCents, items: snapshot.items,
+        issuedAt: issued.issuedAt, simulated: true,
+      });
+      const document = await store.createFiscalDocument(
+        req.params.tenantId, {
+          orderId: req.params.id, type, status: issued.status,
+          accessKey: issued.accessKey, protocol: issued.protocol,
+          xmlRef: issued.xmlRef, reason: issued.reason,
+          totalCents: view.order.totalCents, items: snapshot.items,
+          danfeText, issuedAt: issued.issuedAt,
+        });
+      if (!document) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id, "fiscal.issue",
+        { orderId: req.params.id, documentId: document.id, type,
+          status: document.status, totalCents: document.totalCents });
+      events.emit("fiscal.updated", req.params.tenantId,
+        { orderId: req.params.id, fiscalDocumentId: document.id });
+      return reply.status(201).send({
+        document: publicFiscalDocument(document, integration.provider),
+      });
+    },
+  );
+
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/fiscal", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      await requireOrderInTenant(req.params.tenantId, req.params.id);
+      const documents = await store.listFiscalDocuments(
+        req.params.tenantId, req.params.id);
+      const provider = await fiscalProviderName(req.params.tenantId);
+      return {
+        documents: documents.map((d) => publicFiscalDocument(d, provider)),
+      };
+    },
+  );
+
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/fiscal-documents/:id", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Documento fiscal não encontrado");
+      const document = await store.getFiscalDocument(
+        req.params.tenantId, req.params.id);
+      if (!document) throw notFound("Documento fiscal não encontrado");
+      const provider = await fiscalProviderName(req.params.tenantId);
+      return { document: publicFiscalDocument(document, provider) };
+    },
+  );
+
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/fiscal-documents/:id/danfe", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Documento fiscal não encontrado");
+      const document = await store.getFiscalDocument(
+        req.params.tenantId, req.params.id);
+      if (!document) throw notFound("Documento fiscal não encontrado");
+      const tenant = await store.getTenant(req.params.tenantId);
+      const integration = await store.getIntegration(
+        req.params.tenantId, "fiscal");
+      const config = (integration?.config ?? {}) as FiscalConfigLike;
+      const danfeInput = {
+        tenantName: tenant?.name, cnpj: config.cnpj, type: document.type,
+        status: document.status, accessKey: document.accessKey,
+        protocol: document.protocol, reason: document.reason,
+        totalCents: document.totalCents, items: document.items,
+        issuedAt: document.issuedAt,
+        simulated: integration
+          ? isSimulatedProvider(integration.provider) : true,
+      };
+      return {
+        text: document.danfeText ?? buildDanfeText(danfeInput),
+        html: buildDanfeHtml(danfeInput),
+      };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/fiscal-documents/:id/cancel", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Documento fiscal não encontrado");
+      const body = cancelFiscalSchema.parse(req.body ?? {});
+      const document = await store.getFiscalDocument(
+        req.params.tenantId, req.params.id);
+      if (!document) throw notFound("Documento fiscal não encontrado");
+      if (document.status !== "authorized" &&
+          document.status !== "contingency")
+        throw conflict(
+          `Documento ${document.status} não pode ser cancelado`);
+      const integration = await store.getIntegration(
+        req.params.tenantId, "fiscal");
+      const config = (integration?.config ?? {}) as FiscalConfigLike;
+      const windowMinutes = config.cancelWindowMinutes ?? 30;
+      const issuedAt = document.issuedAt ?? document.createdAt;
+      if (windowMinutes === 0 ||
+          Date.now() - issuedAt.getTime() > windowMinutes * 60_000)
+        throw conflict(
+          `Prazo de cancelamento (${windowMinutes} min) expirado`);
+      const cancelled = await new SimulatedFiscalProvider().cancel({
+        accessKey: document.accessKey, reason: body.reason ?? undefined,
+      });
+      const updated = await store.updateFiscalDocument(
+        req.params.tenantId, req.params.id, {
+          status: "cancelled", cancelledAt: new Date(),
+          reason: body.reason ?? document.reason,
+        });
+      if (!updated) throw notFound("Documento fiscal não encontrado");
+      await store.audit(req.params.tenantId, user.id, "fiscal.cancel",
+        { orderId: document.orderId, documentId: document.id,
+          cancelProtocol: cancelled.protocol });
+      events.emit("fiscal.updated", req.params.tenantId,
+        { orderId: document.orderId, fiscalDocumentId: document.id });
+      return {
+        document: publicFiscalDocument(
+          updated, integration?.provider ?? null),
+      };
+    },
+  );
+
+  // ---- Impressão (ESC/POS; entrega é do agente local) ----
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/print", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = createPrintSchema.parse(req.body ?? {});
+      const view = await requireOrderInTenant(
+        req.params.tenantId, req.params.id);
+      const integration = await store.getIntegration(
+        req.params.tenantId, "printer");
+      const config = (integration?.enabled ? integration.config : {}) as {
+        stations?: Partial<Record<PrintJobKind, {
+          name?: string; address?: string; width?: PrintWidth;
+        }>>;
+      };
+      const station = config.stations?.[body.kind];
+      const width: PrintWidth = station?.width ?? 42;
+      const destination = station?.name && station?.address
+        ? `${station.name} (${station.address})`
+        : station?.name ?? station?.address ??
+          "Impressora simulada (sandbox)";
+      const tenant = await store.getTenant(req.params.tenantId);
+      const activeItems = view.items.filter((i) => i.status !== "cancelled");
+      const orderLike = {
+        id: view.order.id, tableLabel: view.tableLabel,
+        customerName: view.order.customerName, type: view.order.type,
+      };
+      let contentText: string;
+      let title: string;
+      if (body.kind === "bill") {
+        const closed = view.order.status === "closed";
+        const paidCents = view.payments
+          .filter((p) => p.reversedAt === null)
+          .reduce((sum, p) => sum + p.amountCents, 0);
+        contentText = formatBillText({
+          order: orderLike, items: activeItems,
+          subtotalCents: closed
+            ? view.order.subtotalCents : view.itemsSubtotalCents,
+          discountCents: view.order.discountCents,
+          serviceFeeCents: view.order.serviceFeeCents,
+          totalCents: closed
+            ? view.order.totalCents : view.itemsSubtotalCents,
+          paidCents, width, tenantName: tenant?.name,
+        });
+        title = tenant?.name ?? "Olho Certo";
+      } else {
+        contentText = formatStationTicketText({
+          kind: body.kind, order: orderLike,
+          items: activeItems.filter((i) => i.station === body.kind),
+          width, tenantName: tenant?.name,
+        });
+        title = tenant?.name ?? "Olho Certo";
+      }
+      const contentBase64 = buildEscPosReceipt({
+        title, lines: contentText.split("\n"), width,
+      }).toString("base64");
+      const job = await store.createPrintJob(req.params.tenantId, {
+        orderId: req.params.id, kind: body.kind, destination,
+        contentText, contentBase64,
+      });
+      if (!job) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id, "print.create",
+        { orderId: req.params.id, jobId: job.id, kind: body.kind,
+          destination });
+      events.emit("print.updated", req.params.tenantId,
+        { orderId: req.params.id, printJobId: job.id });
+      return reply.status(201).send({ job: publicPrintJob(job) });
+    },
+  );
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/print-jobs", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const query = listPrintJobsQuerySchema.parse(req.query);
+      const jobs = await store.listPrintJobs(
+        req.params.tenantId, { status: query.status });
+      return { jobs: jobs.map(publicPrintJob) };
+    },
+  );
+
+  app.patch<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/print-jobs/:id", async (req) => {
+      const { user } = await requireMembership(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Job de impressão não encontrado");
+      const body = patchPrintJobSchema.parse(req.body ?? {});
+      const job = await store.updatePrintJobStatus(
+        req.params.tenantId, req.params.id, body.status);
+      if (!job) throw notFound("Job de impressão não encontrado");
+      await store.audit(req.params.tenantId, user.id, "print.update",
+        { jobId: job.id, status: body.status });
+      events.emit("print.updated", req.params.tenantId,
+        { orderId: job.orderId ?? undefined, printJobId: job.id });
+      return { job: publicPrintJob(job) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/print-jobs/:id/reprint", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Job de impressão não encontrado");
+      const source = await store.getPrintJob(
+        req.params.tenantId, req.params.id);
+      if (!source) throw notFound("Job de impressão não encontrado");
+      const job = await store.createPrintJob(req.params.tenantId, {
+        orderId: source.orderId, kind: source.kind,
+        destination: source.destination, contentText: source.contentText,
+        contentBase64: source.contentBase64,
+      });
+      if (!job) throw notFound("Job de impressão não encontrado");
+      await store.audit(req.params.tenantId, user.id, "print.reprint",
+        { jobId: job.id, sourceJobId: source.id, kind: job.kind });
+      events.emit("print.updated", req.params.tenantId,
+        { orderId: job.orderId ?? undefined, printJobId: job.id });
+      return reply.status(201).send({ job: publicPrintJob(job) });
+    },
+  );
 
   return app;
 }

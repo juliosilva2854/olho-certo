@@ -8,11 +8,14 @@ import {
 import type {
   Area, AreaInput, AreaPatch, CashMovement, CashMovementKind, CashSession,
   CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
-  ItemStatus, KdsItemView, MemberView, Membership, Order, OrderDetailView,
-  OrderItem, OrderItemInput, OrderStatus, OrderType, OrderView, Payment,
-  PaymentMethod, Product, ProductFilters, ProductInput, ProductPatch,
-  RefreshTokenRecord, Role, Station, Store, TableFilters, TableInput,
-  TablePatch, TableStatus, Tenant, User,
+  FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
+  IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberView,
+  Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
+  OrderStatus, OrderType, OrderView, Payment, PaymentInput,
+  PaymentIntent, PaymentIntentInput, PaymentMethod, PrintJob,
+  PrintJobInput, PrintJobStatus, Product, ProductFilters, ProductInput,
+  ProductPatch, RefreshTokenRecord, Role, Station, Store, TableFilters,
+  TableInput, TablePatch, TableStatus, Tenant, TenantIntegration, User,
 } from "./store.js";
 
 const lower = (s: string) => s.toLowerCase();
@@ -41,6 +44,10 @@ export class MemoryStore implements Store {
   payments: Payment[] = [];
   cashSessions: CashSession[] = [];
   cashMovements: CashMovement[] = [];
+  integrations: TenantIntegration[] = [];
+  paymentIntents: PaymentIntent[] = [];
+  fiscalDocuments: FiscalDocument[] = [];
+  printJobs: PrintJob[] = [];
   auditLog: Array<Record<string, unknown>> = [];
 
   async ping() { return true; }
@@ -475,6 +482,7 @@ export class MemoryStore implements Store {
       productName: input.productName, unitPriceCents: input.unitPriceCents,
       quantity: input.quantity, note: input.note, station: input.station,
       status: delivered ? "delivered" : "pending", source: input.source,
+      ncm: input.ncm, cfop: input.cfop, csosn: input.csosn,
       createdAt: now, startedAt: null, readyAt: null,
       deliveredAt: delivered ? now : null, cancelledAt: null,
       updatedAt: now,
@@ -571,7 +579,7 @@ export class MemoryStore implements Store {
     serviceFeePercent: number; serviceFeeCents: number;
     subtotalCents: number; totalCents: number; splitCount: number;
     changeCents: number;
-    payments: Array<{ method: PaymentMethod; amountCents: number }>;
+    payments: PaymentInput[];
   }) {
     const order = this.findOrder(tenantId, orderId);
     if (!order) return null;
@@ -588,7 +596,10 @@ export class MemoryStore implements Store {
     for (const p of input.payments) {
       this.payments.push({
         id: randomUUID(), tenantId, orderId, method: p.method,
-        amountCents: p.amountCents, createdAt: now,
+        amountCents: p.amountCents, provider: p.provider ?? null,
+        externalId: p.externalId ?? null, nsu: p.nsu ?? null,
+        authCode: p.authCode ?? null, paymentIntentId: null,
+        reversedAt: null, createdAt: now,
       });
     }
     const session = this.cashSessions.find(
@@ -723,7 +734,8 @@ export class MemoryStore implements Store {
     };
     for (const order of closedOrders) {
       for (const p of this.payments.filter((x) =>
-        x.tenantId === tenantId && x.orderId === order.id))
+        x.tenantId === tenantId && x.orderId === order.id &&
+        x.reversedAt === null))
         salesByMethod[p.method] += p.amountCents;
       // Troco sai da gaveta: dinheiro líquido.
       salesByMethod.cash -= order.changeCents;
@@ -803,6 +815,243 @@ export class MemoryStore implements Store {
     };
   }
 
+
+  // ---- Pagamentos/fiscal/impressão (fase 4) ----
+
+  async listIntegrations(tenantId: string) {
+    return this.integrations
+      .filter((i) => i.tenantId === tenantId)
+      .sort((a, b) => a.type.localeCompare(b.type))
+      .map((i) => ({ ...i, config: { ...i.config } }));
+  }
+  async getIntegration(tenantId: string, type: IntegrationType) {
+    const found = this.integrations.find(
+      (i) => i.tenantId === tenantId && i.type === type);
+    return found ? { ...found, config: { ...found.config } } : null;
+  }
+  async upsertIntegration(tenantId: string, input: IntegrationInput) {
+    const existing = this.integrations.find(
+      (i) => i.tenantId === tenantId && i.type === input.type);
+    if (existing) {
+      Object.assign(existing, {
+        provider: input.provider, enabled: input.enabled,
+        config: { ...input.config }, secretRef: input.secretRef,
+        updatedAt: touch(existing.updatedAt),
+      });
+      return { ...existing, config: { ...existing.config } };
+    }
+    const now = new Date();
+    const integration: TenantIntegration = {
+      id: randomUUID(), tenantId, type: input.type,
+      provider: input.provider, enabled: input.enabled,
+      config: { ...input.config }, secretRef: input.secretRef,
+      createdAt: now, updatedAt: now,
+    };
+    this.integrations.push(integration);
+    return { ...integration, config: { ...integration.config } };
+  }
+
+  /** Pending vencida vira expired (aplicado em get/list/find/confirm). */
+  private expirePaymentIntentIfNeeded(intent: PaymentIntent): PaymentIntent {
+    if (intent.status === "pending" && intent.expiresAt &&
+        intent.expiresAt.getTime() <= Date.now()) {
+      intent.status = "expired";
+      intent.updatedAt = touch(intent.updatedAt);
+    }
+    return intent;
+  }
+  private findIntent(tenantId: string, id: string) {
+    const intent = this.paymentIntents.find(
+      (i) => i.tenantId === tenantId && i.id === id);
+    return intent ? this.expirePaymentIntentIfNeeded(intent) : null;
+  }
+
+  async createPaymentIntent(tenantId: string, input: PaymentIntentInput) {
+    if (!this.findOrder(tenantId, input.orderId)) return null;
+    if (input.externalId && this.paymentIntents.some((i) =>
+      i.provider === input.provider && i.externalId === input.externalId))
+      throw conflict("Já existe cobrança com este external_id no provedor");
+    const now = new Date();
+    const intent: PaymentIntent = {
+      id: randomUUID(), tenantId, orderId: input.orderId,
+      method: input.method, amountCents: input.amountCents,
+      status: "pending", provider: input.provider,
+      externalId: input.externalId, txid: input.txid,
+      payload: input.payload, expiresAt: input.expiresAt,
+      paidAt: null, refundedAt: null, nsu: null, authCode: null,
+      failureReason: null, createdAt: now, updatedAt: now,
+    };
+    this.paymentIntents.push(intent);
+    return { ...intent };
+  }
+  async getPaymentIntent(tenantId: string, id: string) {
+    const intent = this.findIntent(tenantId, id);
+    return intent ? { ...intent } : null;
+  }
+  async listPaymentIntents(tenantId: string, orderId: string) {
+    return this.paymentIntents
+      .filter((i) => i.tenantId === tenantId && i.orderId === orderId)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .map((i) => ({ ...this.expirePaymentIntentIfNeeded(i) }));
+  }
+  async findPaymentIntentByExternalId(provider: string, externalId: string) {
+    const intent = this.paymentIntents.find(
+      (i) => i.provider === provider && i.externalId === externalId);
+    return intent
+      ? { ...this.expirePaymentIntentIfNeeded(intent) } : null;
+  }
+  async cancelPaymentIntent(tenantId: string, id: string) {
+    const intent = this.findIntent(tenantId, id);
+    if (!intent) return null;
+    if (intent.status !== "pending")
+      throw conflict(
+        `Cobrança ${intent.status} não pode ser cancelada`);
+    intent.status = "cancelled";
+    intent.updatedAt = touch(intent.updatedAt);
+    return { ...intent };
+  }
+  async failPaymentIntent(tenantId: string, id: string, reason: string) {
+    const intent = this.findIntent(tenantId, id);
+    if (!intent) return null;
+    if (intent.status !== "pending")
+      throw conflict(`Cobrança ${intent.status} não pode falhar`);
+    intent.status = "failed";
+    intent.failureReason = reason;
+    intent.updatedAt = touch(intent.updatedAt);
+    return { ...intent };
+  }
+  async confirmPaymentIntent(
+    tenantId: string, intentId: string,
+    input: { nsu?: string | null; authCode?: string | null } = {},
+  ) {
+    const intent = this.findIntent(tenantId, intentId);
+    if (!intent) return null;
+    // Idempotente: webhook repetido não duplica o pagamento.
+    if (intent.status === "paid")
+      return { intent: { ...intent }, payment: null, alreadyPaid: true };
+    if (intent.status !== "pending")
+      throw conflict(
+        intent.status === "expired"
+          ? "Cobrança expirada; gere uma nova"
+          : `Cobrança ${intent.status} não pode ser confirmada`);
+    const now = new Date();
+    const payment: Payment = {
+      id: randomUUID(), tenantId, orderId: intent.orderId,
+      method: intent.method, amountCents: intent.amountCents,
+      provider: intent.provider, externalId: intent.externalId,
+      nsu: input.nsu ?? intent.nsu, authCode: input.authCode ?? intent.authCode,
+      paymentIntentId: intent.id, reversedAt: null, createdAt: now,
+    };
+    this.payments.push(payment);
+    intent.status = "paid";
+    intent.paidAt = now;
+    intent.nsu = payment.nsu;
+    intent.authCode = payment.authCode;
+    intent.updatedAt = touch(intent.updatedAt);
+    return { intent: { ...intent }, payment: { ...payment },
+             alreadyPaid: false };
+  }
+  async refundPaymentIntent(tenantId: string, intentId: string) {
+    const intent = this.findIntent(tenantId, intentId);
+    if (!intent) return null;
+    if (intent.status !== "paid")
+      throw conflict("Só cobrança paga pode ser estornada");
+    const order = this.findOrder(tenantId, intent.orderId);
+    if (!order || order.status !== "open")
+      throw conflict(
+        "Comanda já fechada; estorno após o fechamento não é suportado");
+    const now = new Date();
+    const payment = this.payments.find((x) =>
+      x.tenantId === tenantId && x.paymentIntentId === intent.id &&
+      x.reversedAt === null);
+    if (payment) payment.reversedAt = now;
+    intent.status = "cancelled";
+    intent.refundedAt = now;
+    intent.updatedAt = touch(intent.updatedAt);
+    return { ...intent };
+  }
+
+  async createFiscalDocument(
+    tenantId: string, input: FiscalDocumentInput,
+  ) {
+    if (!this.findOrder(tenantId, input.orderId)) return null;
+    const now = new Date();
+    const document: FiscalDocument = {
+      id: randomUUID(), tenantId, orderId: input.orderId,
+      type: input.type, status: input.status,
+      accessKey: input.accessKey, protocol: input.protocol,
+      xmlRef: input.xmlRef, reason: input.reason,
+      totalCents: input.totalCents,
+      items: input.items.map((i) => ({ ...i })),
+      danfeText: input.danfeText, issuedAt: input.issuedAt,
+      cancelledAt: null, createdAt: now, updatedAt: now,
+    };
+    this.fiscalDocuments.push(document);
+    return { ...document, items: document.items.map((i) => ({ ...i })) };
+  }
+  async getFiscalDocument(tenantId: string, id: string) {
+    const document = this.fiscalDocuments.find(
+      (d) => d.tenantId === tenantId && d.id === id);
+    return document
+      ? { ...document, items: document.items.map((i) => ({ ...i })) }
+      : null;
+  }
+  async listFiscalDocuments(tenantId: string, orderId: string) {
+    return this.fiscalDocuments
+      .filter((d) => d.tenantId === tenantId && d.orderId === orderId)
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
+      .map((d) => ({ ...d, items: d.items.map((i) => ({ ...i })) }));
+  }
+  async updateFiscalDocument(
+    tenantId: string, id: string, patch: FiscalDocumentPatch,
+  ) {
+    const document = this.fiscalDocuments.find(
+      (d) => d.tenantId === tenantId && d.id === id);
+    if (!document) return null;
+    Object.assign(document, cleanPatch(patch),
+      { updatedAt: touch(document.updatedAt) });
+    return { ...document, items: document.items.map((i) => ({ ...i })) };
+  }
+
+  async createPrintJob(tenantId: string, input: PrintJobInput) {
+    if (input.orderId && !this.findOrder(tenantId, input.orderId))
+      return null;
+    const now = new Date();
+    const job: PrintJob = {
+      id: randomUUID(), tenantId, orderId: input.orderId,
+      kind: input.kind, destination: input.destination,
+      status: "queued", contentText: input.contentText,
+      contentBase64: input.contentBase64, printedAt: null,
+      createdAt: now, updatedAt: now,
+    };
+    this.printJobs.push(job);
+    return { ...job };
+  }
+  async getPrintJob(tenantId: string, id: string) {
+    const job = this.printJobs.find(
+      (j) => j.tenantId === tenantId && j.id === id);
+    return job ? { ...job } : null;
+  }
+  async listPrintJobs(
+    tenantId: string, filters: { status?: PrintJobStatus },
+  ) {
+    return this.printJobs
+      .filter((j) => j.tenantId === tenantId &&
+        (filters.status === undefined || j.status === filters.status))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .map((j) => ({ ...j }));
+  }
+  async updatePrintJobStatus(
+    tenantId: string, id: string, status: PrintJobStatus,
+  ) {
+    const job = this.printJobs.find(
+      (j) => j.tenantId === tenantId && j.id === id);
+    if (!job) return null;
+    job.status = status;
+    if (status === "printed") job.printedAt = new Date();
+    job.updatedAt = touch(job.updatedAt);
+    return { ...job };
+  }
 
   async audit(
     tenantId: string | null, userId: string | null, action: string,

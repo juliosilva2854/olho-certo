@@ -21,6 +21,10 @@ export const TENANT_EVENT_TYPES = [
   "cash.updated",
   "alert.call_waiter",
   "alert.bill_requested",
+  // Fase 4: pagamento eletrônico, fiscal e impressão.
+  "payment.updated",
+  "fiscal.updated",
+  "print.updated",
 ] as const;
 
 export type TenantEventType = (typeof TENANT_EVENT_TYPES)[number];
@@ -35,6 +39,11 @@ interface UseTenantEventsOptions {
   onRefresh: () => void;
   /** Alerta imediato (alert.call_waiter / alert.bill_requested). */
   onAlert?: (event: TenantEvent) => void;
+  /**
+   * Todo evento de dados, na hora (sem debounce). O payload da fase 4 pode
+   * trazer paymentIntentId / fiscalDocumentId / printJobId / orderId.
+   */
+  onEvent?: (event: TenantEvent) => void;
 }
 
 const POLL_MS = 15_000;
@@ -136,6 +145,7 @@ export function useTenantEvents(
       if (type === "alert.call_waiter" || type === "alert.bill_requested") {
         optionsRef.current.onAlert?.(event);
       }
+      optionsRef.current.onEvent?.(event);
       scheduleRefresh();
     };
 

@@ -9,7 +9,8 @@
 export type EventType =
   | "order.updated" | "order.closed" | "order.cancelled"
   | "item.updated" | "table.updated" | "cash.updated"
-  | "alert.call_waiter" | "alert.bill_requested";
+  | "alert.call_waiter" | "alert.bill_requested"
+  | "payment.updated" | "fiscal.updated" | "print.updated";
 
 export interface TenantEvent {
   type: EventType;
@@ -17,8 +18,16 @@ export interface TenantEvent {
   orderId?: string;
   tableId?: string;
   itemId?: string;
+  paymentIntentId?: string;
+  fiscalDocumentId?: string;
+  printJobId?: string;
   at: string;
 }
+
+export type TenantEventIds = {
+  orderId?: string; tableId?: string; itemId?: string;
+  paymentIntentId?: string; fiscalDocumentId?: string; printJobId?: string;
+};
 
 type Listener = (event: TenantEvent) => void;
 
@@ -41,7 +50,7 @@ export class EventBus {
   emit(
     type: EventType,
     tenantId: string,
-    ids: { orderId?: string; tableId?: string; itemId?: string } = {},
+    ids: TenantEventIds = {},
   ): TenantEvent {
     const event: TenantEvent = {
       type, tenantId, ...ids, at: new Date().toISOString(),

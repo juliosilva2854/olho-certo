@@ -2294,3 +2294,348 @@ textarea {
     max-width: 100%;
   }
 }
+
+/* ---------- Fase 4: integrações, Pix/TEF, fiscal e impressão ---------- */
+
+.sandbox-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 0;
+}
+
+.integrations-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+
+.integration-card {
+  gap: 14px;
+}
+
+.card-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.badge-row {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.badge-sandbox {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px dashed var(--amber);
+}
+
+.integration-fields {
+  border: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.integration-fields:disabled {
+  opacity: 0.75;
+}
+
+.integration-actions {
+  align-items: center;
+}
+
+.form-row-3 {
+  grid-template-columns: repeat(3, 1fr);
+}
+
+.printer-station,
+.fiscal-fields {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+  min-width: 0;
+}
+
+.printer-station legend,
+.fiscal-fields legend {
+  font-weight: 800;
+  padding: 0 6px;
+}
+
+.fiscal-fields {
+  background: #fbfcfb;
+}
+
+/* Pagamento eletrônico no fechamento */
+.electronic-panel {
+  border: 1.5px dashed var(--amber);
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: #fffdf5;
+}
+
+.electronic-amount-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.electronic-amount-row .button {
+  margin-top: 26px;
+}
+
+.pix-panel {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: stretch;
+  background: var(--surface);
+}
+
+.pix-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.pix-qr-image {
+  width: 220px;
+}
+
+.pix-panel textarea {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  word-break: break-all;
+}
+
+.intent-history {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 0.9rem;
+}
+
+.intent-history li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--border);
+  padding-top: 8px;
+}
+
+.payment-history-main {
+  flex: 1;
+  min-width: 180px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.payment-history li {
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.payment-reversed {
+  opacity: 0.6;
+}
+
+.payment-reversed strong {
+  text-decoration: line-through;
+}
+
+.badge-intent-pending {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.badge-intent-paid {
+  background: var(--green-soft);
+  color: var(--green-dark);
+}
+
+.badge-intent-expired,
+.badge-intent-cancelled {
+  background: #e5e7eb;
+  color: #4b5563;
+}
+
+.badge-intent-failed {
+  background: var(--danger-soft);
+  color: #991b1b;
+}
+
+/* Após fechar: fiscal + impressão */
+.close-result {
+  max-width: 760px;
+  width: 100%;
+}
+
+.closed-extras {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  text-align: left;
+  width: 100%;
+}
+
+.closed-extras-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: stretch;
+}
+
+.fiscal-doc-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.fiscal-doc {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  background: var(--surface);
+}
+
+.fiscal-doc-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.fiscal-key {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  word-break: break-all;
+  color: var(--muted);
+}
+
+.badge-fiscal-authorized {
+  background: var(--green-soft);
+  color: var(--green-dark);
+}
+
+.badge-fiscal-pending,
+.badge-fiscal-contingency {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.badge-fiscal-rejected {
+  background: var(--danger-soft);
+  color: #991b1b;
+}
+
+.badge-fiscal-cancelled {
+  background: #e5e7eb;
+  color: #4b5563;
+}
+
+.badge-job-queued {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.badge-job-printed {
+  background: var(--green-soft);
+  color: var(--green-dark);
+}
+
+.badge-job-failed {
+  background: var(--danger-soft);
+  color: #991b1b;
+}
+
+.inline-input {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 7px 10px;
+  min-width: 160px;
+}
+
+.inline-input:focus {
+  outline: 2px solid var(--green);
+  outline-offset: 1px;
+  border-color: transparent;
+}
+
+/* DANFE / prévia de impressão */
+.modal-backdrop-nested {
+  z-index: 70;
+}
+
+.danfe-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mono-preview {
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+  background: #fbfcfb;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 18px;
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-x: auto;
+  max-height: 55dvh;
+  overflow-y: auto;
+}
+
+@media (max-width: 900px) {
+  .form-row-3 {
+    grid-template-columns: 1fr;
+  }
+
+  .electronic-amount-row .button {
+    margin-top: 0;
+  }
+
+  .mobile-nav-item {
+    flex: 1 0 auto;
+    min-width: 68px;
+    padding-left: 10px;
+    padding-right: 10px;
+    white-space: nowrap;
+  }
+}

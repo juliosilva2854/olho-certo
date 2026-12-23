@@ -75,7 +75,7 @@ export function setSessionExpiredHandler(handler: (() => void) | null): void {
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST" | "PATCH" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   body?: unknown;
   /** false para rotas públicas (login/cadastro/refresh/logout). */
   auth?: boolean;

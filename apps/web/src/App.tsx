@@ -7,6 +7,7 @@ import { AuthPage } from "./pages/AuthPage";
 import { CashPage } from "./pages/CashPage";
 import { CatalogPage } from "./pages/CatalogPage";
 import { HomePage } from "./pages/HomePage";
+import { IntegrationsPage } from "./pages/IntegrationsPage";
 import { KdsPage } from "./pages/KdsPage";
 import { PdvPage } from "./pages/PdvPage";
 import { SalonPage } from "./pages/SalonPage";
@@ -20,8 +21,11 @@ export type Page =
   | "catalog"
   | "salon"
   | "cash"
-  | "team";
+  | "team"
+  | "integrations";
 
+// A barra inferior do celular é rolável (ver styles.css), então o oitavo
+// item entra no mesmo padrão em vez de exigir um menu "mais".
 const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "home", label: "Início", icon: "⌂" },
   { page: "pdv", label: "PDV", icon: "▤" },
@@ -30,6 +34,7 @@ const NAV: { page: Page; label: string; icon: string }[] = [
   { page: "salon", label: "Salão", icon: "◎" },
   { page: "cash", label: "Caixa", icon: "▣" },
   { page: "team", label: "Equipe", icon: "☰" },
+  { page: "integrations", label: "Integrações", icon: "⇄" },
 ];
 
 export function App() {
@@ -123,6 +128,7 @@ export function App() {
           {page === "salon" && <SalonPage />}
           {page === "cash" && <CashPage />}
           {page === "team" && <TeamPage />}
+          {page === "integrations" && <IntegrationsPage />}
         </main>
 
         <nav className="mobile-nav" aria-label="Principal">

@@ -8,11 +8,14 @@ import {
 import type {
   Area, AreaInput, AreaPatch, CashMovement, CashMovementKind, CashSession,
   CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
-  ItemStatus, KdsItemView, MemberView, Membership, Order, OrderDetailView,
-  OrderItem, OrderItemInput, OrderStatus, OrderType, OrderView, Payment,
-  PaymentMethod, Product, ProductFilters, ProductInput, ProductPatch,
-  RefreshTokenRecord, Role, Station, Store, TableFilters, TableInput,
-  TablePatch, TableStatus, Tenant, User,
+  FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
+  IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberView,
+  Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
+  OrderStatus, OrderType, OrderView, Payment, PaymentInput,
+  PaymentIntent, PaymentIntentInput, PaymentMethod, PrintJob,
+  PrintJobInput, PrintJobStatus, Product, ProductFilters, ProductInput,
+  ProductPatch, RefreshTokenRecord, Role, Station, Store, TableFilters,
+  TableInput, TablePatch, TableStatus, Tenant, TenantIntegration, User,
 } from "./store.js";
 
 type Row = Record<string, any>;
@@ -36,6 +39,7 @@ const toRefresh = (r: Row): RefreshTokenRecord => ({
 const toCategory = (r: Row): Category => ({
   id: r.id, tenantId: r.tenant_id, name: r.name,
   sortOrder: r.sort_order, active: r.active,
+  ncm: r.ncm ?? null, cfop: r.cfop ?? null, csosn: r.csosn ?? null,
   productCount: r.product_count ?? 0,
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
@@ -43,6 +47,7 @@ const toProduct = (r: Row): Product => ({
   id: r.id, tenantId: r.tenant_id, categoryId: r.category_id,
   name: r.name, description: r.description, priceCents: r.price_cents,
   station: r.station, active: r.active,
+  ncm: r.ncm ?? null, cfop: r.cfop ?? null, csosn: r.csosn ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
 const toArea = (r: Row): Area => ({
@@ -77,13 +82,47 @@ const toOrderItem = (r: Row): OrderItem => ({
   productId: r.product_id, productName: r.product_name,
   unitPriceCents: r.unit_price_cents, quantity: r.quantity, note: r.note,
   station: r.station, status: r.status, source: r.source,
+  ncm: r.ncm ?? null, cfop: r.cfop ?? null, csosn: r.csosn ?? null,
   createdAt: r.created_at, startedAt: r.started_at, readyAt: r.ready_at,
   deliveredAt: r.delivered_at, cancelledAt: r.cancelled_at,
   updatedAt: r.updated_at,
 });
 const toPayment = (r: Row): Payment => ({
   id: r.id, tenantId: r.tenant_id, orderId: r.order_id, method: r.method,
-  amountCents: r.amount_cents, createdAt: r.created_at,
+  amountCents: r.amount_cents, provider: r.provider ?? null,
+  externalId: r.external_id ?? null, nsu: r.nsu ?? null,
+  authCode: r.auth_code ?? null,
+  paymentIntentId: r.payment_intent_id ?? null,
+  reversedAt: r.reversed_at ?? null, createdAt: r.created_at,
+});
+const toIntegration = (r: Row): TenantIntegration => ({
+  id: r.id, tenantId: r.tenant_id, type: r.type, provider: r.provider,
+  enabled: r.enabled, config: r.config ?? {}, secretRef: r.secret_ref,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toPaymentIntent = (r: Row): PaymentIntent => ({
+  id: r.id, tenantId: r.tenant_id, orderId: r.order_id, method: r.method,
+  amountCents: r.amount_cents, status: r.status, provider: r.provider,
+  externalId: r.external_id, txid: r.txid, payload: r.payload,
+  expiresAt: r.expires_at, paidAt: r.paid_at,
+  refundedAt: r.refunded_at, nsu: r.nsu, authCode: r.auth_code,
+  failureReason: r.failure_reason,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toFiscalDocument = (r: Row): FiscalDocument => ({
+  id: r.id, tenantId: r.tenant_id, orderId: r.order_id, type: r.type,
+  status: r.status, accessKey: r.access_key, protocol: r.protocol,
+  xmlRef: r.xml_ref, reason: r.reason, totalCents: r.total_cents,
+  items: r.items ?? [], danfeText: r.danfe_text,
+  issuedAt: r.issued_at, cancelledAt: r.cancelled_at,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toPrintJob = (r: Row): PrintJob => ({
+  id: r.id, tenantId: r.tenant_id, orderId: r.order_id, kind: r.kind,
+  destination: r.destination, status: r.status,
+  contentText: r.content_text, contentBase64: r.content_base64,
+  printedAt: r.printed_at, createdAt: r.created_at,
+  updatedAt: r.updated_at,
 });
 const toCashSession = (r: Row): CashSession => ({
   id: r.id, tenantId: r.tenant_id, status: r.status,
@@ -378,9 +417,11 @@ export class PgStore implements Store {
   async createCategory(tenantId: string, input: CategoryInput) {
     try {
       const { rows } = await this.pool.query(
-        `INSERT INTO categories (tenant_id, name, sort_order, active)
-         VALUES ($1,$2,$3,$4) RETURNING *`,
-        [tenantId, input.name, input.sortOrder, input.active],
+        `INSERT INTO categories
+           (tenant_id, name, sort_order, active, ncm, cfop, csosn)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [tenantId, input.name, input.sortOrder, input.active,
+         input.ncm, input.cfop, input.csosn],
       );
       return toCategory(rows[0]);
     } catch (err) {
@@ -391,7 +432,8 @@ export class PgStore implements Store {
   async updateCategory(tenantId: string, id: string, patch: CategoryPatch) {
     const upd = buildUpdate(
       patch as Record<string, unknown>,
-      { name: "name", sortOrder: "sort_order", active: "active" }, 3,
+      { name: "name", sortOrder: "sort_order", active: "active",
+        ncm: "ncm", cfop: "cfop", csosn: "csosn" }, 3,
     );
     if (!upd) return this.getCategory(tenantId, id);
     try {
@@ -456,10 +498,11 @@ export class PgStore implements Store {
       const { rows } = await this.pool.query(
         `INSERT INTO products
            (tenant_id, category_id, name, description, price_cents,
-            station, active)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+            station, active, ncm, cfop, csosn)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
         [tenantId, input.categoryId, input.name, input.description,
-         input.priceCents, input.station, input.active],
+         input.priceCents, input.station, input.active,
+         input.ncm, input.cfop, input.csosn],
       );
       return toProduct(rows[0]);
     } catch (err) {
@@ -472,7 +515,8 @@ export class PgStore implements Store {
       patch as Record<string, unknown>,
       { categoryId: "category_id", name: "name",
         description: "description", priceCents: "price_cents",
-        station: "station", active: "active" }, 3,
+        station: "station", active: "active",
+        ncm: "ncm", cfop: "cfop", csosn: "csosn" }, 3,
     );
     if (!upd) {
       const { rows } = await this.pool.query(
@@ -738,13 +782,15 @@ export class PgStore implements Store {
     const { rows } = await c.query(
       `INSERT INTO order_items
          (tenant_id, order_id, product_id, product_name, unit_price_cents,
-          quantity, note, station, status, source, delivered_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,
+          quantity, note, station, status, source, ncm, cfop, csosn,
+          delivered_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,
                CASE WHEN $9 = 'delivered' THEN now() END)
        RETURNING *`,
       [tenantId, orderId, input.productId, input.productName,
        input.unitPriceCents, input.quantity, input.note, input.station,
-       delivered ? "delivered" : "pending", input.source]);
+       delivered ? "delivered" : "pending", input.source,
+       input.ncm, input.cfop, input.csosn]);
     return toOrderItem(rows[0]);
   }
   private async openOrderOnTableTx(
@@ -899,7 +945,7 @@ export class PgStore implements Store {
     serviceFeePercent: number; serviceFeeCents: number;
     subtotalCents: number; totalCents: number; splitCount: number;
     changeCents: number;
-    payments: Array<{ method: PaymentMethod; amountCents: number }>;
+    payments: PaymentInput[];
   }) {
     return this.tx(async (c) => {
       const order = await this.lockOrder(c, tenantId, orderId);
@@ -916,9 +962,13 @@ export class PgStore implements Store {
           { itemIds: pending.rows.map((r: Row) => r.id) });
       for (const p of input.payments) {
         await c.query(
-          `INSERT INTO payments (tenant_id, order_id, method, amount_cents)
-           VALUES ($1,$2,$3,$4)`,
-          [tenantId, orderId, p.method, p.amountCents]);
+          `INSERT INTO payments
+             (tenant_id, order_id, method, amount_cents, provider,
+              external_id, nsu, auth_code)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+          [tenantId, orderId, p.method, p.amountCents,
+           p.provider ?? null, p.externalId ?? null,
+           p.nsu ?? null, p.authCode ?? null]);
       }
       const session = await c.query(
         `SELECT id FROM cash_sessions
@@ -1068,7 +1118,7 @@ export class PgStore implements Store {
        FROM payments p
        JOIN orders o ON o.tenant_id = p.tenant_id AND o.id = p.order_id
        WHERE p.tenant_id = $1 AND o.cash_session_id = $2
-         AND o.status = 'closed'
+         AND o.status = 'closed' AND p.reversed_at IS NULL
        GROUP BY p.method`, [tenantId, session.id]);
     const salesByMethod: Record<PaymentMethod, number> = {
       cash: 0, pix: 0, card: 0, other: 0,
@@ -1174,6 +1224,310 @@ export class PgStore implements Store {
     });
   }
 
+
+  // ---- Pagamentos/fiscal/impressão (fase 4) ----
+
+  async listIntegrations(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM tenant_integrations
+       WHERE tenant_id = $1 ORDER BY type`, [tenantId]);
+    return rows.map(toIntegration);
+  }
+  async getIntegration(tenantId: string, type: IntegrationType) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM tenant_integrations
+       WHERE tenant_id = $1 AND type = $2`, [tenantId, type]);
+    return rows[0] ? toIntegration(rows[0]) : null;
+  }
+  async upsertIntegration(tenantId: string, input: IntegrationInput) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO tenant_integrations
+         (tenant_id, type, provider, enabled, config, secret_ref)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (tenant_id, type) DO UPDATE SET
+         provider = EXCLUDED.provider, enabled = EXCLUDED.enabled,
+         config = EXCLUDED.config, secret_ref = EXCLUDED.secret_ref,
+         updated_at = now()
+       RETURNING *`,
+      [tenantId, input.type, input.provider, input.enabled,
+       JSON.stringify(input.config), input.secretRef]);
+    return toIntegration(rows[0]);
+  }
+
+  /**
+   * Pending vencida vira expired (get/list/find/confirm). Roda no
+   * executor dado (pool ou transação) e devolve as linhas já expiradas.
+   */
+  private async expirePaymentIntentIfNeeded(
+    q: pg.Pool | pg.PoolClient, where: string, values: unknown[],
+  ) {
+    await q.query(
+      `UPDATE payment_intents
+       SET status = 'expired', updated_at = now()
+       WHERE status = 'pending' AND expires_at IS NOT NULL
+         AND expires_at <= now() AND (${where})`, values);
+  }
+
+  async createPaymentIntent(tenantId: string, input: PaymentIntentInput) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO payment_intents
+           (tenant_id, order_id, method, amount_cents, provider,
+            external_id, txid, payload, expires_at)
+         SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9
+         WHERE EXISTS (SELECT 1 FROM orders
+                       WHERE tenant_id = $1 AND id = $2)
+         RETURNING *`,
+        [tenantId, input.orderId, input.method, input.amountCents,
+         input.provider, input.externalId, input.txid, input.payload,
+         input.expiresAt]);
+      return rows[0] ? toPaymentIntent(rows[0]) : null;
+    } catch (err) {
+      if ((err as { code?: string }).code === "23505")
+        throw conflict(
+          "Já existe cobrança com este external_id no provedor");
+      throw err;
+    }
+  }
+  async getPaymentIntent(tenantId: string, id: string) {
+    await this.expirePaymentIntentIfNeeded(
+      this.pool, "tenant_id = $1 AND id = $2", [tenantId, id]);
+    const { rows } = await this.pool.query(
+      `SELECT * FROM payment_intents
+       WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+    return rows[0] ? toPaymentIntent(rows[0]) : null;
+  }
+  async listPaymentIntents(tenantId: string, orderId: string) {
+    await this.expirePaymentIntentIfNeeded(
+      this.pool, "tenant_id = $1 AND order_id = $2", [tenantId, orderId]);
+    const { rows } = await this.pool.query(
+      `SELECT * FROM payment_intents
+       WHERE tenant_id = $1 AND order_id = $2
+       ORDER BY created_at, id`, [tenantId, orderId]);
+    return rows.map(toPaymentIntent);
+  }
+  async findPaymentIntentByExternalId(provider: string, externalId: string) {
+    await this.expirePaymentIntentIfNeeded(
+      this.pool, "provider = $1 AND external_id = $2",
+      [provider, externalId]);
+    const { rows } = await this.pool.query(
+      `SELECT * FROM payment_intents
+       WHERE provider = $1 AND external_id = $2`, [provider, externalId]);
+    return rows[0] ? toPaymentIntent(rows[0]) : null;
+  }
+  async cancelPaymentIntent(tenantId: string, id: string) {
+    // Expira fora da transação: o 409 abaixo não desfaz a expiração.
+    await this.expirePaymentIntentIfNeeded(
+      this.pool, "tenant_id = $1 AND id = $2", [tenantId, id]);
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `SELECT * FROM payment_intents
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, id]);
+      if (!rows[0]) return null;
+      if (rows[0].status !== "pending")
+        throw conflict(
+          `Cobrança ${rows[0].status} não pode ser cancelada`);
+      const updated = await c.query(
+        `UPDATE payment_intents
+         SET status = 'cancelled', updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING *`, [tenantId, id]);
+      return toPaymentIntent(updated.rows[0]);
+    });
+  }
+  async failPaymentIntent(tenantId: string, id: string, reason: string) {
+    await this.expirePaymentIntentIfNeeded(
+      this.pool, "tenant_id = $1 AND id = $2", [tenantId, id]);
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `SELECT * FROM payment_intents
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`, [tenantId, id]);
+      if (!rows[0]) return null;
+      if (rows[0].status !== "pending")
+        throw conflict(`Cobrança ${rows[0].status} não pode falhar`);
+      const updated = await c.query(
+        `UPDATE payment_intents
+         SET status = 'failed', failure_reason = $3, updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+        [tenantId, id, reason]);
+      return toPaymentIntent(updated.rows[0]);
+    });
+  }
+  async confirmPaymentIntent(
+    tenantId: string, intentId: string,
+    input: { nsu?: string | null; authCode?: string | null } = {},
+  ) {
+    // Expira fora da transação: o 409 de expirada não desfaz a expiração.
+    await this.expirePaymentIntentIfNeeded(
+      this.pool, "tenant_id = $1 AND id = $2", [tenantId, intentId]);
+    return this.tx(async (c) => {
+      // Trava a linha: webhook duplicado/simultâneo serializa aqui.
+      const { rows } = await c.query(
+        `SELECT * FROM payment_intents
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, intentId]);
+      if (!rows[0]) return null;
+      let intent = toPaymentIntent(rows[0]);
+      if (intent.status === "pending" && intent.expiresAt &&
+          intent.expiresAt.getTime() <= Date.now()) {
+        const expired = await c.query(
+          `UPDATE payment_intents
+           SET status = 'expired', updated_at = now()
+           WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+          [tenantId, intentId]);
+        intent = toPaymentIntent(expired.rows[0]);
+      }
+      // Idempotente: já pago não duplica o pagamento.
+      if (intent.status === "paid")
+        return { intent, payment: null, alreadyPaid: true };
+      if (intent.status !== "pending")
+        throw conflict(
+          intent.status === "expired"
+            ? "Cobrança expirada; gere uma nova"
+            : `Cobrança ${intent.status} não pode ser confirmada`);
+      const nsu = input.nsu ?? intent.nsu;
+      const authCode = input.authCode ?? intent.authCode;
+      const paymentRows = (await c.query(
+        `INSERT INTO payments
+           (tenant_id, order_id, method, amount_cents, provider,
+            external_id, nsu, auth_code, payment_intent_id)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+        [tenantId, intent.orderId, intent.method, intent.amountCents,
+         intent.provider, intent.externalId, nsu, authCode, intent.id],
+      )).rows;
+      const updated = await c.query(
+        `UPDATE payment_intents
+         SET status = 'paid', paid_at = now(), nsu = $3, auth_code = $4,
+             updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+        [tenantId, intentId, nsu, authCode]);
+      return {
+        intent: toPaymentIntent(updated.rows[0]),
+        payment: toPayment(paymentRows[0]),
+        alreadyPaid: false,
+      };
+    });
+  }
+  async refundPaymentIntent(tenantId: string, intentId: string) {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `SELECT * FROM payment_intents
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, intentId]);
+      if (!rows[0]) return null;
+      const intent = toPaymentIntent(rows[0]);
+      if (intent.status !== "paid")
+        throw conflict("Só cobrança paga pode ser estornada");
+      const order = await this.lockOrder(c, tenantId, intent.orderId);
+      if (!order || order.status !== "open")
+        throw conflict(
+          "Comanda já fechada; estorno após o fechamento não é suportado");
+      await c.query(
+        `UPDATE payments SET reversed_at = now()
+         WHERE tenant_id = $1 AND payment_intent_id = $2
+           AND reversed_at IS NULL`, [tenantId, intentId]);
+      const updated = await c.query(
+        `UPDATE payment_intents
+         SET status = 'cancelled', refunded_at = now(), updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+        [tenantId, intentId]);
+      return toPaymentIntent(updated.rows[0]);
+    });
+  }
+
+  async createFiscalDocument(
+    tenantId: string, input: FiscalDocumentInput,
+  ) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO fiscal_documents
+         (tenant_id, order_id, type, status, access_key, protocol,
+          xml_ref, reason, total_cents, items, danfe_text, issued_at)
+       SELECT $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12
+       WHERE EXISTS (SELECT 1 FROM orders
+                     WHERE tenant_id = $1 AND id = $2)
+       RETURNING *`,
+      [tenantId, input.orderId, input.type, input.status,
+       input.accessKey, input.protocol, input.xmlRef, input.reason,
+       input.totalCents, JSON.stringify(input.items), input.danfeText,
+       input.issuedAt]);
+    return rows[0] ? toFiscalDocument(rows[0]) : null;
+  }
+  async getFiscalDocument(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM fiscal_documents
+       WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+    return rows[0] ? toFiscalDocument(rows[0]) : null;
+  }
+  async listFiscalDocuments(tenantId: string, orderId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM fiscal_documents
+       WHERE tenant_id = $1 AND order_id = $2
+       ORDER BY created_at, id`, [tenantId, orderId]);
+    return rows.map(toFiscalDocument);
+  }
+  async updateFiscalDocument(
+    tenantId: string, id: string, patch: FiscalDocumentPatch,
+  ) {
+    const upd = buildUpdate(
+      patch as Record<string, unknown>,
+      { status: "status", accessKey: "access_key", protocol: "protocol",
+        xmlRef: "xml_ref", reason: "reason", danfeText: "danfe_text",
+        issuedAt: "issued_at", cancelledAt: "cancelled_at" }, 3,
+    );
+    if (!upd) return this.getFiscalDocument(tenantId, id);
+    const { rows } = await this.pool.query(
+      `UPDATE fiscal_documents SET ${upd.set}, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+      [tenantId, id, ...upd.values]);
+    return rows[0] ? toFiscalDocument(rows[0]) : null;
+  }
+
+  async createPrintJob(tenantId: string, input: PrintJobInput) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO print_jobs
+         (tenant_id, order_id, kind, destination, content_text,
+          content_base64)
+       SELECT $1,$2,$3,$4,$5,$6
+       WHERE $2::uuid IS NULL OR EXISTS (
+         SELECT 1 FROM orders WHERE tenant_id = $1 AND id = $2)
+       RETURNING *`,
+      [tenantId, input.orderId, input.kind, input.destination,
+       input.contentText, input.contentBase64]);
+    return rows[0] ? toPrintJob(rows[0]) : null;
+  }
+  async getPrintJob(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM print_jobs WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, id]);
+    return rows[0] ? toPrintJob(rows[0]) : null;
+  }
+  async listPrintJobs(
+    tenantId: string, filters: { status?: PrintJobStatus },
+  ) {
+    const values: unknown[] = [tenantId];
+    let statusClause = "";
+    if (filters.status !== undefined) {
+      values.push(filters.status);
+      statusClause = `AND status = $${values.length}`;
+    }
+    const { rows } = await this.pool.query(
+      `SELECT * FROM print_jobs
+       WHERE tenant_id = $1 ${statusClause}
+       ORDER BY created_at DESC, id DESC`, values);
+    return rows.map(toPrintJob);
+  }
+  async updatePrintJobStatus(
+    tenantId: string, id: string, status: PrintJobStatus,
+  ) {
+    const { rows } = await this.pool.query(
+      `UPDATE print_jobs
+       SET status = $3,
+           printed_at = CASE WHEN $3 = 'printed'
+                             THEN now() ELSE printed_at END,
+           updated_at = now()
+       WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+      [tenantId, id, status]);
+    return rows[0] ? toPrintJob(rows[0]) : null;
+  }
 
   async audit(
     tenantId: string | null, userId: string | null, action: string,
