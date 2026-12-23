@@ -37,7 +37,7 @@ import {
   PAYMENT_METHOD_LABELS,
   ROLE_LABELS,
   STATION_LABELS,
-  TENANT_PLAN_LABELS,
+  planLabel,
   canViewDashboard,
   canWrite,
   type DashboardData,
@@ -71,7 +71,7 @@ export function HomePage({ onNavigate }: { onNavigate: (page: Page) => void }) {
             <>
               {" "}
               <span className="badge badge-plan">
-                Plano {TENANT_PLAN_LABELS[activeTenant.plan]}
+                Plano {planLabel(activeTenant.plan)}
                 {activeTenant.plan === "trial" && activeTenant.trialEndsAt
                   ? ` até ${formatDate(activeTenant.trialEndsAt)}`
                   : ""}

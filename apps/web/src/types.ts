@@ -6,7 +6,8 @@ export type Role = "owner" | "manager" | "cashier" | "waiter" | "kitchen";
 export type PlatformRole = "none" | "admin";
 
 export type TenantStatus = "active" | "suspended";
-export type TenantPlan = "trial" | "basico" | "pro";
+/** Slug do plano (0010): trial/basico/pro são o seed; admin cria outros. */
+export type TenantPlan = string;
 
 export interface User {
   id: string;
@@ -32,11 +33,15 @@ export const TENANT_STATUS_LABELS: Record<TenantStatus, string> = {
   suspended: "Suspenso",
 };
 
-export const TENANT_PLAN_LABELS: Record<TenantPlan, string> = {
+export const TENANT_PLAN_LABELS: Record<string, string> = {
   trial: "Trial",
   basico: "Básico",
   pro: "Pro",
 };
+/** Rótulo do plano: nome cadastrado > seed conhecido > slug. */
+export function planLabel(slug: string, name?: string | null): string {
+  return name ?? TENANT_PLAN_LABELS[slug] ?? slug;
+}
 
 export interface Member {
   user: User;
@@ -600,7 +605,7 @@ export interface AdminOverview {
     total: number;
     active: number;
     suspended: number;
-    byPlan: Record<TenantPlan, number>;
+    byPlan: Record<string, number>;
   };
   users: { total: number };
   orders: { today: number; last30d: number };
@@ -617,12 +622,150 @@ export interface AdminTenant {
   owner: { id: string; name: string; email: string } | null;
   membersCount: number;
   tablesCount: number;
+  camerasCount: number;
+  planName: string | null;
+  subscriptionStatus: SubscriptionStatus | null;
   lastActivityAt: string | null;
   sales30dCents: number;
 }
 
 export interface AdminTenantDetail extends AdminTenant {
   members: { userId: string; name: string; email: string; role: Role }[];
+  salesTotalCents: number;
+  subscription: PlatformSubscription | null;
+  planDetail: PlatformPlan | null;
+  invoices: PlatformInvoice[];
+  usage: TenantUsage;
+  notes: TenantNote[];
+}
+
+// ---- Painel do vendedor (0010): planos/assinaturas/faturas ----
+
+export type SubscriptionStatus =
+  | "trial" | "ativa" | "inadimplente" | "cancelada" | "suspensa";
+export const SUBSCRIPTION_STATUS_LABELS: Record<SubscriptionStatus, string> = {
+  trial: "Trial",
+  ativa: "Ativa",
+  inadimplente: "Inadimplente",
+  cancelada: "Cancelada",
+  suspensa: "Suspensa",
+};
+export type BillingMethod = "pix" | "cartao" | "boleto";
+export const BILLING_METHOD_LABELS: Record<BillingMethod, string> = {
+  pix: "Pix",
+  cartao: "Cartão",
+  boleto: "Boleto",
+};
+export type InvoiceStatus = "aberta" | "paga" | "vencida" | "cancelada";
+export const INVOICE_STATUS_LABELS: Record<InvoiceStatus, string> = {
+  aberta: "Aberta",
+  paga: "Paga",
+  vencida: "Vencida",
+  cancelada: "Cancelada",
+};
+export type PlanFeature =
+  | "delivery" | "cameras" | "estoque" | "financeiro" | "qr";
+export const PLAN_FEATURE_LABELS: Record<PlanFeature, string> = {
+  delivery: "Delivery",
+  cameras: "Câmeras e alertas",
+  estoque: "Estoque/CMV",
+  financeiro: "Financeiro",
+  qr: "Cardápio QR",
+};
+export interface PlanLimits {
+  tables: number | null;
+  users: number | null;
+  tenantsPerOwner: number | null;
+  cameras: number | null;
+}
+export interface PlatformPlan {
+  id: string;
+  name: string;
+  slug: string;
+  priceCents: number;
+  limits: PlanLimits;
+  features: Record<PlanFeature, boolean>;
+  graceDays: number;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface PlatformSubscription {
+  id: string;
+  tenantId: string;
+  planId: string;
+  status: SubscriptionStatus;
+  billingCycle: string;
+  paymentMethod: BillingMethod | null;
+  trialEndsAt: string | null;
+  nextBillingAt: string | null;
+  currentPeriodStart: string | null;
+  currentPeriodEnd: string | null;
+  graceDays: number;
+  startedAt: string;
+  cancelledAt: string | null;
+}
+export interface PlatformInvoice {
+  id: string;
+  tenantId: string;
+  subscriptionId: string;
+  amountCents: number;
+  status: InvoiceStatus;
+  method: BillingMethod;
+  provider: string;
+  externalId: string | null;
+  description: string;
+  paymentInstructions: string | null;
+  simulated: boolean;
+  dueAt: string;
+  paidAt: string | null;
+  createdAt: string;
+}
+export interface TenantUsage {
+  tables: number;
+  users: number;
+  cameras: number;
+  ownerTenants: number;
+  limits: PlanLimits | null;
+}
+export interface TenantNote {
+  id: string;
+  tenantId: string;
+  authorId: string | null;
+  authorName: string | null;
+  body: string;
+  createdAt: string;
+}
+export interface PlatformAuditEntry {
+  id: string;
+  actorId: string | null;
+  actorName: string | null;
+  actorEmail: string | null;
+  action: string;
+  tenantId: string | null;
+  tenantName: string | null;
+  details: Record<string, unknown>;
+  createdAt: string;
+}
+export interface PlatformOverview {
+  mrrCents: number;
+  revenueMonthCents: number;
+  revenueMonthInvoices: number;
+  openInvoicesCents: number;
+  overdueInvoicesCents: number;
+  subscriptionsByStatus: Record<string, number>;
+  trialsEnding7d: Array<{
+    tenantId: string; tenantName: string; trialEndsAt: string;
+  }>;
+  overdue: Array<{
+    tenantId: string; tenantName: string; planSlug: string;
+    status: string; overdueCents: number; oldestDueAt: string | null;
+  }>;
+  churn30d: { cancelled: number; ratePct: number | null };
+  growth: Array<{ month: string; newTenants: number; totalTenants: number }>;
+  tenantsTotal: number;
+  tenantsSuspended: number;
+  simulated: boolean;
 }
 
 export interface AdminTenantPage {

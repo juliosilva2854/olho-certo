@@ -25,10 +25,13 @@ const app = buildApp(store, {
   corsOrigins: config.corsOrigins,
   pixWebhookSecret: config.pixWebhookSecret,
   deliveryWebhookSecret: config.deliveryWebhookSecret,
+  billingWebhookSecret: config.billingWebhookSecret,
+  billingScanSeconds: config.billingScanSeconds,
   platformAdminEmails: config.platformAdminEmails,
   appBaseUrl: config.appBaseUrl,
   nodeEnv: config.nodeEnv,
   alertScanSeconds: config.alertScanSeconds,
+  logger: true,
 });
 await app.listen({ port: config.port, host: config.host });
 console.log(`Olho Certo API ouvindo em http://${config.host}:${config.port}`);

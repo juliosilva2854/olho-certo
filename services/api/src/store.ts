@@ -7,7 +7,12 @@ export const ROLES: Role[] = ["owner", "manager", "cashier", "waiter", "kitchen"
 export type PlatformRole = "none" | "admin";
 export type TenantStatus = "active" | "suspended";
 export const TENANT_STATUSES: TenantStatus[] = ["active", "suspended"];
-export type TenantPlan = "trial" | "basico" | "pro";
+/**
+ * Slug do plano (migration 0010): trial/basico/pro são o seed, mas o
+ * admin pode criar outros planos no painel — por isso é string, não
+ * enum fechado. tenants.plan é o espelho denormalizado da assinatura.
+ */
+export type TenantPlan = string;
 export const TENANT_PLANS: TenantPlan[] = ["trial", "basico", "pro"];
 
 export interface User {
@@ -591,7 +596,7 @@ export interface DashboardResult {
 export interface AdminOverview {
   tenants: {
     total: number; active: number; suspended: number;
-    byPlan: Record<TenantPlan, number>;
+    byPlan: Record<string, number>;
   };
   users: { total: number };
   orders: { today: number; last30d: number };
@@ -609,6 +614,10 @@ export interface AdminTenantSummary {
   owner: { id: string; name: string; email: string } | null;
   membersCount: number;
   tablesCount: number;
+  camerasCount: number;
+  /** Nome do plano da assinatura (null sem assinatura). */
+  planName: string | null;
+  subscriptionStatus: SubscriptionStatus | null;
   /** Última atividade (comanda/auditoria do tenant); ISO. */
   lastActivityAt: string;
   sales30dCents: number;
@@ -617,20 +626,236 @@ export interface AdminTenantDetail extends AdminTenantSummary {
   members: Array<{
     userId: string; name: string; email: string; role: Role;
   }>;
+  /** Vendas de todo o histórico (comandas fechadas), centavos. */
+  salesTotalCents: number;
 }
 export interface AdminTenantFilters {
   search?: string;
   status?: TenantStatus;
-  plan?: TenantPlan;
+  plan?: string;
+  subscriptionStatus?: SubscriptionStatus;
   page: number;
   pageSize: number;
 }
 export interface AdminTenantPatch {
   status?: TenantStatus;
-  plan?: TenantPlan;
+  plan?: string;
   /** null limpa; undefined não mexe. */
   trialEndsAt?: Date | null;
 }
+
+// ---- Painel do vendedor: planos/assinaturas/faturas (migration 0010) ----
+
+export type SubscriptionStatus =
+  | "trial" | "ativa" | "inadimplente" | "cancelada" | "suspensa";
+export const SUBSCRIPTION_STATUSES: SubscriptionStatus[] = [
+  "trial", "ativa", "inadimplente", "cancelada", "suspensa",
+];
+export type BillingMethod = "pix" | "cartao" | "boleto";
+export const BILLING_METHODS: BillingMethod[] = ["pix", "cartao", "boleto"];
+export type InvoiceStatus = "aberta" | "paga" | "vencida" | "cancelada";
+export const INVOICE_STATUSES: InvoiceStatus[] = [
+  "aberta", "paga", "vencida", "cancelada",
+];
+export type PlanFeature =
+  | "delivery" | "cameras" | "estoque" | "financeiro" | "qr";
+export const PLAN_FEATURES: PlanFeature[] = [
+  "delivery", "cameras", "estoque", "financeiro", "qr",
+];
+export const PLAN_FEATURE_LABELS: Record<PlanFeature, string> = {
+  delivery: "Delivery",
+  cameras: "Câmeras e alertas",
+  estoque: "Estoque/CMV",
+  financeiro: "Financeiro",
+  qr: "Cardápio QR",
+};
+
+/** Limites do plano: null = ilimitado, 0 = nenhum. */
+export interface PlanLimits {
+  tables: number | null;
+  users: number | null;
+  tenantsPerOwner: number | null;
+  cameras: number | null;
+}
+export type PlanFeatures = Record<PlanFeature, boolean>;
+
+export interface Plan {
+  id: string;
+  name: string;
+  slug: string;
+  /** Preço mensal em centavos. */
+  priceCents: number;
+  limits: PlanLimits;
+  features: PlanFeatures;
+  /** Dias de graça após vencimento antes de suspender. */
+  graceDays: number;
+  active: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface PlanInput {
+  name: string;
+  slug: string;
+  priceCents: number;
+  limits: PlanLimits;
+  features: PlanFeatures;
+  graceDays: number;
+  active: boolean;
+}
+export type PlanPatch = Partial<PlanInput>;
+
+/**
+ * Planos seed (migration 0010; MemoryStore nasce com os mesmos).
+ * Trial libera todos os recursos p/ avaliação; preços iniciais
+ * editáveis no painel.
+ */
+export const SEED_PLANS: PlanInput[] = [
+  {
+    name: "Trial", slug: "trial", priceCents: 0,
+    limits: { tables: 50, users: 20, tenantsPerOwner: 3, cameras: 4 },
+    features: {
+      delivery: true, cameras: true, estoque: true,
+      financeiro: true, qr: true,
+    },
+    graceDays: 7, active: true,
+  },
+  {
+    name: "Básico", slug: "basico", priceCents: 9990,
+    limits: { tables: 20, users: 8, tenantsPerOwner: 1, cameras: 0 },
+    features: {
+      delivery: false, cameras: false, estoque: true,
+      financeiro: true, qr: true,
+    },
+    graceDays: 7, active: true,
+  },
+  {
+    name: "Pro", slug: "pro", priceCents: 19990,
+    limits: {
+      tables: null, users: null, tenantsPerOwner: null, cameras: null,
+    },
+    features: {
+      delivery: true, cameras: true, estoque: true,
+      financeiro: true, qr: true,
+    },
+    graceDays: 7, active: true,
+  },
+];
+/** Duração padrão do trial de tenant novo, em dias. */
+export const TRIAL_DAYS = 14;
+
+export interface Subscription {
+  id: string;
+  tenantId: string;
+  planId: string;
+  status: SubscriptionStatus;
+  billingCycle: "mensal";
+  paymentMethod: BillingMethod | null;
+  trialEndsAt: Date | null;
+  nextBillingAt: Date | null;
+  currentPeriodStart: Date | null;
+  currentPeriodEnd: Date | null;
+  graceDays: number;
+  startedAt: Date;
+  cancelledAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface SubscriptionInput {
+  tenantId: string;
+  planId: string;
+  status: SubscriptionStatus;
+  paymentMethod?: BillingMethod | null;
+  trialEndsAt?: Date | null;
+  nextBillingAt?: Date | null;
+  currentPeriodStart?: Date | null;
+  currentPeriodEnd?: Date | null;
+  graceDays: number;
+  startedAt?: Date;
+  cancelledAt?: Date | null;
+}
+export type SubscriptionPatch = Partial<
+  Omit<SubscriptionInput, "tenantId">
+>;
+/** Assinatura corrente + plano resolvido (o par que a régua usa). */
+export interface SubscriptionWithPlan {
+  subscription: Subscription;
+  plan: Plan;
+}
+
+export interface SubscriptionInvoice {
+  id: string;
+  tenantId: string;
+  subscriptionId: string;
+  amountCents: number;
+  status: InvoiceStatus;
+  method: BillingMethod;
+  /** 'simulated' nesta fase; gateway real entra com o próprio nome. */
+  provider: string;
+  externalId: string | null;
+  description: string;
+  /** Instruções do adaptador (marcadas como simuladas no conteúdo). */
+  paymentInstructions: string | null;
+  dueAt: Date;
+  paidAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface InvoiceInput {
+  tenantId: string;
+  subscriptionId: string;
+  amountCents: number;
+  status?: InvoiceStatus;
+  method: BillingMethod;
+  provider: string;
+  externalId: string | null;
+  description: string;
+  paymentInstructions: string | null;
+  dueAt: Date;
+  paidAt?: Date | null;
+}
+export type InvoicePatch = Partial<
+  Pick<SubscriptionInvoice,
+    "status" | "method" | "paidAt" | "dueAt" | "description">
+>;
+
+export interface PlatformAuditEntry {
+  id: string;
+  actorId: string | null;
+  actorName: string | null;
+  actorEmail: string | null;
+  action: string;
+  tenantId: string | null;
+  tenantName: string | null;
+  details: Record<string, unknown>;
+  createdAt: Date;
+}
+export interface PlatformAuditFilters {
+  tenantId?: string;
+  action?: string;
+  page: number;
+  pageSize: number;
+}
+
+export interface TenantNote {
+  id: string;
+  tenantId: string;
+  authorId: string | null;
+  authorName: string | null;
+  body: string;
+  createdAt: Date;
+}
+
+/** Uso atual do tenant p/ comparar com os limites do plano. */
+export interface TenantUsage {
+  tables: number;
+  users: number;
+  cameras: number;
+  /** Estabelecimentos do dono (primeiro owner) deste tenant. */
+  ownerTenants: number;
+}
+
+export const DUPLICATE_PLAN_MSG =
+  "Já existe um plano com este slug";
 
 // ---- Customização do tenant e preferências do usuário (migration 0007) ----
 
@@ -1223,6 +1448,18 @@ export const CATEGORY_HAS_PRODUCTS_MSG =
   "produtos antes de excluí-la";
 export const AREA_HAS_TABLES_MSG =
   "Área possui mesas; mova/exclua as mesas antes de excluir a área";
+export const TABLE_HAS_ORDERS_MSG =
+  "Mesa possui comandas no histórico; desative a mesa em vez de " +
+  "excluí-la";
+
+/**
+ * Teto das colunas integer de centavos do Postgres. Valores acima
+ * disso viram 400 amigável nos dois stores (na memória também, para
+ * o comportamento não divergir do PgStore).
+ */
+export const MAX_CENTS = 2_147_483_647;
+/** Teto do numeric(14,3) de quantidades de estoque. */
+export const MAX_STOCK_QUANTITY = 99_999_999_999;
 
 /**
  * Camada de persistência. Produção: PgStore (DATABASE_URL).
@@ -1814,6 +2051,78 @@ export interface Store {
   listClosedOrderSales(
     tenantId: string, from: Date, to: Date,
   ): Promise<ClosedOrderSale[]>;
+
+  // Painel do vendedor (migration 0010). Planos/assinaturas/faturas
+  // são da plataforma (não tenant-scoped p/ leitura do admin); a
+  // régua e os limites moram em src/billing.ts sobre estes primitivos.
+  listPlans(): Promise<Plan[]>;
+  getPlanById(id: string): Promise<Plan | null>;
+  getPlanBySlug(slug: string): Promise<Plan | null>;
+  /** 409 em slug duplicado. */
+  createPlan(input: PlanInput): Promise<Plan>;
+  /** null = plano inexistente; 409 em slug duplicado. */
+  updatePlan(id: string, patch: PlanPatch): Promise<Plan | null>;
+
+  /** Assinatura corrente (não cancelada) ou a última cancelada. */
+  getCurrentSubscription(
+    tenantId: string,
+  ): Promise<SubscriptionWithPlan | null>;
+  /**
+   * Garante assinatura p/ tenant legado sem linha (espelha
+   * tenants.plan/trial_ends_at, igual ao backfill da 0010).
+   * null = tenant inexistente.
+   */
+  ensureTenantSubscription(
+    tenantId: string, now: Date,
+  ): Promise<SubscriptionWithPlan | null>;
+  createSubscription(input: SubscriptionInput): Promise<Subscription>;
+  updateSubscription(
+    id: string, patch: SubscriptionPatch,
+  ): Promise<Subscription | null>;
+  /** Todas as assinaturas (correntes e canceladas) + plano + tenant. */
+  listAllSubscriptions(): Promise<Array<
+    SubscriptionWithPlan & { tenant: Tenant }
+  >>;
+  listAllTenants(): Promise<Tenant[]>;
+
+  createInvoice(input: InvoiceInput): Promise<SubscriptionInvoice>;
+  getInvoice(id: string): Promise<SubscriptionInvoice | null>;
+  /** Sem tenantId: todas (métricas da plataforma). */
+  listInvoices(tenantId?: string): Promise<SubscriptionInvoice[]>;
+  updateInvoice(
+    id: string, patch: InvoicePatch,
+  ): Promise<SubscriptionInvoice | null>;
+  findInvoiceByExternalId(
+    provider: string, externalId: string,
+  ): Promise<SubscriptionInvoice | null>;
+  /** true = evento novo (processar); false = repetido (idempotência). */
+  recordBillingWebhookEvent(
+    provider: string, eventId: string, externalId: string | null,
+  ): Promise<boolean>;
+
+  addPlatformAudit(
+    actorId: string | null, action: string, tenantId: string | null,
+    details?: Record<string, unknown>,
+  ): Promise<void>;
+  listPlatformAudit(
+    filters: PlatformAuditFilters,
+  ): Promise<{ items: PlatformAuditEntry[]; total: number }>;
+
+  addTenantNote(
+    tenantId: string, authorId: string, body: string,
+  ): Promise<TenantNote>;
+  listTenantNotes(tenantId: string): Promise<TenantNote[]>;
+  deleteTenantNote(tenantId: string, noteId: string): Promise<boolean>;
+
+  tenantUsage(tenantId: string): Promise<TenantUsage>;
+  /** Estabelecimentos em que o usuário é owner. */
+  countOwnedTenants(userId: string): Promise<number>;
+  /**
+   * Maior limite de estabelecimentos/dono entre os planos dos
+   * tenants que o usuário possui (null = ilimitado em algum deles;
+   * sem tenant próprio, vale o limite do trial).
+   */
+  maxTenantsPerOwnerForUser(userId: string): Promise<number | null>;
 
   /** Ids de todos os tenants (varredura periódica de alertas). */
   listTenantIds(): Promise<string[]>;

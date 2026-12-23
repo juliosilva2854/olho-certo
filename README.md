@@ -6,7 +6,13 @@ Takeat, Sischef, Colibri/TOTVS) e com um diferencial: **visão computacional no
 salão** para detectar mesa vaga, cliente esperando, mesa pedindo atenção e
 outros eventos, cruzando câmera + estado do pedido no PDV.
 
-> Status: **Fase 6 — delivery, estoque/CMV e financeiro** implementada
+> Status: **Painel Plataforma (vendedor)** implementado sobre a
+> **Fase 6 — delivery, estoque/CMV e financeiro** (planos com
+> limites/recursos aplicados, assinaturas, cobrança **simulada** com
+> régua trial→inadimplente→graça→suspensão→reativação, MRR/churn,
+> ficha do cliente com notas, auditoria da plataforma e "ver como"
+> somente-leitura; migration 0010; ver
+> `docs/plataforma-vendedor.md`), sobre a fase 6
 > em 23/12/2026 (canais iFood/99Food/WhatsApp simulados via webhook
 > HMAC + simulador, delivery próprio funcional pelo link público com
 > taxa por bairro e acompanhamento, entregadores/clientes, estoque com
@@ -27,13 +33,14 @@ outros eventos, cruzando câmera + estado do pedido no PDV.
 > (sandbox)**: nenhum provedor real conectado, nenhuma nota com valor
 > fiscal). Dashboard interativo do estabelecimento, admin do SaaS
 > (planos/status, suspender/reativar), convite de membro por link e
-> recuperação de senha. 62 testes de API + 27 do camera-edge passando.
+> recuperação de senha. 86 testes de API + 27 do camera-edge passando.
 Nome de trabalho:
 > **Olho Certo** ("Seu salão, no olho certo."). Arquitetura e roadmap:
 > [`docs/arquitetura.md`](docs/arquitetura.md); adaptadores:
 > [`docs/integracoes.md`](docs/integracoes.md); delivery/estoque/
 > financeiro: [`docs/delivery-estoque-financeiro.md`](docs/delivery-estoque-financeiro.md);
-> gestão: [`docs/admin-e-dashboard.md`](docs/admin-e-dashboard.md).
+> gestão: [`docs/admin-e-dashboard.md`](docs/admin-e-dashboard.md);
+painel do vendedor: [`docs/plataforma-vendedor.md`](docs/plataforma-vendedor.md).
 
 ## Princípios
 
@@ -123,7 +130,7 @@ Dois processos em dev: **API na porta 3333** e **web na porta 5173**.
 # terminal 1 — API (Node 24 + Fastify + PostgreSQL 16)
 cd services/api
 npm install
-npm test                                  # 62 testes, store em memória
+npm test                                  # 86 testes, store em memória
 cp .env.example .env                      # ajuste DATABASE_URL/JWT_SECRET
 export $(grep -v '^#' .env | xargs)
 npm run migrate && npm run dev            # http://localhost:3333/health
@@ -140,6 +147,25 @@ em memória só para experimentar (some ao reiniciar). A API libera CORS para
 `http://localhost:5173` por padrão (`CORS_ORIGINS` no `.env` da API).
 Detalhes: [`services/api/README.md`](services/api/README.md) e
 [`apps/web/README.md`](apps/web/README.md).
+
+## Rodar no Windows (iniciador)
+
+Clone o projeto em qualquer pasta e dê dois cliques em
+**`iniciar-olho-certo.bat`** na raiz. Ele é portátil (tudo relativo à
+pasta do script, sem caminho fixo) e faz o caminho inteiro: confere
+git, Node.js (≥ 20; o projeto usa Node 24), npm e Docker — avisando o
+que instalar, com link, se faltar algo —, pergunta se quer `git pull`,
+cria o `services/api/.env` na primeira vez pedindo o e-mail do admin da
+plataforma (`PLATFORM_ADMIN_EMAILS`), roda `npm install` onde faltar,
+sobe o banco (`docker compose up -d db`) e espera ele ficar pronto,
+roda as migrations, abre API (3333) e web (5173) em janelas separadas
+e abre o navegador quando `http://localhost:3333/health` responder.
+Rodar de novo com tudo no ar não abre janela duplicada. Para parar:
+feche as janelas da API/web e rode **`parar-olho-certo.bat`** para
+desligar o banco (os dados ficam no volume do Docker). Pré-requisitos
+na máquina: [Node.js 24 LTS](https://nodejs.org),
+[Docker Desktop](https://www.docker.com/products/docker-desktop) aberto
+e, para atualizar pelo iniciador, [Git](https://git-scm.com/download/win).
 
 ## Roadmap
 
@@ -172,6 +198,16 @@ Detalhes: [`services/api/README.md`](services/api/README.md) e
   trial/básico/pro, suspender/reativar tenant), convite de membro por link
   e recuperação de senha com adaptador de e-mail simulado
   (ver `docs/admin-e-dashboard.md`).
+- **Painel Plataforma / vendedor (depois da fase 6)** ✅: planos
+  editáveis com preço/limites/recursos aplicados de verdade (409/403
+  de upgrade, bypass do admin), assinaturas e faturas de cobrança
+  **simulada** (Pix/boleto/cartão sandbox + webhook HMAC idempotente),
+  régua automática com graça configurável, MRR/receita/trials/
+  inadimplentes/churn/crescimento, ficha do cliente (uso x limites,
+  faturas, notas internas, ações), auditoria da plataforma e
+  impersonação somente-leitura cercada (migration 0010; ver
+  `docs/plataforma-vendedor.md`). Gateway real, e-mail de cobrança e
+  NFS-e da assinatura são os próximos passos comerciais.
 - **UX (entre as fases 4 e 5)** ✅: refatoração visual completa —
   design system acolhedor (creme quente, raios generosos, sombras
   difusas, ícones SVG próprios), tema claro/escuro, customização por

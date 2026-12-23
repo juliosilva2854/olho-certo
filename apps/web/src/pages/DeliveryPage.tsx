@@ -958,8 +958,12 @@ function ChannelsTab({
                 onBlur={(e) => {
                   const value = e.target.value.trim();
                   const parsed = value === "" ? undefined : Number(value);
-                  if (parsed !== undefined && (!Number.isFinite(parsed) || parsed < 1)) {
-                    toast("error", "Tempo estimado inválido.");
+                  if (parsed !== undefined &&
+                      (!Number.isInteger(parsed) || parsed < 1 ||
+                       parsed > 1440)) {
+                    toast("error",
+                      "Tempo estimado deve ser um número inteiro de " +
+                      "minutos (1 a 1440).");
                     return;
                   }
                   patchConfig("proprio", { estimatedMinutes: parsed });

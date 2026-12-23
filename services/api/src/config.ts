@@ -8,6 +8,10 @@ export interface ServerConfig {
   pixWebhookSecret?: string;
   /** Segredo HMAC do webhook de delivery (env DELIVERY_WEBHOOK_SECRET). */
   deliveryWebhookSecret?: string;
+  /** Segredo HMAC do webhook de cobrança da assinatura. */
+  billingWebhookSecret?: string;
+  /** Varredura da régua de cobrança (segundos); 0 desliga. */
+  billingScanSeconds: number;
   /** E-mails promovidos a admin da plataforma (fase 5). */
   platformAdminEmails: string[];
   /** Base do web p/ links de e-mail (recuperação de senha). */
@@ -25,8 +29,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const jwtSecret = env.JWT_SECRET ?? "";
   if (isProduction && jwtSecret.length < 32)
     throw new Error("JWT_SECRET forte (32+ caracteres) é obrigatório em produção");
+  const port = Number(env.PORT ?? 3333);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535)
+    throw new Error(`PORT inválida: "${env.PORT}" (use 1–65535)`);
   return {
-    port: Number(env.PORT ?? 3333),
+    port,
     host: env.HOST ?? "0.0.0.0",
     jwtSecret: jwtSecret || "dev-only-secret-nao-usar-em-producao",
     databaseUrl: env.DATABASE_URL ?? null,
@@ -40,6 +47,17 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     // Sem ele, o webhook de delivery aceita o segredo sandbox
     // documentado e marca o pedido como sandbox (fase 6 simulada).
     deliveryWebhookSecret: env.DELIVERY_WEBHOOK_SECRET || undefined,
+    // Sem ele, o webhook de cobrança aceita o segredo sandbox
+    // documentado (cobrança simulada; ver src/billing.ts).
+    billingWebhookSecret: env.BILLING_WEBHOOK_SECRET || undefined,
+    // Régua de cobrança: varredura a cada N segundos (padrão 1h;
+    // trial/fatura vencem em dias, não precisa ser frequente).
+    billingScanSeconds: (() => {
+      const raw = env.BILLING_SCAN_SECONDS;
+      if (raw === undefined || raw.trim() === "") return 3600;
+      const parsed = Number(raw);
+      return Number.isFinite(parsed) && parsed >= 0 ? parsed : 3600;
+    })(),
     // Bootstrap do admin da plataforma: lista separada por vírgula,
     // case-insensitive, aplicada no cadastro e no login (promove
     // platform_role='admin'). Não há endpoint público p/ virar admin;

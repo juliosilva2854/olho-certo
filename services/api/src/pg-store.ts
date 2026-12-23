@@ -1,11 +1,13 @@
 import pg from "pg";
-import { conflict, notFound } from "./errors.js";
+import { badRequest, conflict, notFound } from "./errors.js";
 import {
   AREA_HAS_TABLES_MSG, CASH_ALREADY_OPEN_MSG, CASH_NOT_OPEN_MSG,
   CATEGORY_HAS_PRODUCTS_MSG, CHANNEL_IN_USE_MSG, DUPLICATE_AREA_MSG,
   DUPLICATE_CATEGORY_MSG, DUPLICATE_CHANNEL_MSG,
-  DUPLICATE_INGREDIENT_MSG, DUPLICATE_TABLE_MSG, INGREDIENT_IN_USE_MSG,
-  OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG,
+  DUPLICATE_INGREDIENT_MSG, DUPLICATE_PLAN_MSG, DUPLICATE_TABLE_MSG,
+  INGREDIENT_IN_USE_MSG, MAX_CENTS, MAX_STOCK_QUANTITY,
+  OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG, SEED_PLANS,
+  TABLE_HAS_ORDERS_MSG, TRIAL_DAYS,
 } from "./store.js";
 import {
   isValidDeliveryTransition, newDeliveryCode, roundQty,
@@ -41,6 +43,10 @@ import type {
   FinancialEntryFilters, FinancialEntryInput, FinancialEntryPatch,
   Ingredient, IngredientInput, IngredientPatch, RecipeItemView,
   StockMovement, StockMovementType,
+  InvoiceInput, InvoicePatch, Plan, PlanInput, PlanPatch,
+  PlatformAuditEntry, PlatformAuditFilters, Subscription,
+  SubscriptionInput, SubscriptionInvoice, SubscriptionPatch,
+  TenantNote,
 } from "./store.js";
 
 type Row = Record<string, any>;
@@ -49,11 +55,15 @@ const toUser = (r: Row): User => ({
   passwordHash: r.password_hash,
   platformRole: r.platform_role ?? "none", createdAt: r.created_at,
 });
+const asDate = (value: unknown): Date | null =>
+  value === null || value === undefined ? null
+    : value instanceof Date ? value : new Date(value as string);
 const toTenant = (r: Row): Tenant => ({
   id: r.id, name: r.name, slug: r.slug,
   status: r.status ?? "active", plan: r.plan ?? "trial",
-  trialEndsAt: r.trial_ends_at ?? null,
-  createdAt: r.created_at, updatedAt: r.updated_at ?? r.created_at,
+  trialEndsAt: asDate(r.trial_ends_at),
+  createdAt: asDate(r.created_at)!,
+  updatedAt: asDate(r.updated_at ?? r.created_at)!,
 });
 const toMemberInvite = (r: Row): MemberInvite => ({
   id: r.id, tenantId: r.tenant_id, email: r.email, role: r.role,
@@ -237,7 +247,7 @@ const toCustomer = (r: Row): Customer => ({
   id: r.id, tenantId: r.tenant_id, name: r.name, phone: r.phone,
   address: r.address ?? {},
   ordersCount: r.orders_count ?? 0,
-  totalSpentCents: r.total_spent_cents ?? 0,
+  totalSpentCents: Number(r.total_spent_cents ?? 0),
   lastOrderAt: r.last_order_at ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
@@ -303,6 +313,74 @@ const toFinancialEntry = (r: Row): FinancialEntry => ({
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
 
+// ---- Painel do vendedor (0010): dinheiro/limites são integer,
+// datas timestamptz (Date do driver), details jsonb já vem objeto.
+const toPlan = (r: Row): Plan => ({
+  id: r.id, name: r.name, slug: r.slug,
+  priceCents: Number(r.price_cents),
+  limits: {
+    tables: r.max_tables === null ? null : Number(r.max_tables),
+    users: r.max_users === null ? null : Number(r.max_users),
+    tenantsPerOwner: r.max_tenants_per_owner === null
+      ? null : Number(r.max_tenants_per_owner),
+    cameras: r.max_cameras === null ? null : Number(r.max_cameras),
+  },
+  features: {
+    delivery: r.feature_delivery, cameras: r.feature_cameras,
+    estoque: r.feature_estoque, financeiro: r.feature_financeiro,
+    qr: r.feature_qr,
+  },
+  graceDays: Number(r.grace_days), active: r.active,
+  createdAt: asDate(r.created_at)!, updatedAt: asDate(r.updated_at)!,
+});
+const planColumns = (input: Partial<PlanInput>) => ({
+  name: input.name, slug: input.slug, priceCents: input.priceCents,
+  maxTables: input.limits?.tables, maxUsers: input.limits?.users,
+  maxTenantsPerOwner: input.limits?.tenantsPerOwner,
+  maxCameras: input.limits?.cameras,
+  featureDelivery: input.features?.delivery,
+  featureCameras: input.features?.cameras,
+  featureEstoque: input.features?.estoque,
+  featureFinanceiro: input.features?.financeiro,
+  featureQr: input.features?.qr,
+  graceDays: input.graceDays, active: input.active,
+});
+const PLAN_COLUMN_MAP: Record<string, string> = {
+  name: "name", slug: "slug", priceCents: "price_cents",
+  maxTables: "max_tables", maxUsers: "max_users",
+  maxTenantsPerOwner: "max_tenants_per_owner",
+  maxCameras: "max_cameras", featureDelivery: "feature_delivery",
+  featureCameras: "feature_cameras", featureEstoque: "feature_estoque",
+  featureFinanceiro: "feature_financeiro", featureQr: "feature_qr",
+  graceDays: "grace_days", active: "active",
+};
+const toSubscription = (r: Row): Subscription => ({
+  id: r.id, tenantId: r.tenant_id, planId: r.plan_id,
+  status: r.status, billingCycle: r.billing_cycle,
+  paymentMethod: r.payment_method ?? null,
+  trialEndsAt: asDate(r.trial_ends_at),
+  nextBillingAt: asDate(r.next_billing_at),
+  currentPeriodStart: asDate(r.current_period_start),
+  currentPeriodEnd: asDate(r.current_period_end),
+  graceDays: Number(r.grace_days), startedAt: asDate(r.started_at)!,
+  cancelledAt: asDate(r.cancelled_at),
+  createdAt: asDate(r.created_at)!, updatedAt: asDate(r.updated_at)!,
+});
+const toInvoice = (r: Row): SubscriptionInvoice => ({
+  id: r.id, tenantId: r.tenant_id, subscriptionId: r.subscription_id,
+  amountCents: Number(r.amount_cents), status: r.status,
+  method: r.method, provider: r.provider,
+  externalId: r.external_id ?? null, description: r.description ?? "",
+  paymentInstructions: r.payment_instructions ?? null,
+  dueAt: asDate(r.due_at)!, paidAt: asDate(r.paid_at),
+  createdAt: asDate(r.created_at)!, updatedAt: asDate(r.updated_at)!,
+});
+const toTenantNote = (r: Row): TenantNote => ({
+  id: r.id, tenantId: r.tenant_id, authorId: r.author_id ?? null,
+  authorName: r.author_name ?? null, body: r.body,
+  createdAt: asDate(r.created_at)!,
+});
+
 function mapUniqueViolation(err: unknown): never {
   const e = err as { code?: string; constraint?: string };
   if (e.code === "23505") {
@@ -317,6 +395,8 @@ function mapUniqueViolation(err: unknown): never {
     if (e.constraint?.includes("ingredients"))
       throw conflict(DUPLICATE_INGREDIENT_MSG);
     if (e.constraint?.includes("email")) throw conflict("E-mail já cadastrado");
+    if (e.constraint?.includes("plans"))
+      throw conflict(DUPLICATE_PLAN_MSG);
     if (e.constraint?.includes("slug"))
       throw conflict("Slug de estabelecimento já em uso");
     throw conflict("Registro já existe");
@@ -371,6 +451,17 @@ function buildUpdate(
 export class PgStore implements Store {
   private pool: pg.Pool;
   constructor(databaseUrl: string) {
+    // Tipos que o pg devolve como string/Date e já causaram
+    // divergência com o MemoryStore:
+    // - date (1082): postgres-date cria Date à meia-noite LOCAL;
+    //   em fuso a leste de UTC o toISOString volta um dia. O
+    //   contrato é "YYYY-MM-DD": devolve a string crua.
+    // - numeric (1700) e bigint (20): contrato é number em todo o
+    //   domínio (percentuais, quantidades, contagens); os mappers
+    //   já fazem Number(), isto é a rede de segurança.
+    pg.types.setTypeParser(1082, (value: string) => value);
+    pg.types.setTypeParser(1700, (value: string) => Number(value));
+    pg.types.setTypeParser(20, (value: string) => Number(value));
     this.pool = new pg.Pool({ connectionString: databaseUrl });
   }
   async close() { await this.pool.end(); }
@@ -419,6 +510,18 @@ export class PgStore implements Store {
            VALUES ($1,$2,'owner') RETURNING *`,
           [tenant.id, user.id],
         )).rows[0]);
+        // Assinatura trial do tenant novo (0010); plano seed da
+        // migration. Sem linha de plano, ensureTenantSubscription
+        // cria depois — cadastro nunca quebra por causa disso.
+        await c.query(
+          `INSERT INTO subscriptions
+             (tenant_id, plan_id, status, trial_ends_at,
+              current_period_start, current_period_end, grace_days)
+           SELECT $1, id, 'trial', now() + ($2 || ' days')::interval,
+                  now(), now() + ($2 || ' days')::interval, grace_days
+           FROM plans WHERE slug = 'trial'`,
+          [tenant.id, String(TRIAL_DAYS)],
+        );
         return { user, tenant, membership };
       });
     } catch (err) {
@@ -461,6 +564,18 @@ export class PgStore implements Store {
            VALUES ($1,$2,'owner') RETURNING *`,
           [tenant.id, userId],
         )).rows[0]);
+        // Assinatura trial do tenant novo (0010); plano seed da
+        // migration. Sem linha de plano, ensureTenantSubscription
+        // cria depois — cadastro nunca quebra por causa disso.
+        await c.query(
+          `INSERT INTO subscriptions
+             (tenant_id, plan_id, status, trial_ends_at,
+              current_period_start, current_period_end, grace_days)
+           SELECT $1, id, 'trial', now() + ($2 || ' days')::interval,
+                  now(), now() + ($2 || ' days')::interval, grace_days
+           FROM plans WHERE slug = 'trial'`,
+          [tenant.id, String(TRIAL_DAYS)],
+        );
         return { tenant, membership };
       });
     } catch (err) {
@@ -861,11 +976,22 @@ export class PgStore implements Store {
   }
 
   async deleteTable(tenantId: string, id: string) {
+    // Mesa com comanda (mesmo fechada): o SET NULL da FK violaria
+    // o CHECK (type='table' => table_id NOT NULL) e viraria 500.
+    // DELETE atômico só sem comandas; com comandas, 409 amigável
+    // (mesmo comportamento do MemoryStore).
     const { rowCount } = await this.pool.query(
-      "DELETE FROM dining_tables WHERE tenant_id = $1 AND id = $2",
+      `DELETE FROM dining_tables t
+       WHERE t.tenant_id = $1 AND t.id = $2
+         AND NOT EXISTS (
+           SELECT 1 FROM orders o
+           WHERE o.tenant_id = t.tenant_id AND o.table_id = t.id)`,
       [tenantId, id],
     );
-    return (rowCount ?? 0) > 0;
+    if ((rowCount ?? 0) > 0) return true;
+    if (await this.getTable(tenantId, id))
+      throw conflict(TABLE_HAS_ORDERS_MSG);
+    return false;
   }
 
   // ---- Pedidos/PDV/KDS/caixa (fase 3) ----
@@ -902,16 +1028,16 @@ export class PgStore implements Store {
     return {
       order: toOrder(r),
       tableLabel: r.table_label ?? null,
-      itemCount: r.item_count ?? 0,
-      itemsSubtotalCents: r.items_subtotal_cents ?? 0,
+      itemCount: Number(r.item_count ?? 0),
+      itemsSubtotalCents: Number(r.items_subtotal_cents ?? 0),
     };
   }
   private static ORDER_VIEW_SQL = `
     SELECT o.*, t.label AS table_label,
-      COALESCE(sum(i.quantity) FILTER (WHERE i.status <> 'cancelled'), 0)::int
+      COALESCE(sum(i.quantity) FILTER (WHERE i.status <> 'cancelled'), 0)::bigint
         AS item_count,
       COALESCE(sum(i.quantity * i.unit_price_cents)
-        FILTER (WHERE i.status <> 'cancelled'), 0)::int
+        FILTER (WHERE i.status <> 'cancelled'), 0)::bigint
         AS items_subtotal_cents
     FROM orders o
     LEFT JOIN dining_tables t
@@ -1165,6 +1291,11 @@ export class PgStore implements Store {
       payments: PaymentInput[];
     },
   ): Promise<OrderDetailView> {
+    if (input.subtotalCents > MAX_CENTS || input.totalCents > MAX_CENTS ||
+        input.changeCents > MAX_CENTS)
+      throw badRequest(
+        "Valor da comanda acima do limite suportado; confira os " +
+        "preços e quantidades dos itens");
     const orderId = order.id;
     for (const p of input.payments) {
       await c.query(
@@ -1228,7 +1359,7 @@ export class PgStore implements Store {
             unit_cost_millicents, total_cost_cents, reason, order_id)
          VALUES ($1,$2,'saida',$3,$4,$5,$6,$7)`,
         [tenantId, row.ingredient_id, quantity, unitCost,
-         Math.round(quantity * unitCost / 1000),
+         Math.min(MAX_CENTS, Math.round(quantity * unitCost / 1000)),
          "Baixa automática no fechamento da comanda", orderId]);
     }
   }
@@ -1364,7 +1495,7 @@ export class PgStore implements Store {
     tenantId: string, session: CashSession,
   ): Promise<CashSummary> {
     const sales = await this.pool.query(
-      `SELECT p.method, sum(p.amount_cents)::int AS total
+      `SELECT p.method, sum(p.amount_cents)::bigint AS total
        FROM payments p
        JOIN orders o ON o.tenant_id = p.tenant_id AND o.id = p.order_id
        WHERE p.tenant_id = $1 AND o.cash_session_id = $2
@@ -1374,24 +1505,24 @@ export class PgStore implements Store {
       cash: 0, pix: 0, card: 0, other: 0,
     };
     for (const r of sales.rows as Row[])
-      salesByMethod[r.method as PaymentMethod] = r.total;
+      salesByMethod[r.method as PaymentMethod] = Number(r.total);
     const orders = await this.pool.query(
       `SELECT count(*)::int AS n,
-              COALESCE(sum(change_cents), 0)::int AS change_total
+              COALESCE(sum(change_cents), 0)::bigint AS change_total
        FROM orders
        WHERE tenant_id = $1 AND cash_session_id = $2 AND status = 'closed'`,
       [tenantId, session.id]);
     // Troco sai da gaveta: dinheiro líquido.
-    salesByMethod.cash -= orders.rows[0].change_total;
+    salesByMethod.cash -= Number(orders.rows[0].change_total);
     const movements = await this.pool.query(
-      `SELECT kind, sum(amount_cents)::int AS total FROM cash_movements
+      `SELECT kind, sum(amount_cents)::bigint AS total FROM cash_movements
        WHERE tenant_id = $1 AND session_id = $2 GROUP BY kind`,
       [tenantId, session.id]);
     let withdrawalsCents = 0;
     let suppliesCents = 0;
     for (const r of movements.rows as Row[]) {
-      if (r.kind === "withdrawal") withdrawalsCents = r.total;
-      if (r.kind === "supply") suppliesCents = r.total;
+      if (r.kind === "withdrawal") withdrawalsCents = Number(r.total);
+      if (r.kind === "supply") suppliesCents = Number(r.total);
     }
     const salesTotalCents = Object.values(salesByMethod)
       .reduce((sum, v) => sum + v, 0);
@@ -1834,7 +1965,7 @@ export class PgStore implements Store {
            WHERE tenant_id = $1 AND ready_at >= $2 AND ready_at < $3`,
           [tenantId, period.from, period.to]),
         this.pool.query(
-          `SELECT COALESCE(sum(i.quantity * i.unit_price_cents), 0)::int
+          `SELECT COALESCE(sum(i.quantity * i.unit_price_cents), 0)::bigint
                     AS total_cents
            FROM orders o
            LEFT JOIN order_items i
@@ -1875,7 +2006,7 @@ export class PgStore implements Store {
         startedAt: r.started_at, readyAt: r.ready_at,
       })),
       openOrders: (open.rows as Row[]).map((r) => ({
-        totalCents: r.total_cents,
+        totalCents: Number(r.total_cents),
       })),
       tables: (tables.rows as Row[]).map((r) => ({
         status: r.status, active: r.active,
@@ -1934,6 +2065,12 @@ export class PgStore implements Store {
       addFilter(filters.status, (ph) => `t.status = ${ph}`);
     if (filters?.plan)
       addFilter(filters.plan, (ph) => `t.plan = ${ph}`);
+    if (filters?.subscriptionStatus)
+      addFilter(filters.subscriptionStatus, (ph) =>
+        `(SELECT s.status FROM subscriptions s
+          WHERE s.tenant_id = t.id
+          ORDER BY (s.status = 'cancelada'), s.created_at DESC
+          LIMIT 1) = ${ph}`);
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const values: unknown[] = [
       windows.last30From, windows.last30To, ...filterValues,
@@ -1968,13 +2105,27 @@ export class PgStore implements Store {
           WHERE m.tenant_id = t.id) AS members_count,
          (SELECT count(*)::int FROM dining_tables dt
           WHERE dt.tenant_id = t.id) AS tables_count,
+         (SELECT count(*)::int FROM cameras cam
+          WHERE cam.tenant_id = t.id) AS cameras_count,
+         (SELECT p.name FROM subscriptions s
+          JOIN plans p ON p.id = s.plan_id
+          WHERE s.tenant_id = t.id
+          ORDER BY (s.status = 'cancelada'), s.created_at DESC
+          LIMIT 1) AS plan_name,
+         (SELECT s.status FROM subscriptions s
+          WHERE s.tenant_id = t.id
+          ORDER BY (s.status = 'cancelada'), s.created_at DESC
+          LIMIT 1) AS subscription_status,
+         COALESCE((SELECT sum(o.total_cents)::bigint FROM orders o
+                   WHERE o.tenant_id = t.id AND o.status = 'closed'), 0)
+           AS sales_total_cents,
          GREATEST(t.created_at,
            COALESCE((SELECT max(o.updated_at) FROM orders o
                      WHERE o.tenant_id = t.id), t.created_at),
            COALESCE((SELECT max(a.created_at) FROM audit_log a
                      WHERE a.tenant_id = t.id), t.created_at))
            AS last_activity_at,
-         COALESCE((SELECT sum(o.total_cents)::int FROM orders o
+         COALESCE((SELECT sum(o.total_cents)::bigint FROM orders o
                    WHERE o.tenant_id = t.id AND o.status = 'closed'
                      AND o.closed_at >= $1 AND o.closed_at < $2), 0)
            AS sales_30d_cents
@@ -1988,8 +2139,12 @@ export class PgStore implements Store {
         : null,
       membersCount: r.members_count,
       tablesCount: r.tables_count,
+      camerasCount: r.cameras_count,
+      planName: r.plan_name ?? null,
+      subscriptionStatus: r.subscription_status ?? null,
       lastActivityAt: r.last_activity_at,
-      sales30dCents: r.sales_30d_cents,
+      sales30dCents: Number(r.sales_30d_cents),
+      salesTotalCents: Number(r.sales_total_cents),
     }));
     return { raws, total: filters ? total : raws.length };
   }
@@ -2009,6 +2164,7 @@ export class PgStore implements Store {
         userId: m.user.id, name: m.user.name,
         email: m.user.email, role: m.role,
       })),
+      salesTotalCents: raws[0].salesTotalCents,
     };
   }
 
@@ -2687,7 +2843,7 @@ export class PgStore implements Store {
       count(d.id) FILTER (WHERE d.status <> 'cancelled')::int
         AS orders_count,
       COALESCE(sum(o.total_cents) FILTER (
-        WHERE d.status <> 'cancelled' AND o.status = 'closed'), 0)::int
+        WHERE d.status <> 'cancelled' AND o.status = 'closed'), 0)::bigint
         AS total_spent_cents,
       max(d.received_at) FILTER (WHERE d.status <> 'cancelled')
         AS last_order_at
@@ -2700,7 +2856,9 @@ export class PgStore implements Store {
     const values: unknown[] = [tenantId];
     let filter = "";
     if (q && q.trim()) {
-      values.push(`%${q.trim().toLowerCase()}%`);
+      // Escapa curingas do LIKE: busca literal, igual à memória.
+      const escaped = q.trim().toLowerCase().replace(/[\\%_]/g, "\\$&");
+      values.push(`%${escaped}%`);
       values.push(`%${q.replace(/\D/g, "")}%`);
       filter = `AND (lower(c.name) LIKE $2 OR c.phone LIKE $3)`;
     }
@@ -2844,7 +3002,7 @@ export class PgStore implements Store {
                input.externalId, customerId, input.fulfillment,
                JSON.stringify(input.address), input.neighborhood,
                input.deliveryFeeCents,
-               input.channel.config.feePercent ?? 0,
+               Math.round((input.channel.config.feePercent ?? 0) * 100) / 100,
                input.paymentChannel, input.paymentMethod,
                autoAccept ? "accepted" : "received",
                input.estimatedMinutes, newDeliveryCode(),
@@ -3078,6 +3236,9 @@ export class PgStore implements Store {
           "SELECT id FROM ingredients WHERE tenant_id = $1 AND id = $2",
           [tenantId, item.ingredientId]);
         if (!found.rows[0]) throw notFound("Insumo não encontrado");
+        if (roundQty(item.quantity) <= 0)
+          throw badRequest(
+            "Quantidade da ficha técnica pequena demais (mínimo 0,001)");
       }
       await c.query(
         `DELETE FROM recipe_items
@@ -3120,6 +3281,8 @@ export class PgStore implements Store {
       if (!rows[0]) return null;
       const ingredient = toIngredient(rows[0]);
       const quantity = roundQty(input.quantity);
+      if (quantity === 0)
+        throw badRequest("Quantidade pequena demais (mínimo 0,001)");
       let unitCostMillicents = ingredient.costMillicentsPerUnit;
       let totalCostCents: number;
       let newCost = ingredient.costMillicentsPerUnit;
@@ -3144,6 +3307,12 @@ export class PgStore implements Store {
         totalCostCents = Math.round(quantity * unitCostMillicents / 1000);
         newStock = roundQty(ingredient.stockQuantity - quantity);
       }
+      if (Math.abs(totalCostCents) > MAX_CENTS)
+        throw badRequest(
+          "Valor do movimento acima do limite suportado; confira " +
+          "quantidade e custo do insumo");
+      if (Math.abs(newStock) > MAX_STOCK_QUANTITY)
+        throw badRequest("Saldo de estoque acima do limite suportado");
       const updated = await c.query(
         `UPDATE ingredients
          SET stock_quantity = $3, cost_millicents_per_unit = $4,
@@ -3281,6 +3450,336 @@ export class PgStore implements Store {
     }));
   }
 
+  // ---- Painel do vendedor (migration 0010) ----
+
+  async listPlans() {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM plans ORDER BY price_cents, name");
+    return (rows as Row[]).map(toPlan);
+  }
+  async getPlanById(id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM plans WHERE id = $1", [id]);
+    return rows[0] ? toPlan(rows[0]) : null;
+  }
+  async getPlanBySlug(slug: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM plans WHERE slug = $1", [slug]);
+    return rows[0] ? toPlan(rows[0]) : null;
+  }
+  async createPlan(input: PlanInput) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO plans
+           (name, slug, price_cents, max_tables, max_users,
+            max_tenants_per_owner, max_cameras, feature_delivery,
+            feature_cameras, feature_estoque, feature_financeiro,
+            feature_qr, grace_days, active)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         RETURNING *`,
+        [input.name, input.slug, input.priceCents, input.limits.tables,
+         input.limits.users, input.limits.tenantsPerOwner,
+         input.limits.cameras, input.features.delivery,
+         input.features.cameras, input.features.estoque,
+         input.features.financeiro, input.features.qr,
+         input.graceDays, input.active]);
+      return toPlan(rows[0]);
+    } catch (err) {
+      mapUniqueViolation(err);
+    }
+  }
+  async updatePlan(id: string, patch: PlanPatch) {
+    const update = buildUpdate(
+      planColumns(patch) as Record<string, unknown>, PLAN_COLUMN_MAP, 2);
+    if (!update) return this.getPlanById(id);
+    try {
+      const { rows } = await this.pool.query(
+        `UPDATE plans SET ${update.set}, updated_at = now()
+         WHERE id = $1 RETURNING *`, [id, ...update.values]);
+      return rows[0] ? toPlan(rows[0]) : null;
+    } catch (err) {
+      mapUniqueViolation(err);
+    }
+  }
+
+  async getCurrentSubscription(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT s.*, row_to_json(p.*) AS plan_json
+       FROM subscriptions s JOIN plans p ON p.id = s.plan_id
+       WHERE s.tenant_id = $1
+       ORDER BY (s.status = 'cancelada'), s.created_at DESC
+       LIMIT 1`, [tenantId]);
+    if (!rows[0]) return null;
+    return {
+      subscription: toSubscription(rows[0]),
+      plan: toPlan(rows[0].plan_json as Row),
+    };
+  }
+  async ensureTenantSubscription(tenantId: string, now: Date) {
+    const tenant = await this.getTenant(tenantId);
+    if (!tenant) return null;
+    const existing = await this.getCurrentSubscription(tenantId);
+    if (existing) return existing;
+    // Legado sem assinatura: espelha tenants.plan/trial_ends_at,
+    // igual ao backfill da migration 0010.
+    let plan = await this.getPlanBySlug(tenant.plan) ??
+      await this.getPlanBySlug("trial");
+    if (!plan) plan = await this.createPlan(SEED_PLANS[0]!);
+    const isTrial = plan.slug === "trial";
+    const trialEndsAt = isTrial
+      ? tenant.trialEndsAt ??
+        new Date(tenant.createdAt.getTime() +
+          TRIAL_DAYS * 24 * 3600 * 1000)
+      : tenant.trialEndsAt;
+    await this.createSubscription({
+      tenantId, planId: plan.id,
+      status: tenant.status === "suspended"
+        ? "suspensa" : isTrial ? "trial" : "ativa",
+      trialEndsAt,
+      nextBillingAt: isTrial
+        ? null : new Date(now.getTime() + 30 * 24 * 3600 * 1000),
+      currentPeriodStart: now, graceDays: plan.graceDays,
+      startedAt: tenant.createdAt,
+    });
+    return this.getCurrentSubscription(tenantId);
+  }
+  async createSubscription(input: SubscriptionInput) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO subscriptions
+         (tenant_id, plan_id, status, payment_method, trial_ends_at,
+          next_billing_at, current_period_start, current_period_end,
+          grace_days, started_at, cancelled_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [input.tenantId, input.planId, input.status,
+       input.paymentMethod ?? null, input.trialEndsAt ?? null,
+       input.nextBillingAt ?? null, input.currentPeriodStart ?? null,
+       input.currentPeriodEnd ?? null, input.graceDays,
+       input.startedAt ?? new Date(), input.cancelledAt ?? null]);
+    return toSubscription(rows[0]);
+  }
+  async updateSubscription(id: string, patch: SubscriptionPatch) {
+    const update = buildUpdate(
+      patch as Record<string, unknown>,
+      {
+        planId: "plan_id", status: "status",
+        paymentMethod: "payment_method", trialEndsAt: "trial_ends_at",
+        nextBillingAt: "next_billing_at",
+        currentPeriodStart: "current_period_start",
+        currentPeriodEnd: "current_period_end",
+        graceDays: "grace_days", startedAt: "started_at",
+        cancelledAt: "cancelled_at",
+      }, 2);
+    if (!update) {
+      const { rows } = await this.pool.query(
+        "SELECT * FROM subscriptions WHERE id = $1", [id]);
+      return rows[0] ? toSubscription(rows[0]) : null;
+    }
+    const { rows } = await this.pool.query(
+      `UPDATE subscriptions SET ${update.set}, updated_at = now()
+       WHERE id = $1 RETURNING *`, [id, ...update.values]);
+    return rows[0] ? toSubscription(rows[0]) : null;
+  }
+  async listAllSubscriptions() {
+    const { rows } = await this.pool.query(
+      `SELECT s.*, row_to_json(p.*) AS plan_json,
+              row_to_json(t.*) AS tenant_json
+       FROM subscriptions s
+       JOIN plans p ON p.id = s.plan_id
+       JOIN tenants t ON t.id = s.tenant_id
+       ORDER BY s.created_at`);
+    return (rows as Row[]).map((r) => ({
+      subscription: toSubscription(r),
+      plan: toPlan(r.plan_json as Row),
+      tenant: toTenant(r.tenant_json as Row),
+    }));
+  }
+  async listAllTenants() {
+    const { rows } = await this.pool.query("SELECT * FROM tenants");
+    return (rows as Row[]).map(toTenant);
+  }
+
+  async createInvoice(input: InvoiceInput) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO subscription_invoices
+         (tenant_id, subscription_id, amount_cents, status, method,
+          provider, external_id, description, payment_instructions,
+          due_at, paid_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+      [input.tenantId, input.subscriptionId, input.amountCents,
+       input.status ?? "aberta", input.method, input.provider,
+       input.externalId, input.description, input.paymentInstructions,
+       input.dueAt, input.paidAt ?? null]);
+    return toInvoice(rows[0]);
+  }
+  async getInvoice(id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM subscription_invoices WHERE id = $1", [id]);
+    return rows[0] ? toInvoice(rows[0]) : null;
+  }
+  async listInvoices(tenantId?: string) {
+    const { rows } = tenantId
+      ? await this.pool.query(
+          `SELECT * FROM subscription_invoices WHERE tenant_id = $1
+           ORDER BY created_at DESC`, [tenantId])
+      : await this.pool.query(
+          "SELECT * FROM subscription_invoices ORDER BY created_at DESC");
+    return (rows as Row[]).map(toInvoice);
+  }
+  async updateInvoice(id: string, patch: InvoicePatch) {
+    const update = buildUpdate(
+      patch as Record<string, unknown>,
+      {
+        status: "status", method: "method", paidAt: "paid_at",
+        dueAt: "due_at", description: "description",
+      }, 2);
+    if (!update) return this.getInvoice(id);
+    const { rows } = await this.pool.query(
+      `UPDATE subscription_invoices SET ${update.set}, updated_at = now()
+       WHERE id = $1 RETURNING *`, [id, ...update.values]);
+    return rows[0] ? toInvoice(rows[0]) : null;
+  }
+  async findInvoiceByExternalId(provider: string, externalId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM subscription_invoices
+       WHERE provider = $1 AND external_id = $2`,
+      [provider, externalId]);
+    return rows[0] ? toInvoice(rows[0]) : null;
+  }
+  async recordBillingWebhookEvent(
+    provider: string, eventId: string, externalId: string | null,
+  ) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO billing_webhook_events (provider, event_id, external_id)
+       VALUES ($1,$2,$3)
+       ON CONFLICT (provider, event_id) DO NOTHING
+       RETURNING id`, [provider, eventId, externalId]);
+    return rows.length > 0;
+  }
+
+  async addPlatformAudit(
+    actorId: string | null, action: string, tenantId: string | null,
+    details: Record<string, unknown> = {},
+  ) {
+    try {
+      await this.pool.query(
+        `INSERT INTO platform_audit_log
+           (actor_id, action, tenant_id, details)
+         VALUES ($1,$2,$3,$4)`,
+        [actorId, action, tenantId, JSON.stringify(details)]);
+    } catch (err) {
+      // Igual ao audit do tenant: registrar não derruba a ação feita.
+      console.error(JSON.stringify({
+        level: "error", msg: "falha ao gravar auditoria da plataforma",
+        action,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
+  }
+  async listPlatformAudit(filters: PlatformAuditFilters) {
+    const clauses: string[] = [];
+    const values: unknown[] = [];
+    if (filters.tenantId) {
+      values.push(filters.tenantId);
+      clauses.push(`a.tenant_id = $${values.length}`);
+    }
+    if (filters.action) {
+      values.push(filters.action);
+      clauses.push(`a.action = $${values.length}`);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const count = await this.pool.query(
+      `SELECT count(*)::int AS n FROM platform_audit_log a ${where}`,
+      values);
+    values.push(filters.pageSize, (filters.page - 1) * filters.pageSize);
+    const { rows } = await this.pool.query(
+      `SELECT a.*, u.name AS actor_name, u.email AS actor_email,
+              t.name AS tenant_name
+       FROM platform_audit_log a
+       LEFT JOIN users u ON u.id = a.actor_id
+       LEFT JOIN tenants t ON t.id = a.tenant_id
+       ${where}
+       ORDER BY a.created_at DESC
+       LIMIT $${values.length - 1} OFFSET $${values.length}`, values);
+    const items: PlatformAuditEntry[] = (rows as Row[]).map((r) => ({
+      id: r.id, actorId: r.actor_id ?? null,
+      actorName: r.actor_name ?? null, actorEmail: r.actor_email ?? null,
+      action: r.action, tenantId: r.tenant_id ?? null,
+      tenantName: r.tenant_name ?? null,
+      details: (r.details ?? {}) as Record<string, unknown>,
+      createdAt: r.created_at,
+    }));
+    return { items, total: count.rows[0].n as number };
+  }
+
+  async addTenantNote(tenantId: string, authorId: string, body: string) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO tenant_notes (tenant_id, author_id, body)
+       VALUES ($1,$2,$3) RETURNING *,
+         (SELECT name FROM users WHERE id = $2) AS author_name`,
+      [tenantId, authorId, body]);
+    return toTenantNote(rows[0]);
+  }
+  async listTenantNotes(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT n.*, u.name AS author_name FROM tenant_notes n
+       LEFT JOIN users u ON u.id = n.author_id
+       WHERE n.tenant_id = $1 ORDER BY n.created_at DESC`, [tenantId]);
+    return (rows as Row[]).map(toTenantNote);
+  }
+  async deleteTenantNote(tenantId: string, noteId: string) {
+    const { rowCount } = await this.pool.query(
+      "DELETE FROM tenant_notes WHERE tenant_id = $1 AND id = $2",
+      [tenantId, noteId]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async tenantUsage(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT
+         (SELECT count(*)::int FROM dining_tables
+          WHERE tenant_id = $1) AS tables,
+         (SELECT count(*)::int FROM memberships
+          WHERE tenant_id = $1) AS users,
+         (SELECT count(*)::int FROM cameras
+          WHERE tenant_id = $1) AS cameras,
+         (SELECT count(*)::int FROM memberships
+          WHERE role = 'owner' AND user_id = (
+            SELECT user_id FROM memberships
+            WHERE tenant_id = $1 AND role = 'owner'
+            ORDER BY created_at LIMIT 1)) AS owner_tenants`,
+      [tenantId]);
+    const r = rows[0] as Row;
+    return {
+      tables: r.tables, users: r.users, cameras: r.cameras,
+      ownerTenants: r.owner_tenants,
+    };
+  }
+  async countOwnedTenants(userId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT count(*)::int AS n FROM memberships
+       WHERE user_id = $1 AND role = 'owner'`, [userId]);
+    return rows[0].n as number;
+  }
+  async maxTenantsPerOwnerForUser(userId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT p.max_tenants_per_owner AS lim
+       FROM memberships m
+       JOIN subscriptions s ON s.tenant_id = m.tenant_id
+         AND s.status <> 'cancelada'
+       JOIN plans p ON p.id = s.plan_id
+       WHERE m.user_id = $1 AND m.role = 'owner'`, [userId]);
+    if (rows.length === 0) {
+      const trial = await this.getPlanBySlug("trial");
+      return trial?.limits.tenantsPerOwner ?? null;
+    }
+    let best = 0;
+    for (const r of rows as Row[]) {
+      if (r.lim === null) return null;
+      best = Math.max(best, Number(r.lim));
+    }
+    return best;
+  }
+
   async listTenantIds() {
     const { rows } = await this.pool.query("SELECT id FROM tenants");
     return (rows as Row[]).map((r) => r.id as string);
@@ -3290,10 +3789,19 @@ export class PgStore implements Store {
     tenantId: string | null, userId: string | null, action: string,
     metadata: Record<string, unknown> = {},
   ) {
-    await this.pool.query(
-      `INSERT INTO audit_log (tenant_id, user_id, action, metadata)
-       VALUES ($1,$2,$3,$4)`,
-      [tenantId, userId, action, JSON.stringify(metadata)],
-    );
+    try {
+      await this.pool.query(
+        `INSERT INTO audit_log (tenant_id, user_id, action, metadata)
+         VALUES ($1,$2,$3,$4)`,
+        [tenantId, userId, action, JSON.stringify(metadata)],
+      );
+    } catch (err) {
+      // Auditoria é registro, não pode transformar uma ação já
+      // concluída em "erro interno" (o usuário tentaria de novo).
+      console.error(JSON.stringify({
+        level: "error", msg: "falha ao gravar auditoria", action,
+        error: err instanceof Error ? err.message : String(err),
+      }));
+    }
   }
 }

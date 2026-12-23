@@ -54,8 +54,7 @@ function normalizeTenant(tenant: Tenant): Tenant {
   return {
     ...tenant,
     status: tenant.status === "suspended" ? "suspended" : "active",
-    plan:
-      tenant.plan === "basico" || tenant.plan === "pro" ? tenant.plan : "trial",
+    plan: typeof tenant.plan === "string" && tenant.plan ? tenant.plan : "trial",
     trialEndsAt: tenant.trialEndsAt ?? null,
   };
 }

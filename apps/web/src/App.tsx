@@ -42,7 +42,7 @@ import { TeamPage } from "./pages/TeamPage";
 import { useAppearance } from "./theme";
 import {
   ROLE_LABELS,
-  TENANT_PLAN_LABELS,
+  planLabel,
   canOperateCash,
   canWrite,
   type ThemeMode,
@@ -104,9 +104,10 @@ const NAV_GROUPS: NavGroup[] = [
 
 const ADMIN_ITEM: NavItem = {
   page: "admin",
-  label: "Admin",
+  label: "Plataforma",
   icon: "admin",
-  keywords: "plataforma estabelecimentos planos suspender",
+  keywords: "plataforma vendedor mrr clientes planos cobrança " +
+    "assinatura fatura suspender auditoria",
 };
 
 const MOBILE_PRIMARY: Page[] = ["home", "pdv", "delivery", "kds", "cash"];
@@ -671,7 +672,7 @@ function TenantMenu({
               <span className="tenant-role">
                 {ROLE_LABELS[activeTenant.role]}
                 {activeTenant.plan &&
-                  ` · plano ${TENANT_PLAN_LABELS[activeTenant.plan]}`}
+                  ` · plano ${planLabel(activeTenant.plan)}`}
                 {activeTenant.status === "suspended" && (
                   <>
                     {" · "}
@@ -708,7 +709,7 @@ function TenantMenu({
                 {tenant.id === activeTenant.id ? displayName : tenant.name}
                 <small>
                   {ROLE_LABELS[tenant.role]}
-                  {tenant.plan ? ` · plano ${TENANT_PLAN_LABELS[tenant.plan]}` : ""}
+                  {tenant.plan ? ` · plano ${planLabel(tenant.plan)}` : ""}
                   {tenant.status === "suspended" ? " · suspenso" : ""}
                 </small>
               </span>
@@ -996,7 +997,7 @@ function SuspendedScreen({ onOpenAdmin }: { onOpenAdmin?: () => void }) {
               className="button button-secondary"
               onClick={onOpenAdmin}
             >
-              Abrir o Admin da plataforma
+              Abrir o painel Plataforma
             </button>
           )}
           <button
@@ -1058,7 +1059,7 @@ function TenantChooser({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             <span>
               {tenant.slug} · você é {ROLE_LABELS[tenant.role].toLowerCase()}
               {tenant.plan
-                ? ` · plano ${TENANT_PLAN_LABELS[tenant.plan]}`
+                ? ` · plano ${planLabel(tenant.plan)}`
                 : ""}
             </span>
             {tenant.status === "suspended" && (

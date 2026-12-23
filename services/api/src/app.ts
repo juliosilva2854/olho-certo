@@ -1,14 +1,23 @@
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
 import { randomBytes } from "node:crypto";
 import { z } from "zod";
+
+// Mensagens de validação em português (details do 400 vão p/ a tela).
+z.config(z.locales.ptBR());
 import {
   ApiError, badRequest, conflict, forbidden, notFound, unauthorized,
 } from "./errors.js";
 import {
   hashOpaqueToken, hashPassword, hashRefreshToken, newOpaqueToken,
-  newRefreshToken, signAccessToken, signEventTicket, verifyAccessToken,
-  verifyEventTicket, verifyPassword,
+  newRefreshToken, signAccessToken, signEventTicket,
+  signImpersonationToken, verifyAccessToken, verifyEventTicket,
+  verifyImpersonationToken, verifyPassword,
 } from "./security.js";
+import {
+  SANDBOX_BILLING_WEBHOOK_SECRET, SimulatedBillingProvider,
+  addDays, assertPlanFeature, assertPlanLimit, assignPlan,
+  computePlatformMetrics, evaluateBilling, payInvoice,
+} from "./billing.js";
 import { EventBus } from "./events.js";
 import { evaluateAlerts, mergeAlertRules } from "./alerts.js";
 import { isValidTimeZone } from "./analytics.js";
@@ -31,13 +40,14 @@ import {
   verifyWebhookSignature, type FiscalConfigLike, type PrintWidth,
 } from "./integrations.js";
 import {
-  ACCENT_COLORS, ALERT_SEVERITIES, ALERT_TYPES, CAMERA_STATUSES,
-  DASHBOARD_RANGES, DELIVERY_CHANNEL_TYPES, DELIVERY_STATUSES, DENSITIES,
-  FISCAL_DOCUMENT_TYPES, INGREDIENT_UNITS, STOCK_MOVEMENT_TYPES,
+  ACCENT_COLORS, ALERT_SEVERITIES, ALERT_TYPES, BILLING_METHODS,
+  CAMERA_STATUSES, DASHBOARD_RANGES, DELIVERY_CHANNEL_TYPES,
+  DELIVERY_STATUSES, DENSITIES, FISCAL_DOCUMENT_TYPES, INGREDIENT_UNITS,
+  MAX_CENTS, STOCK_MOVEMENT_TYPES, SUBSCRIPTION_STATUSES,
   INTEGRATION_TYPES, ITEM_STATUSES,
   ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, PRINT_JOB_KINDS,
   PRINT_JOB_STATUSES, ROLES, STATIONS, TABLE_SHAPES,
-  TABLE_STATUSES, TENANT_PLANS, TENANT_STATUSES, THEME_PREFERENCES,
+  TABLE_STATUSES, TENANT_STATUSES, THEME_PREFERENCES,
   tenantSettingsDefaults, userPreferencesDefaults,
   type AdminTenantPatch, type Area, type CashMovement, type CashSession,
   type Category, type DashboardRange, type MemberInvite,
@@ -58,6 +68,9 @@ import {
   type FinancialEntry, type Ingredient, type IngredientUnit,
   type OrderItemInput, type RecipeItemView, type StockMovement,
   type StockMovementType,
+  type BillingMethod, type InvoiceStatus, type Plan, type PlanFeature,
+  type PlatformAuditEntry, type Subscription, type SubscriptionInvoice,
+  type SubscriptionStatus, type TenantNote,
 } from "./store.js";
 
 /**
@@ -70,6 +83,12 @@ declare module "fastify" {
     evaluateAlerts: (
       tenantId: string, now?: Date,
     ) => Promise<TenantAlert[]>;
+    /** Régua de cobrança (testes injetam o relógio). */
+    evaluateBilling: (now?: Date) => Promise<{
+      invoicesCreated: number; invoicesOverdue: number;
+      trialsExpired: number; subscriptionsSuspended: number;
+      tenantsSuspended: number;
+    }>;
   }
 }
 
@@ -104,8 +123,18 @@ export interface AppConfig {
    * injetado). A avaliação por evento roda sempre.
    */
   alertScanSeconds?: number;
+  /** Segredo HMAC do webhook de cobrança (env BILLING_WEBHOOK_SECRET). */
+  billingWebhookSecret?: string;
+  /**
+   * Varredura da régua de cobrança, em segundos (env
+   * BILLING_SCAN_SECONDS no server; padrão do server: 3600).
+   * Ausente/0 = desligada (testes usam evaluateBilling injetado).
+   */
+  billingScanSeconds?: number;
   /** Relógio injetável (testes); padrão: hora real. */
   now?: () => Date;
+  /** Log estruturado do Fastify (server liga; testes desligam). */
+  logger?: boolean;
 }
 
 const emailSchema = z.string().trim().toLowerCase().email().max(254);
@@ -303,7 +332,9 @@ const eventsQuerySchema = z.object({ ticket: z.string().min(1).max(1000) });
 // Config por tipo é estrita: chave desconhecida (ex.: segredo colado
 // por engano) é recusada com 400 — segredo só via secretRef.
 const pixConfigSchema = z.object({
-  pixKey: z.string().trim().min(1).max(200).optional(),
+  pixKey: z.string().trim().min(1)
+    .max(77, "Chave Pix longa demais para o QR Code (máx. 77 caracteres)")
+    .optional(),
   merchantName: z.string().trim().min(1).max(60).optional(),
   merchantCity: z.string().trim().min(1).max(60).optional(),
   expiresInSeconds: z.number().int().min(1).max(604_800).optional(),
@@ -394,20 +425,98 @@ const dashboardQuerySchema = z.object({
     .refine(isValidTimeZone, "Fuso horário inválido").optional(),
 });
 const createInviteSchema = z.object({ email: emailSchema, role: roleSchema });
+const planSlugSchema = z.string().trim().toLowerCase()
+  .regex(/^[a-z0-9][a-z0-9-]{1,62}$/, "Slug de plano inválido");
+const subscriptionStatusSchema = z.enum(
+  SUBSCRIPTION_STATUSES as [SubscriptionStatus, ...SubscriptionStatus[]]);
+const billingMethodSchema = z.enum(
+  BILLING_METHODS as [BillingMethod, ...BillingMethod[]]);
 const adminTenantsQuerySchema = z.object({
   search: z.string().trim().max(200).optional(),
   status: z.enum(TENANT_STATUSES as ["active", "suspended"]).optional(),
-  plan: z.enum(TENANT_PLANS as ["trial", "basico", "pro"]).optional(),
+  plan: planSlugSchema.optional(),
+  subscriptionStatus: subscriptionStatusSchema.optional(),
   page: z.coerce.number().int().min(1).max(100_000).optional(),
   pageSize: z.coerce.number().int().min(1).max(100).optional(),
 });
 const patchAdminTenantSchema = nonEmptyPatch({
   status: z.enum(TENANT_STATUSES as ["active", "suspended"]).optional(),
-  plan: z.enum(TENANT_PLANS as ["trial", "basico", "pro"]).optional(),
+  plan: planSlugSchema.optional(),
   trialEndsAt: z.string().trim()
     .refine((v) => !Number.isNaN(Date.parse(v)), "Data inválida")
     .transform((v) => new Date(v))
     .nullable().optional(),
+});
+// Painel do vendedor (0010): plano com limites (null = ilimitado) e
+// recursos; slug é imutável depois de criado (espelho no tenant).
+const planLimitSchema = z.number().int().min(0).max(100_000).nullable();
+const planLimitsSchema = z.object({
+  tables: planLimitSchema.optional(),
+  users: planLimitSchema.optional(),
+  tenantsPerOwner: planLimitSchema.optional(),
+  cameras: planLimitSchema.optional(),
+}).strict();
+const planFeaturesSchema = z.object({
+  delivery: z.boolean().optional(),
+  cameras: z.boolean().optional(),
+  estoque: z.boolean().optional(),
+  financeiro: z.boolean().optional(),
+  qr: z.boolean().optional(),
+}).strict();
+const createPlanSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  slug: planSlugSchema,
+  priceCents: z.number().int().min(0).max(MAX_CENTS),
+  limits: planLimitsSchema.optional(),
+  features: planFeaturesSchema.optional(),
+  graceDays: z.number().int().min(0).max(60).optional(),
+  active: z.boolean().optional(),
+}).strict();
+const patchPlanSchema = nonEmptyPatch({
+  name: z.string().trim().min(1).max(80).optional(),
+  priceCents: z.number().int().min(0).max(MAX_CENTS).optional(),
+  limits: planLimitsSchema.optional(),
+  features: planFeaturesSchema.optional(),
+  graceDays: z.number().int().min(0).max(60).optional(),
+  active: z.boolean().optional(),
+});
+const assignSubscriptionSchema = z.object({
+  planSlug: planSlugSchema,
+  paymentMethod: billingMethodSchema.nullable().optional(),
+  trialDays: z.number().int().min(1).max(365).optional(),
+}).strict();
+const extendTrialSchema = z.object({
+  days: z.number().int().min(1).max(365),
+}).strict();
+const createInvoiceSchema = z.object({
+  amountCents: z.number().int().min(1).max(MAX_CENTS).optional(),
+  method: billingMethodSchema.optional(),
+  dueAt: z.string().trim()
+    .refine((v) => !Number.isNaN(Date.parse(v)), "Data inválida")
+    .transform((v) => new Date(v)).optional(),
+  description: z.string().trim().max(300).optional(),
+}).strict();
+const markPaidSchema = z.object({
+  method: billingMethodSchema.optional(),
+}).strict();
+const createNoteSchema = z.object({
+  body: z.string().trim().min(1).max(2000),
+}).strict();
+const adminAuditQuerySchema = z.object({
+  tenantId: uuidSchema.optional(),
+  action: z.string().trim().min(1).max(80).optional(),
+  page: z.coerce.number().int().min(1).max(100_000).optional(),
+  pageSize: z.coerce.number().int().min(1).max(100).optional(),
+});
+const billingWebhookSchema = z.object({
+  eventId: z.string().trim().min(1).max(200),
+  type: z.string().trim().min(1).max(80),
+  externalId: z.string().trim().min(1).max(200),
+  amountCents: z.number().int().min(1).max(MAX_CENTS).optional(),
+  method: billingMethodSchema.optional(),
+  paidAt: z.string().trim()
+    .refine((v) => !Number.isNaN(Date.parse(v)), "Data inválida")
+    .transform((v) => new Date(v)).optional(),
 });
 const forgotPasswordSchema = z.object({ email: emailSchema });
 const resetPasswordSchema = z.object({
@@ -1050,6 +1159,53 @@ const publicFinancialEntry = (e: FinancialEntry) => ({
   updatedAt: e.updatedAt.toISOString(),
 });
 
+// ---- Painel do vendedor (0010): serializers públicos do admin ----
+const publicPlan = (plan: Plan) => ({
+  id: plan.id, name: plan.name, slug: plan.slug,
+  priceCents: plan.priceCents, limits: plan.limits,
+  features: plan.features, graceDays: plan.graceDays,
+  active: plan.active,
+  createdAt: plan.createdAt.toISOString(),
+  updatedAt: plan.updatedAt.toISOString(),
+});
+const publicSubscription = (sub: Subscription) => ({
+  id: sub.id, tenantId: sub.tenantId, planId: sub.planId,
+  status: sub.status, billingCycle: sub.billingCycle,
+  paymentMethod: sub.paymentMethod,
+  trialEndsAt: iso(sub.trialEndsAt),
+  nextBillingAt: iso(sub.nextBillingAt),
+  currentPeriodStart: iso(sub.currentPeriodStart),
+  currentPeriodEnd: iso(sub.currentPeriodEnd),
+  graceDays: sub.graceDays, startedAt: sub.startedAt.toISOString(),
+  cancelledAt: iso(sub.cancelledAt),
+  createdAt: sub.createdAt.toISOString(),
+  updatedAt: sub.updatedAt.toISOString(),
+});
+const publicInvoice = (invoice: SubscriptionInvoice) => ({
+  id: invoice.id, tenantId: invoice.tenantId,
+  subscriptionId: invoice.subscriptionId,
+  amountCents: invoice.amountCents, status: invoice.status,
+  method: invoice.method, provider: invoice.provider,
+  externalId: invoice.externalId, description: invoice.description,
+  paymentInstructions: invoice.paymentInstructions,
+  // Cobrança simulada é marcada em toda resposta (nunca fingir real).
+  simulated: invoice.provider === "simulated",
+  dueAt: invoice.dueAt.toISOString(), paidAt: iso(invoice.paidAt),
+  createdAt: invoice.createdAt.toISOString(),
+  updatedAt: invoice.updatedAt.toISOString(),
+});
+const publicTenantNote = (note: TenantNote) => ({
+  id: note.id, tenantId: note.tenantId, authorId: note.authorId,
+  authorName: note.authorName, body: note.body,
+  createdAt: note.createdAt.toISOString(),
+});
+const publicPlatformAudit = (entry: PlatformAuditEntry) => ({
+  id: entry.id, actorId: entry.actorId, actorName: entry.actorName,
+  actorEmail: entry.actorEmail, action: entry.action,
+  tenantId: entry.tenantId, tenantName: entry.tenantName,
+  details: entry.details, createdAt: entry.createdAt.toISOString(),
+});
+
 export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   const platformAdminEmails = new Set(
     (config.platformAdminEmails ?? [])
@@ -1060,7 +1216,20 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   });
   const accessTtl = config.accessTokenTtlSeconds ?? 15 * 60;
   const refreshTtlMs = (config.refreshTokenTtlDays ?? 30) * 24 * 3600 * 1000;
-  const app = Fastify({ logger: false });
+  const app = Fastify({
+    logger: config.logger
+      ? {
+          level: process.env.LOG_LEVEL ?? "info",
+          // Nunca logar credencial/token, mesmo em erro.
+          redact: [
+            "req.headers.authorization", "req.headers['x-edge-token']",
+            "req.headers['x-signature']", "req.headers.cookie",
+          ],
+        }
+      : false,
+    // Corpo acima de 1 MiB vira 413 tratado (ver setErrorHandler).
+    bodyLimit: 1024 * 1024,
+  });
 
   // Barramento SSE + motor de alertas (migration 0008). Avaliação por
   // evento: escritas que mudam comanda/item/mesa/câmera/zona/regras/
@@ -1106,6 +1275,21 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     app.addHook("onClose", async () => clearInterval(scan));
   }
 
+  // Régua de cobrança da assinatura (0010): mesma ideia da varredura
+  // de alertas — relógio injetável p/ teste, intervalo no server.
+  const billingProvider = new SimulatedBillingProvider();
+  const evaluateBillingBound = (at?: Date) =>
+    evaluateBilling(store, at ?? nowFn(), billingProvider);
+  app.decorate("evaluateBilling", evaluateBillingBound);
+  const billingScanSeconds = config.billingScanSeconds ?? 0;
+  if (billingScanSeconds > 0) {
+    const scan = setInterval(() => {
+      void evaluateBillingBound().catch((err) => app.log.error(err));
+    }, billingScanSeconds * 1000);
+    scan.unref?.();
+    app.addHook("onClose", async () => clearInterval(scan));
+  }
+
   // Corpo cru guardado p/ conferir a assinatura HMAC do webhook Pix
   // (a assinatura é sobre os bytes recebidos, não do JSON reserializado).
   app.addContentTypeParser(
@@ -1147,26 +1331,90 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (isPreflight) return reply.status(204).send();
   });
 
-  app.setErrorHandler((err, _req, reply) => {
+  app.setNotFoundHandler((_req, reply) =>
+    reply.status(404).send({
+      error: { code: "not_found", message: "Rota não encontrada" },
+    }));
+
+  app.setErrorHandler((err, req, reply) => {
     if (err instanceof ApiError) {
       return reply.status(err.status).send({
         error: { code: err.code, message: err.message, details: err.details },
       });
     }
     if (err instanceof z.ZodError) {
+      const details = err.issues.map((i) => ({
+        path: i.path.join("."), message: i.message,
+      }));
+      const first = details[0];
       return reply.status(400).send({
         error: {
           code: "validation_error",
-          message: "Dados inválidos",
-          details: err.issues.map((i) => ({
-            path: i.path.join("."), message: i.message,
-          })),
+          message: first
+            ? `Dados inválidos: ${first.path ? `${first.path} — ` : ""}` +
+              first.message
+            : "Dados inválidos",
+          details,
         },
       });
     }
-    app.log.error(err);
+    // Erros do próprio Fastify (corpo grande demais, content-type
+    // não suportado, URL malformada...): são 4xx do cliente, nunca
+    // "erro interno". Mensagem em português, sem vazar detalhe interno.
+    const fastifyErr = err as { statusCode?: number; code?: string };
+    if (typeof fastifyErr.statusCode === "number" &&
+        fastifyErr.statusCode >= 400 && fastifyErr.statusCode < 500) {
+      const messages: Record<number, string> = {
+        400: "Requisição inválida",
+        404: "Rota não encontrada",
+        413: "Dados enviados são grandes demais",
+        415: "Formato de dados não suportado; envie JSON",
+      };
+      return reply.status(fastifyErr.statusCode).send({
+        error: {
+          code: fastifyErr.code ?? "bad_request",
+          message: messages[fastifyErr.statusCode] ??
+            "Requisição inválida",
+        },
+      });
+    }
+    // Rede de segurança p/ erro do Postgres que escapou dos stores
+    // (constraint nova, corrida): vira 4xx amigável, nunca 500 cru.
+    // O detalhe técnico fica só no log do servidor.
+    const pgCode = (err as { code?: string }).code;
+    const pgMessages: Record<string, [number, string]> = {
+      "23505": [409, "Registro já existe ou está duplicado"],
+      "23503": [409, "Registro ligado a outros dados; desative em vez de excluir"],
+      "23514": [400, "Dados fora do limite permitido; confira os valores"],
+      "23502": [400, "Faltou um campo obrigatório"],
+      "22003": [400, "Valor acima do limite suportado"],
+      "22P02": [400, "Identificador inválido"],
+    };
+    if (pgCode && pgMessages[pgCode]) {
+      const [status, message] = pgMessages[pgCode];
+      console.error(JSON.stringify({
+        level: "warn", msg: "erro de banco tratado", pgCode,
+        method: req.method, url: req.url.split("?")[0],
+        constraint: (err as { constraint?: string }).constraint,
+      }));
+      return reply.status(status).send({
+        error: { code: "database_constraint", message },
+      });
+    }
+    // 500 de verdade: log estruturado no servidor (sem corpo, sem
+    // headers, sem segredo) e mensagem genérica p/ o cliente.
+    console.error(JSON.stringify({
+      level: "error", msg: "erro interno",
+      method: req.method, url: req.url.split("?")[0],
+      error: err instanceof Error ? err.message : String(err),
+      stack: err instanceof Error ? err.stack : undefined,
+    }));
     return reply.status(500).send({
-      error: { code: "internal_error", message: "Erro interno" },
+      error: {
+        code: "internal_error",
+        message: "Algo deu errado no servidor. Tente novamente; " +
+          "se continuar, avise o suporte.",
+      },
     });
   });
 
@@ -1180,28 +1428,82 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
              expiresIn: accessTtl };
   }
 
-  async function requireUser(req: FastifyRequest): Promise<User> {
+  type AuthedUser = User & {
+    /** Presente só no token "ver como" (somente leitura, 1 tenant). */
+    impersonation?: { tenantId: string };
+  };
+
+  async function requireUser(req: FastifyRequest): Promise<AuthedUser> {
     const header = req.headers.authorization ?? "";
     const [scheme, token] = header.split(" ");
     if (scheme !== "Bearer" || !token) throw unauthorized();
     const claims = verifyAccessToken(token, config.jwtSecret);
-    if (!claims) throw unauthorized("Token inválido ou expirado");
-    const user = await store.findUserById(claims.userId);
-    if (!user) throw unauthorized("Usuário não existe mais");
-    return user;
+    if (claims) {
+      const user = await store.findUserById(claims.userId);
+      if (!user) throw unauthorized("Usuário não existe mais");
+      return user;
+    }
+    // Token de impersonação somente-leitura do painel: preso a um
+    // tenant, 15 min, qualquer escrita é bloqueada aqui no servidor
+    // (não é só esconder botão no web).
+    const impersonation = verifyImpersonationToken(token, config.jwtSecret);
+    if (impersonation) {
+      if (req.method !== "GET" && req.method !== "HEAD")
+        throw new ApiError(403, "IMPERSONATION_READ_ONLY",
+          "Visão somente leitura da plataforma: nenhuma alteração " +
+          "pode ser feita como o cliente");
+      const admin = await store.findUserById(impersonation.adminId);
+      if (!admin || admin.platformRole !== "admin")
+        throw unauthorized("Token inválido ou expirado");
+      return { ...admin, impersonation: { tenantId: impersonation.tenantId } };
+    }
+    throw unauthorized("Token inválido ou expirado");
   }
 
   /**
    * Resolve tenant + papel a partir da membership do usuário autenticado.
    * Nunca confia em tenant_id do cliente: quem não é membro recebe 404.
    */
+  /** Recurso do plano exigido pela rota do tenant (0010), se houver. */
+  function featureForTenantPath(path: string): PlanFeature | null {
+    const segments = path.split("/").filter(Boolean);
+    if (segments[0] !== "tenants") return null;
+    const resource = segments[2];
+    if (resource === "simulator")
+      return segments[3] === "delivery" ? "delivery" : "cameras";
+    if (["cameras", "camera-zones", "alert-rules", "edge-devices",
+         "occupancy"].includes(resource ?? ""))
+      return "cameras";
+    if (["delivery", "delivery-orders", "customers"].includes(resource ?? ""))
+      return "delivery";
+    if (resource === "ingredients" || resource === "stock" ||
+        (resource === "products" && segments[4] === "recipe"))
+      return "estoque";
+    if (resource === "finance") return "financeiro";
+    if (resource === "tables" && segments[4] === "qr-token") return "qr";
+    return null;
+  }
+
   async function requireMembership(req: FastifyRequest, tenantId: string) {
     const user = await requireUser(req);
     if (!uuidSchema.safeParse(tenantId).success) throw notFound();
-    const membership = await store.getMembership(tenantId, user.id);
-    if (!membership) throw notFound("Estabelecimento não encontrado");
     const tenant = await store.getTenant(tenantId);
     if (!tenant) throw notFound("Estabelecimento não encontrado");
+    if (user.impersonation) {
+      // "Ver como": só o tenant do token, só leitura (escrita já
+      // barrada em requireUser), inclusive suspenso (suporte).
+      if (user.impersonation.tenantId !== tenantId) throw notFound();
+      return {
+        user,
+        membership: {
+          tenantId, userId: user.id, role: "owner" as Role,
+          createdAt: tenant.createdAt,
+        },
+        tenant,
+      };
+    }
+    const membership = await store.getMembership(tenantId, user.id);
+    if (!membership) throw notFound("Estabelecimento não encontrado");
     // Tenant suspenso (fase 5): bloqueia TODAS as rotas
     // /tenants/:id/* p/ membros (inclusive leitura), com código
     // próprio p/ o web mostrar a tela de suspensão. Não-membro
@@ -1210,7 +1512,39 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (tenant.status === "suspended")
       throw new ApiError(403, "TENANT_SUSPENDED",
         "Estabelecimento suspenso; fale com o suporte da plataforma");
+    // Recurso fora do plano (0010): 403 claro de upgrade nas rotas do
+    // recurso. Admin da plataforma tem bypass (suporte/teste).
+    const feature = featureForTenantPath(req.url.split("?")[0] ?? "");
+    if (feature && user.platformRole !== "admin") {
+      const current = await store.ensureTenantSubscription(
+        tenantId, nowFn());
+      if (current) assertPlanFeature(current.plan, feature);
+    }
     return { user, membership, tenant };
+  }
+
+  /** Limite do plano ao criar mesa/usuário/câmera (admin: bypass). */
+  async function enforcePlanLimit(
+    user: AuthedUser, tenantId: string,
+    kind: "tables" | "users" | "cameras",
+  ) {
+    if (user.platformRole === "admin") return;
+    const current = await store.ensureTenantSubscription(tenantId, nowFn());
+    if (!current) return;
+    const usage = await store.tenantUsage(tenantId);
+    const labels = {
+      tables: "mesas", users: "usuários da equipe", cameras: "câmeras",
+    } as const;
+    assertPlanLimit(
+      current.plan, labels[kind], current.plan.limits[kind], usage[kind]);
+  }
+
+  /** Recurso do plano em rota pública: desligado = 404 genérico. */
+  async function assertPublicPlanFeature(
+    tenantId: string, feature: PlanFeature,
+  ) {
+    const current = await store.ensureTenantSubscription(tenantId, nowFn());
+    if (current && !current.plan.features[feature]) throw notFound();
   }
 
   /**
@@ -1220,7 +1554,9 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
    */
   async function requirePlatformAdmin(req: FastifyRequest) {
     const user = await requireUser(req);
-    if (user.platformRole !== "admin") throw notFound();
+    // Token "ver como" nunca abre o painel da plataforma.
+    if (user.impersonation || user.platformRole !== "admin")
+      throw notFound();
     return user;
   }
 
@@ -1311,6 +1647,9 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     // Erro genérico: não revela se o e-mail existe.
     if (!found || !(await verifyPassword(body.password, found.passwordHash)))
       throw unauthorized("E-mail ou senha inválidos");
+    // Login certo zera o contador: o limite é p/ força bruta, não
+    // p/ quem entra e sai várias vezes no dia.
+    loginAttempts.delete(`${req.ip}:${body.email}`);
     const user = await maybePromotePlatformAdmin(found);
     await store.audit(null, user.id, "auth.login");
     const tenants = await store.listTenantsForUser(user.id);
@@ -1398,6 +1737,19 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   app.post("/tenants", async (req, reply) => {
     const user = await requireUser(req);
     const body = createTenantSchema.parse(req.body);
+    // Limite de estabelecimentos por dono do plano (admin: bypass).
+    if (user.platformRole !== "admin") {
+      const [owned, limit] = await Promise.all([
+        store.countOwnedTenants(user.id),
+        store.maxTenantsPerOwnerForUser(user.id),
+      ]);
+      if (limit !== null && owned >= limit)
+        throw new ApiError(409, "PLAN_LIMIT",
+          `Limite do seu plano atingido: estabelecimentos ` +
+          `(${owned} de ${limit}). Faça upgrade de plano ou fale ` +
+          `com o suporte da plataforma para liberar.`,
+          { limit, current: owned, upgrade: true });
+    }
     const { tenant, membership } = await store.createTenantForUser(
       user.id, body.name, body.slug ?? slugify(body.name),
     );
@@ -1422,6 +1774,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     const body = addMemberSchema.parse(req.body);
     if (body.role === "owner" && membership.role !== "owner")
       throw forbidden("Só owner pode conceder o papel owner");
+    await enforcePlanLimit(user, req.params.id, "users");
     const member = await store.addMemberByEmail(req.params.id, body.email, body.role);
     if (!member)
       throw notFound(
@@ -1504,6 +1857,9 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         throw forbidden(
           "Só owner ou manager altera as configurações do estabelecimento");
       const body = putTenantSettingsSchema.parse(req.body ?? {});
+      if (body.serviceFeePercent !== undefined)
+        body.serviceFeePercent =
+          Math.round(body.serviceFeePercent * 100) / 100;
       const settings = await store.upsertTenantSettings(tenant.id, body);
       await store.audit(tenant.id, user.id, "tenant.settings_update",
         { fields: Object.keys(body) });
@@ -1724,6 +2080,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       const { user } = await requireWriter(req, req.params.tenantId);
       const body = createTableSchema.parse(req.body);
       await requireAreaInTenant(req.params.tenantId, body.areaId);
+      await enforcePlanLimit(user, req.params.tenantId, "tables");
       const table = await store.createTable(req.params.tenantId, {
         areaId: body.areaId ?? null,
         label: body.label,
@@ -1963,7 +2320,11 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         throw conflict(
           "Há itens não entregues; entregue ou cancele antes de fechar",
           { itemIds: pending.map((i) => i.id) });
-      const discountPercent = body.discountPercent ?? null;
+      // numeric(5,2) no Postgres: arredonda p/ 2 casas nos dois
+      // stores, senão o valor gravado diverge do exibido.
+      const roundPercent = (v: number) => Math.round(v * 100) / 100;
+      const discountPercent = body.discountPercent == null
+        ? null : roundPercent(body.discountPercent);
       const discountCentsInput = body.discountCents ?? null;
       if (discountPercent !== null && discountPercent > 0 &&
           discountCentsInput !== null && discountCentsInput > 0)
@@ -1975,7 +2336,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         : (discountCentsInput ?? 0);
       if (discountCents > subtotalCents)
         throw badRequest("Desconto maior que o subtotal");
-      const serviceFeePercent = body.serviceFeePercent ?? 0;
+      const serviceFeePercent = roundPercent(body.serviceFeePercent ?? 0);
       const serviceFeeCents = Math.round(
         (subtotalCents - discountCents) * serviceFeePercent / 100);
       const totalCents = subtotalCents - discountCents + serviceFeeCents;
@@ -1988,6 +2349,11 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       const bodyPaidCents = payments.reduce(
         (sum, p) => sum + p.amountCents, 0);
       const paidCents = existingPaidCents + bodyPaidCents;
+      if (subtotalCents > 2_147_483_647 || totalCents > 2_147_483_647 ||
+          paidCents > 2_147_483_647)
+        throw badRequest(
+          "Valor da comanda acima do limite suportado; confira os " +
+          "preços e quantidades dos itens");
       if (paidCents < totalCents)
         throw badRequest("Pagamento insuficiente", {
           totalCents, paidCents, remainingCents: totalCents - paidCents,
@@ -2215,6 +2581,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (token.length < 10 || token.length > 200) throw notFound();
     const found = await store.findTableByQrTokenHash(hashOpaqueToken(token));
     if (!found) throw notFound();
+    // Cardápio QR fora do plano: link público responde 404 genérico.
+    await assertPublicPlanFeature(found.tenant.id, "qr");
     return found;
   }
 
@@ -2358,12 +2726,19 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       }
       reply.raw.writeHead(200, headers);
       reply.raw.write(": connected\n\n");
+      const safeWrite = (chunk: string) => {
+        // Socket já fechado pelo cliente não pode derrubar o processo.
+        try {
+          if (!reply.raw.writableEnded && !reply.raw.destroyed)
+            reply.raw.write(chunk);
+        } catch { /* cliente desconectou */ }
+      };
       const unsubscribe = events.subscribe(req.params.tenantId, (event) => {
-        reply.raw.write(
+        safeWrite(
           `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
       });
       const heartbeat = setInterval(() => {
-        reply.raw.write(": heartbeat\n\n");
+        safeWrite(": heartbeat\n\n");
       }, 25_000);
       heartbeat.unref?.();
       req.raw.on("close", () => {
@@ -2467,12 +2842,20 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           throw conflict(
             "Integração Pix estática sem pixKey configurada; " +
             "informe config.pixKey em PUT .../integrations/pix");
-        charge = {
-          externalId: txid,
-          payload: buildStaticPixBrCode({
+        let payload: string;
+        try {
+          payload = buildStaticPixBrCode({
             pixKey: config.pixKey, merchantName, merchantCity,
             amountCents: body.amountCents, txid,
-          }),
+          });
+        } catch {
+          throw conflict(
+            "Chave Pix longa demais para o QR Code; confira a chave " +
+            "configurada na integração Pix");
+        }
+        charge = {
+          externalId: txid,
+          payload,
           expiresAt: new Date(Date.now() + expiresInSeconds * 1000),
         };
       } else {
@@ -2512,12 +2895,19 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           "Integração Pix sem pixKey configurada; informe " +
           "config.pixKey em PUT .../integrations/pix");
       const tenant = await store.getTenant(req.params.tenantId);
-      const brCode = buildStaticPixBrCode({
-        pixKey: config.pixKey,
-        merchantName: config.merchantName ?? tenant?.name ?? "Loja",
-        merchantCity: config.merchantCity ?? "Cidade",
-        amountCents: query.amountCents, txid: newTxid(),
-      });
+      let brCode: string;
+      try {
+        brCode = buildStaticPixBrCode({
+          pixKey: config.pixKey,
+          merchantName: config.merchantName ?? tenant?.name ?? "Loja",
+          merchantCity: config.merchantCity ?? "Cidade",
+          amountCents: query.amountCents, txid: newTxid(),
+        });
+      } catch {
+        throw conflict(
+          "Chave Pix longa demais para o QR Code; confira a chave " +
+          "configurada na integração Pix");
+      }
       return { brCode, amountCents: query.amountCents ?? null };
     },
   );
@@ -2882,10 +3272,10 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       };
       const station = config.stations?.[body.kind];
       const width: PrintWidth = station?.width ?? 42;
-      const destination = station?.name && station?.address
+      const destination = (station?.name && station?.address
         ? `${station.name} (${station.address})`
         : station?.name ?? station?.address ??
-          "Impressora simulada (sandbox)";
+          "Impressora simulada (sandbox)").slice(0, 200);
       const tenant = await store.getTenant(req.params.tenantId);
       const activeItems = view.items.filter((i) => i.status !== "cancelled");
       const orderLike = {
@@ -3022,6 +3412,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       if (existing &&
           await store.getMembership(req.params.tenantId, existing.id))
         throw conflict("Esta pessoa já é membro deste estabelecimento");
+      await enforcePlanLimit(user, req.params.tenantId, "users");
       const token = newOpaqueToken(32);
       const invite = await store.createMemberInvite(req.params.tenantId, {
         email: body.email, role: body.role,
@@ -3097,6 +3488,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       if (user.email.toLowerCase() !== invite.email.toLowerCase())
         throw forbidden(
           "Este convite é para outro e-mail; entre com a conta convidada");
+      await enforcePlanLimit(user, tenant.id, "users");
       // 409 se já membro (store); null = convite deixou de valer.
       const accepted = await store.acceptMemberInvite(invite.id, user.id);
       if (!accepted) throw notFound();
@@ -3110,31 +3502,142 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     },
   );
 
-  // ---- Admin da plataforma (fase 5) ----
+  // ---- Admin da plataforma / painel do vendedor (fase 5 + 0010) ----
   // Só platform_role='admin' (bootstrap PLATFORM_ADMIN_EMAILS);
-  // qualquer outro autenticado recebe 404. today/last30d em
-  // America/Sao_Paulo. PATCH audita cada campo alterado.
+  // qualquer outro autenticado — inclusive owner de tenant — recebe
+  // 404. Cobrança é SIMULADA (adaptador sandbox em src/billing.ts):
+  // toda fatura/resposta carrega simulated=true.
   app.get("/admin/overview", async (req) => {
     await requirePlatformAdmin(req);
-    return store.adminOverview(new Date());
+    return store.adminOverview(nowFn());
   });
 
+  /** Métricas do vendedor: MRR, receita do mês, trials, churn etc. */
+  app.get("/admin/platform/overview", async (req) => {
+    await requirePlatformAdmin(req);
+    const [metrics, overview] = await Promise.all([
+      computePlatformMetrics(store, nowFn()),
+      store.adminOverview(nowFn()),
+    ]);
+    return { ...metrics, overview, simulated: true };
+  });
+
+  /** Roda a régua de cobrança agora (a varredura periódica também). */
+  app.post("/admin/billing/evaluate", async (req) => {
+    const admin = await requirePlatformAdmin(req);
+    const result = await evaluateBillingBound();
+    await store.addPlatformAudit(
+      admin.id, "billing.evaluate_manual", null, { ...result });
+    return { ok: true, ...result, simulated: true };
+  });
+
+  // ---- Planos ----
+  app.get("/admin/plans", async (req) => {
+    await requirePlatformAdmin(req);
+    const plans = await store.listPlans();
+    return { plans: plans.map(publicPlan) };
+  });
+
+  app.post("/admin/plans", async (req, reply) => {
+    const admin = await requirePlatformAdmin(req);
+    const body = createPlanSchema.parse(req.body ?? {});
+    const plan = await store.createPlan({
+      name: body.name, slug: body.slug, priceCents: body.priceCents,
+      limits: {
+        tables: body.limits?.tables ?? null,
+        users: body.limits?.users ?? null,
+        tenantsPerOwner: body.limits?.tenantsPerOwner ?? null,
+        cameras: body.limits?.cameras ?? null,
+      },
+      features: {
+        delivery: body.features?.delivery ?? false,
+        cameras: body.features?.cameras ?? false,
+        estoque: body.features?.estoque ?? false,
+        financeiro: body.features?.financeiro ?? false,
+        qr: body.features?.qr ?? true,
+      },
+      graceDays: body.graceDays ?? 7,
+      active: body.active ?? true,
+    });
+    await store.addPlatformAudit(admin.id, "platform.plan_create", null, {
+      planId: plan.id, slug: plan.slug, priceCents: plan.priceCents,
+    });
+    return reply.status(201).send({ plan: publicPlan(plan) });
+  });
+
+  app.patch<{ Params: { id: string } }>(
+    "/admin/plans/:id", async (req) => {
+      const admin = await requirePlatformAdmin(req);
+      requireUuidId(req.params.id, "Plano não encontrado");
+      const body = patchPlanSchema.parse(req.body ?? {});
+      const before = await store.getPlanById(req.params.id);
+      if (!before) throw notFound("Plano não encontrado");
+      const plan = await store.updatePlan(req.params.id, {
+        ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.priceCents !== undefined
+          ? { priceCents: body.priceCents } : {}),
+        ...(body.limits !== undefined
+          ? { limits: { ...before.limits, ...body.limits } } : {}),
+        ...(body.features !== undefined
+          ? { features: { ...before.features, ...body.features } } : {}),
+        ...(body.graceDays !== undefined
+          ? { graceDays: body.graceDays } : {}),
+        ...(body.active !== undefined ? { active: body.active } : {}),
+      });
+      if (!plan) throw notFound("Plano não encontrado");
+      await store.addPlatformAudit(admin.id, "platform.plan_update", null, {
+        planId: plan.id, slug: plan.slug, fields: Object.keys(body),
+        priceCents: plan.priceCents,
+      });
+      return { plan: publicPlan(plan) };
+    },
+  );
+
+  // ---- Clientes ----
   app.get("/admin/tenants", async (req) => {
     await requirePlatformAdmin(req);
     const query = adminTenantsQuerySchema.parse(req.query);
+    // Plano inexistente = 400 (não vaza como lista vazia silenciosa).
+    if (query.plan && !(await store.getPlanBySlug(query.plan)))
+      throw badRequest(`Plano desconhecido: ${query.plan}`);
     const page = query.page ?? 1;
     const pageSize = query.pageSize ?? 20;
     const { items, total } = await store.listAdminTenants({
       search: query.search || undefined,
-      status: query.status, plan: query.plan, page, pageSize,
-    }, new Date());
+      status: query.status, plan: query.plan,
+      subscriptionStatus: query.subscriptionStatus, page, pageSize,
+    }, nowFn());
     return { items, total, page, pageSize };
   });
+
+  /** Ficha do cliente: assinatura, plano, faturas, uso x limites, notas. */
+  async function adminTenantDetail(tenantId: string) {
+    const detail = await store.getAdminTenant(tenantId, nowFn());
+    if (!detail) return null;
+    const [current, invoices, usage, notes] = await Promise.all([
+      store.ensureTenantSubscription(tenantId, nowFn()),
+      store.listInvoices(tenantId),
+      store.tenantUsage(tenantId),
+      store.listTenantNotes(tenantId),
+    ]);
+    return {
+      ...detail,
+      subscription: current
+        ? publicSubscription(current.subscription) : null,
+      planDetail: current ? publicPlan(current.plan) : null,
+      invoices: invoices.map(publicInvoice),
+      usage: {
+        ...usage,
+        limits: current?.plan.limits ?? null,
+      },
+      notes: notes.map(publicTenantNote),
+    };
+  }
 
   app.get<{ Params: { id: string } }>("/admin/tenants/:id", async (req) => {
     await requirePlatformAdmin(req);
     if (!uuidSchema.safeParse(req.params.id).success) throw notFound();
-    const tenant = await store.getAdminTenant(req.params.id, new Date());
+    const tenant = await adminTenantDetail(req.params.id);
     if (!tenant) throw notFound();
     return { tenant };
   });
@@ -3151,25 +3654,372 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         status: beforeTenant.status, plan: beforeTenant.plan,
         trialEndsAt: beforeTenant.trialEndsAt,
       };
+      let plan: Plan | null = null;
+      if (body.plan !== undefined) {
+        plan = await store.getPlanBySlug(body.plan);
+        if (!plan) throw badRequest(`Plano desconhecido: ${body.plan}`);
+      }
       const patch: AdminTenantPatch = {
         status: body.status, plan: body.plan,
         trialEndsAt: body.trialEndsAt,
       };
       const updated = await store.updateTenantAdmin(req.params.id, patch);
       if (!updated) throw notFound();
-      // Auditoria de cada mudança (campo, de, para).
+      // Sincroniza a assinatura com o PATCH legado: trocar plano
+      // assina o plano; mexer no trial ajusta a assinatura;
+      // suspender/reativar espelha o status comercial.
+      const now = nowFn();
+      if (plan && plan.slug !== before.plan) {
+        await assignPlan(store, updated, plan, {
+          now, trialEndsAt: body.trialEndsAt ?? undefined,
+        });
+      } else if (body.trialEndsAt !== undefined) {
+        const current = await store.ensureTenantSubscription(
+          req.params.id, now);
+        if (current)
+          await store.updateSubscription(current.subscription.id, {
+            trialEndsAt: body.trialEndsAt,
+          });
+      }
+      if (body.status !== undefined && body.status !== before.status) {
+        const current = await store.ensureTenantSubscription(
+          req.params.id, now);
+        if (current && current.subscription.status !== "cancelada") {
+          if (body.status === "suspended") {
+            await store.updateSubscription(current.subscription.id, {
+              status: "suspensa",
+            });
+          } else if (current.subscription.status === "suspensa") {
+            await store.updateSubscription(current.subscription.id, {
+              status: current.plan.slug === "trial" &&
+                  current.subscription.trialEndsAt &&
+                  current.subscription.trialEndsAt.getTime() > now.getTime()
+                ? "trial" : "ativa",
+            });
+          }
+        }
+      }
+      // Auditoria de cada mudança (campo, de, para) — legado + plataforma.
       const changes: Array<[string, unknown, unknown]> = [
         ["status", before.status, updated.status],
         ["plan", before.plan, updated.plan],
         ["trialEndsAt", iso(before.trialEndsAt), iso(updated.trialEndsAt)],
       ];
       for (const [field, from, to] of changes) {
-        if (from !== to)
+        if (from !== to) {
           await store.audit(req.params.id, admin.id, "admin.tenant_update",
             { field, from, to });
+          await store.addPlatformAudit(
+            admin.id, "platform.tenant_update", req.params.id,
+            { field, from, to });
+        }
       }
-      const detail = await store.getAdminTenant(req.params.id, new Date());
+      const detail = await adminTenantDetail(req.params.id);
       return { tenant: detail };
+    },
+  );
+
+  /** Trocar/assinar plano (não gera fatura; cobrança é ação própria). */
+  app.post<{ Params: { id: string } }>(
+    "/admin/tenants/:id/subscription", async (req) => {
+      const admin = await requirePlatformAdmin(req);
+      if (!uuidSchema.safeParse(req.params.id).success) throw notFound();
+      const body = assignSubscriptionSchema.parse(req.body ?? {});
+      const tenant = await store.getTenant(req.params.id);
+      if (!tenant) throw notFound();
+      const plan = await store.getPlanBySlug(body.planSlug);
+      if (!plan) throw badRequest(`Plano desconhecido: ${body.planSlug}`);
+      if (!plan.active)
+        throw conflict(`Plano ${plan.name} está inativo para novas assinaturas`);
+      const before = await store.ensureTenantSubscription(
+        tenant.id, nowFn());
+      const { subscription } = await assignPlan(store, tenant, plan, {
+        now: nowFn(),
+        paymentMethod: body.paymentMethod ?? undefined,
+        trialDays: body.trialDays,
+      });
+      await store.addPlatformAudit(
+        admin.id, "platform.subscription_change", tenant.id, {
+          fromPlan: before?.plan.slug ?? null, toPlan: plan.slug,
+          subscriptionId: subscription.id, status: subscription.status,
+        });
+      return {
+        subscription: publicSubscription(subscription),
+        plan: publicPlan(plan),
+        tenant: await adminTenantDetail(tenant.id),
+      };
+    },
+  );
+
+  /** Estender trial: soma dias, volta p/ trial e reativa se suspenso. */
+  app.post<{ Params: { id: string } }>(
+    "/admin/tenants/:id/extend-trial", async (req) => {
+      const admin = await requirePlatformAdmin(req);
+      if (!uuidSchema.safeParse(req.params.id).success) throw notFound();
+      const body = extendTrialSchema.parse(req.body ?? {});
+      const tenant = await store.getTenant(req.params.id);
+      if (!tenant) throw notFound();
+      const now = nowFn();
+      const current = await store.ensureTenantSubscription(tenant.id, now);
+      if (!current) throw notFound();
+      const base = current.subscription.trialEndsAt &&
+          current.subscription.trialEndsAt.getTime() > now.getTime()
+        ? current.subscription.trialEndsAt : now;
+      const trialEndsAt = addDays(base, body.days);
+      const subscription = await store.updateSubscription(
+        current.subscription.id, {
+          status: "trial", trialEndsAt, cancelledAt: null,
+        });
+      await store.updateTenantAdmin(tenant.id, {
+        status: "active", trialEndsAt,
+      });
+      await store.addPlatformAudit(
+        admin.id, "platform.trial_extend", tenant.id, {
+          days: body.days, trialEndsAt: trialEndsAt.toISOString(),
+        });
+      return {
+        subscription: subscription
+          ? publicSubscription(subscription) : null,
+        tenant: await adminTenantDetail(tenant.id),
+      };
+    },
+  );
+
+  /** Cancelar assinatura: acesso até o fim do período (régua suspende). */
+  app.post<{ Params: { id: string } }>(
+    "/admin/tenants/:id/cancel-subscription", async (req) => {
+      const admin = await requirePlatformAdmin(req);
+      if (!uuidSchema.safeParse(req.params.id).success) throw notFound();
+      const tenant = await store.getTenant(req.params.id);
+      if (!tenant) throw notFound();
+      const current = await store.ensureTenantSubscription(
+        tenant.id, nowFn());
+      if (!current) throw notFound();
+      if (current.subscription.status === "cancelada")
+        throw conflict("Assinatura já está cancelada");
+      const subscription = await store.updateSubscription(
+        current.subscription.id, {
+          status: "cancelada", cancelledAt: nowFn(),
+        });
+      await store.addPlatformAudit(
+        admin.id, "platform.subscription_cancel", tenant.id, {
+          subscriptionId: current.subscription.id,
+          plan: current.plan.slug,
+        });
+      return {
+        subscription: subscription
+          ? publicSubscription(subscription) : null,
+        tenant: await adminTenantDetail(tenant.id),
+      };
+    },
+  );
+
+  /** Gerar cobrança manual (adaptador simulado, marcado como tal). */
+  app.post<{ Params: { id: string } }>(
+    "/admin/tenants/:id/invoices", async (req, reply) => {
+      const admin = await requirePlatformAdmin(req);
+      if (!uuidSchema.safeParse(req.params.id).success) throw notFound();
+      const body = createInvoiceSchema.parse(req.body ?? {});
+      const tenant = await store.getTenant(req.params.id);
+      if (!tenant) throw notFound();
+      const current = await store.ensureTenantSubscription(
+        tenant.id, nowFn());
+      if (!current) throw notFound();
+      if (current.subscription.status === "cancelada")
+        throw conflict(
+          "Assinatura cancelada; troque o plano antes de cobrar");
+      const amountCents = body.amountCents ?? current.plan.priceCents;
+      if (amountCents <= 0)
+        throw badRequest(
+          "Informe amountCents: o plano atual não tem preço mensal");
+      const method = body.method ??
+        current.subscription.paymentMethod ?? "pix";
+      const dueAt = body.dueAt ?? addDays(nowFn(), 3);
+      const description = body.description ??
+        `Assinatura Olho Certo — plano ${current.plan.name} (mensal)`;
+      const charge = await billingProvider.createCharge({
+        amountCents, method, description, dueAt,
+      });
+      const invoice = await store.createInvoice({
+        tenantId: tenant.id, subscriptionId: current.subscription.id,
+        amountCents, method, provider: charge.provider,
+        externalId: charge.externalId, description,
+        paymentInstructions: charge.paymentInstructions, dueAt,
+      });
+      await store.addPlatformAudit(
+        admin.id, "billing.invoice_created_manual", tenant.id, {
+          invoiceId: invoice.id, amountCents, method,
+          dueAt: dueAt.toISOString(), simulated: true,
+        });
+      return reply.status(201).send({
+        invoice: publicInvoice(invoice), simulated: true,
+      });
+    },
+  );
+
+  /** Marcar fatura como paga (baixa manual; reativa se suspenso). */
+  app.post<{ Params: { id: string } }>(
+    "/admin/invoices/:id/mark-paid", async (req) => {
+      const admin = await requirePlatformAdmin(req);
+      requireUuidId(req.params.id, "Fatura não encontrada");
+      const body = markPaidSchema.parse(req.body ?? {});
+      const invoice = await store.getInvoice(req.params.id);
+      if (!invoice) throw notFound("Fatura não encontrada");
+      const result = await payInvoice(store, invoice, {
+        method: body.method, paidAt: nowFn(),
+        actorId: admin.id, source: "manual",
+      });
+      return {
+        invoice: publicInvoice(result.invoice),
+        duplicate: result.duplicate, simulated: true,
+      };
+    },
+  );
+
+  app.post<{ Params: { id: string } }>(
+    "/admin/invoices/:id/cancel", async (req) => {
+      const admin = await requirePlatformAdmin(req);
+      requireUuidId(req.params.id, "Fatura não encontrada");
+      const invoice = await store.getInvoice(req.params.id);
+      if (!invoice) throw notFound("Fatura não encontrada");
+      if (invoice.status === "paga")
+        throw conflict("Fatura paga não pode ser cancelada");
+      if (invoice.status === "cancelada")
+        return { invoice: publicInvoice(invoice), duplicate: true };
+      const updated = await store.updateInvoice(invoice.id, {
+        status: "cancelada",
+      });
+      await store.addPlatformAudit(
+        admin.id, "billing.invoice_cancelled", invoice.tenantId, {
+          invoiceId: invoice.id, amountCents: invoice.amountCents,
+        });
+      return {
+        invoice: publicInvoice(updated ?? invoice), duplicate: false,
+      };
+    },
+  );
+
+  // ---- Notas internas do cliente ----
+  app.post<{ Params: { id: string } }>(
+    "/admin/tenants/:id/notes", async (req, reply) => {
+      const admin = await requirePlatformAdmin(req);
+      if (!uuidSchema.safeParse(req.params.id).success) throw notFound();
+      const body = createNoteSchema.parse(req.body ?? {});
+      const tenant = await store.getTenant(req.params.id);
+      if (!tenant) throw notFound();
+      const note = await store.addTenantNote(tenant.id, admin.id, body.body);
+      await store.addPlatformAudit(
+        admin.id, "platform.tenant_note_create", tenant.id, {
+          noteId: note.id,
+        });
+      return reply.status(201).send({ note: publicTenantNote(note) });
+    },
+  );
+
+  app.delete<{ Params: { id: string; noteId: string } }>(
+    "/admin/tenants/:id/notes/:noteId", async (req, reply) => {
+      const admin = await requirePlatformAdmin(req);
+      if (!uuidSchema.safeParse(req.params.id).success) throw notFound();
+      requireUuidId(req.params.noteId, "Nota não encontrada");
+      const deleted = await store.deleteTenantNote(
+        req.params.id, req.params.noteId);
+      if (!deleted) throw notFound("Nota não encontrada");
+      await store.addPlatformAudit(
+        admin.id, "platform.tenant_note_delete", req.params.id, {
+          noteId: req.params.noteId,
+        });
+      return reply.status(204).send();
+    },
+  );
+
+  // ---- Auditoria da plataforma ----
+  app.get("/admin/audit", async (req) => {
+    await requirePlatformAdmin(req);
+    const query = adminAuditQuerySchema.parse(req.query);
+    const page = query.page ?? 1;
+    const pageSize = query.pageSize ?? 50;
+    const { items, total } = await store.listPlatformAudit({
+      tenantId: query.tenantId, action: query.action, page, pageSize,
+    });
+    return { items: items.map(publicPlatformAudit), total, page, pageSize };
+  });
+
+  /**
+   * "Ver como o cliente" SOMENTE-LEITURA: token curto (15 min),
+   * preso a este tenant, escrita bloqueada no servidor, emissão
+   * auditada. Nunca impersonação com escrita silenciosa.
+   */
+  app.post<{ Params: { id: string } }>(
+    "/admin/tenants/:id/impersonate", async (req) => {
+      const admin = await requirePlatformAdmin(req);
+      if (!uuidSchema.safeParse(req.params.id).success) throw notFound();
+      const tenant = await store.getTenant(req.params.id);
+      if (!tenant) throw notFound();
+      const expiresIn = 15 * 60;
+      const token = signImpersonationToken(
+        admin.id, tenant.id, config.jwtSecret, expiresIn);
+      await store.addPlatformAudit(
+        admin.id, "platform.impersonate_start", tenant.id, {
+          readOnly: true, expiresInSeconds: expiresIn,
+        });
+      return {
+        token, tokenType: "Bearer" as const, expiresIn,
+        readOnly: true,
+        tenant: { id: tenant.id, name: tenant.name, slug: tenant.slug },
+      };
+    },
+  );
+
+  // ---- Webhook de cobrança da assinatura (HMAC, idempotente) ----
+  // Sem BILLING_WEBHOOK_SECRET, só o provedor simulado aceita, com o
+  // segredo sandbox documentado. Idempotência por evento (tabela
+  // billing_webhook_events) e por fatura já paga.
+  app.post<{ Params: { provider: string } }>(
+    "/webhooks/billing/:provider", async (req) => {
+      const provider = req.params.provider;
+      const secret = config.billingWebhookSecret ??
+        (provider === "simulated"
+          ? SANDBOX_BILLING_WEBHOOK_SECRET : undefined);
+      if (!secret)
+        throw new ApiError(503, "webhook_not_configured",
+          "Webhook de cobrança sem segredo configurado " +
+          "(BILLING_WEBHOOK_SECRET)");
+      const rawBody =
+        (req as FastifyRequest & { rawBody?: string }).rawBody ??
+        JSON.stringify(req.body ?? {});
+      const signature = req.headers["x-signature"];
+      if (!verifyWebhookSignature(
+        secret, rawBody,
+        Array.isArray(signature) ? signature[0] : signature))
+        throw unauthorized("Assinatura inválida");
+      const body = billingWebhookSchema.parse(req.body ?? {});
+      if (body.type !== "invoice.paid")
+        throw badRequest(`Tipo de evento não suportado: ${body.type}`);
+      const invoice = await store.findInvoiceByExternalId(
+        provider, body.externalId);
+      if (!invoice) throw notFound();
+      if (body.amountCents !== undefined &&
+          body.amountCents !== invoice.amountCents)
+        throw badRequest("Valor do webhook diverge da fatura", {
+          expectedCents: invoice.amountCents,
+          receivedCents: body.amountCents,
+        });
+      const isNewEvent = await store.recordBillingWebhookEvent(
+        provider, body.eventId, body.externalId);
+      if (!isNewEvent || invoice.status === "paga")
+        return {
+          ok: true, duplicate: true, invoiceId: invoice.id,
+          simulated: provider === "simulated",
+        };
+      const result = await payInvoice(store, invoice, {
+        method: body.method, paidAt: body.paidAt ?? nowFn(),
+        actorId: null, source: "webhook",
+      });
+      return {
+        ok: true, duplicate: result.duplicate,
+        invoiceId: result.invoice.id, tenantId: result.invoice.tenantId,
+        simulated: provider === "simulated",
+      };
     },
   );
 
@@ -3244,10 +4094,12 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       throw badRequest("rtspUrl deve começar com rtsp:// ou rtsps://");
     if (url.username || url.password)
       throw badRequest(RTSP_CREDENTIAL_MSG);
-    return {
-      rtspHost: url.hostname + (url.port ? `:${url.port}` : ""),
-      rtspPath: (url.pathname || "/") + url.search,
-    };
+    const rtspHost = url.hostname + (url.port ? `:${url.port}` : "");
+    const rtspPath = (url.pathname || "/") + url.search;
+    if (rtspHost.length > 255 || rtspPath.length > 500)
+      throw badRequest(
+        "rtspUrl longa demais; informe rtspHost e rtspPath separados");
+    return { rtspHost, rtspPath };
   }
   function validateRtspHost(host: string): string {
     if (host === "") return host;
@@ -3291,6 +4143,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       const { user } = await requireWriter(req, req.params.tenantId);
       const body = createCameraSchema.parse(req.body);
       await requireAreaInTenant(req.params.tenantId, body.areaId);
+      await enforcePlanLimit(user, req.params.tenantId, "cameras");
       const rtsp = resolveRtsp(body);
       const camera = await store.createCamera(req.params.tenantId, {
         name: body.name,
@@ -3624,6 +4477,10 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (found.tenant.status === "suspended")
       throw new ApiError(403, "TENANT_SUSPENDED",
         "Estabelecimento suspenso; fale com o suporte da plataforma");
+    // Câmeras fora do plano: edge não ingere (403 de upgrade).
+    const current = await store.ensureTenantSubscription(
+      found.tenant.id, nowFn());
+    if (current) assertPlanFeature(current.plan, "cameras");
     return found;
   }
 
@@ -4165,6 +5022,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       if (!channel) throw notFound();
       const tenant = await store.getTenant(channel.tenantId);
       if (!tenant || tenant.status === "suspended") throw notFound();
+      await assertPublicPlanFeature(tenant.id, "delivery");
       const fulfillment = body.fulfillment ?? "delivery";
       const address = body.address ?? body.customer.address ?? {};
       const neighborhood = body.neighborhood ??
@@ -4241,6 +5099,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     const found = await store.findProprioChannelByPublicTokenHash(
       hashOpaqueToken(token));
     if (!found || found.tenant.status === "suspended") throw notFound();
+    await assertPublicPlanFeature(found.tenant.id, "delivery");
     return found;
   }
   const publicDeliveryConfig = (channel: DeliveryChannel) => ({

@@ -40,7 +40,21 @@ export class ApiError extends Error {
 
 /** Mensagem amigável de qualquer erro (API, rede ou inesperado). */
 export function errorMessage(err: unknown): string {
-  if (err instanceof ApiError) return err.message;
+  if (err instanceof ApiError) {
+    // Nunca mostrar "erro interno" cru: orienta a tentar de novo.
+    if (err.status >= 500 || err.code === "internal_error")
+      return "Algo deu errado no servidor. Tente novamente; " +
+        "se continuar, avise o suporte.";
+    if (err.code === "validation_error") {
+      const details = err.details as unknown as
+        | Array<{ path?: string; message?: string }> | undefined;
+      const first = Array.isArray(details) ? details[0] : undefined;
+      if (first?.message && !err.message.includes(first.message))
+        return `Dados inválidos: ${first.path ? `${first.path} — ` : ""}` +
+          first.message;
+    }
+    return err.message;
+  }
   if (err instanceof TypeError) {
     // fetch rejeita com TypeError quando não alcança o servidor.
     return "Não foi possível falar com o servidor. Confira se a API está rodando e tente de novo.";
@@ -230,6 +244,25 @@ export async function apiText(path: string): Promise<string> {
  * Normaliza respostas de lista: aceita array direto ou objeto com a chave
  * do recurso ({ categories: [...] }), { items: [...] } ou { data: [...] }.
  */
+/**
+ * GET com um token específico (impersonação somente-leitura do
+ * painel da plataforma): não usa nem altera os tokens da sessão.
+ */
+export async function apiWithToken<T>(path: string, token: string): Promise<T> {
+  const res = await fetch(`${API_URL}${path}`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  const data: unknown = await res.json().catch(() => null);
+  if (!res.ok) {
+    const error = (data as { error?: { code?: string; message?: string } } | null)
+      ?.error;
+    throw new ApiError(
+      res.status, error?.code ?? "error",
+      error?.message ?? "Algo deu errado. Tente novamente.");
+  }
+  return data as T;
+}
+
 export function unwrapList<T>(data: unknown, key: string): T[] {
   if (Array.isArray(data)) return data as T[];
   if (data && typeof data === "object") {

@@ -1,6 +1,6 @@
 import type {
   AdminOverview, AdminTenantSummary, DashboardRange, DashboardResult,
-  ItemStatus, PaymentMethod, Station, Tenant, TenantPlan,
+  ItemStatus, PaymentMethod, Station, SubscriptionStatus, Tenant,
   TenantStatus,
 } from "./store.js";
 
@@ -293,8 +293,12 @@ export interface AdminTenantRaw {
   owner: { id: string; name: string; email: string } | null;
   membersCount: number;
   tablesCount: number;
+  camerasCount: number;
+  planName: string | null;
+  subscriptionStatus: SubscriptionStatus | null;
   lastActivityAt: Date;
   sales30dCents: number;
+  salesTotalCents: number;
 }
 
 export const toAdminTenantSummary = (
@@ -310,23 +314,28 @@ export const toAdminTenantSummary = (
   owner: raw.owner,
   membersCount: raw.membersCount,
   tablesCount: raw.tablesCount,
+  camerasCount: raw.camerasCount,
+  planName: raw.planName,
+  subscriptionStatus: raw.subscriptionStatus,
   lastActivityAt: raw.lastActivityAt.toISOString(),
   sales30dCents: raw.sales30dCents,
 });
 
 export function computeAdminOverview(input: {
-  tenants: Array<{ status: TenantStatus; plan: TenantPlan }>;
+  tenants: Array<{ status: TenantStatus; plan: string }>;
   usersTotal: number;
   /** Comandas fechadas nos últimos 30 dias (janela do admin). */
   closedLast30d: Array<{ totalCents: number; closedAt: Date }>;
   now: Date;
 }): AdminOverview {
   const windows = adminWindows(input.now);
-  const byPlan: Record<TenantPlan, number> = { trial: 0, basico: 0, pro: 0 };
+  // Seed sempre presente (contrato antigo); planos novos entram
+  // como chaves próprias quando algum tenant os usa.
+  const byPlan: Record<string, number> = { trial: 0, basico: 0, pro: 0 };
   let active = 0;
   let suspended = 0;
   for (const t of input.tenants) {
-    byPlan[t.plan] += 1;
+    byPlan[t.plan] = (byPlan[t.plan] ?? 0) + 1;
     if (t.status === "suspended") suspended += 1;
     else active += 1;
   }

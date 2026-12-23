@@ -2367,11 +2367,18 @@ function RulesSection({
                           value={rule.thresholdMinutes}
                           disabled={!writable}
                           aria-label={`Limiar de ${ALERT_TYPE_LABELS[rule.type]} em ${isPercent ? "por cento das mesas" : "minutos"}`}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            // Campo vazio/ inválido não vira 0 (a API
+                            // rejeitaria salao_cheio e o valor sumia).
+                            const parsed = Number.parseInt(
+                              e.target.value, 10);
+                            if (!Number.isInteger(parsed)) return;
                             patch(rule.type, {
-                              thresholdMinutes: Number(e.target.value),
-                            })
-                          }
+                              thresholdMinutes: Math.min(
+                                isPercent ? 100 : 1440,
+                                Math.max(1, parsed)),
+                            });
+                          }}
                         />
                         <span aria-hidden="true">{isPercent ? "%" : "min"}</span>
                       </span>

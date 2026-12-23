@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { conflict, notFound } from "./errors.js";
+import { badRequest, conflict, notFound } from "./errors.js";
 import {
   AREA_HAS_TABLES_MSG, CASH_ALREADY_OPEN_MSG, CASH_NOT_OPEN_MSG,
   CATEGORY_HAS_PRODUCTS_MSG, CHANNEL_IN_USE_MSG, DUPLICATE_AREA_MSG,
-  DUPLICATE_CATEGORY_MSG, DUPLICATE_CHANNEL_MSG,
+  DUPLICATE_CATEGORY_MSG, DUPLICATE_CHANNEL_MSG, DUPLICATE_PLAN_MSG,
   DUPLICATE_INGREDIENT_MSG, DUPLICATE_TABLE_MSG, INGREDIENT_IN_USE_MSG,
-  OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG,
+  MAX_CENTS, MAX_STOCK_QUANTITY, OPEN_ORDER_ON_TABLE_MSG,
+  ORDER_NOT_OPEN_MSG, SEED_PLANS,
+  TABLE_HAS_ORDERS_MSG, TRIAL_DAYS,
 } from "./store.js";
 import {
   isValidDeliveryTransition, newDeliveryCode, roundQty,
@@ -40,6 +42,10 @@ import type {
   FinancialEntryFilters, FinancialEntryInput, FinancialEntryPatch,
   Ingredient, IngredientInput, IngredientPatch, RecipeItem,
   RecipeItemView, StockMovement, StockMovementType,
+  InvoiceInput, InvoicePatch, Plan, PlanInput, PlanPatch,
+  PlatformAuditEntry, PlatformAuditFilters, Subscription,
+  SubscriptionInput, SubscriptionInvoice, SubscriptionPatch,
+  TenantNote,
 } from "./store.js";
 
 const lower = (s: string) => s.toLowerCase();
@@ -92,6 +98,39 @@ export class MemoryStore implements Store {
   financialEntries: FinancialEntry[] = [];
   private occupancySeq = 0;
   auditLog: Array<Record<string, unknown>> = [];
+  // Painel do vendedor (0010): planos seed iguais aos da migration.
+  plans: Plan[] = SEED_PLANS.map((seed) => {
+    const now = new Date();
+    return {
+      id: randomUUID(), ...structuredClone(seed),
+      createdAt: now, updatedAt: now,
+    };
+  });
+  subscriptions: Subscription[] = [];
+  subscriptionInvoices: SubscriptionInvoice[] = [];
+  billingWebhookEvents = new Set<string>();
+  platformAuditLog: Array<{
+    id: string; actorId: string | null; action: string;
+    tenantId: string | null; details: Record<string, unknown>;
+    createdAt: Date;
+  }> = [];
+  tenantNotes: TenantNote[] = [];
+
+  /** Assinatura trial de tenant novo (espelha o backfill da 0010). */
+  private createTrialSubscription(tenant: Tenant, now: Date) {
+    const plan = this.plans.find((pl) => pl.slug === "trial") ??
+      this.plans[0]!;
+    this.subscriptions.push({
+      id: randomUUID(), tenantId: tenant.id, planId: plan.id,
+      status: "trial", billingCycle: "mensal", paymentMethod: null,
+      trialEndsAt: new Date(now.getTime() + TRIAL_DAYS * 24 * 3600 * 1000),
+      nextBillingAt: null, currentPeriodStart: now,
+      currentPeriodEnd: new Date(
+        now.getTime() + TRIAL_DAYS * 24 * 3600 * 1000),
+      graceDays: plan.graceDays, startedAt: now, cancelledAt: null,
+      createdAt: now, updatedAt: now,
+    });
+  }
 
   async ping() { return true; }
 
@@ -120,6 +159,7 @@ export class MemoryStore implements Store {
     this.users.set(user.id, user);
     this.tenants.set(tenant.id, tenant);
     this.memberships.push(membership);
+    this.createTrialSubscription(tenant, now);
     return { user, tenant, membership };
   }
 
@@ -148,6 +188,7 @@ export class MemoryStore implements Store {
     };
     this.tenants.set(tenant.id, tenant);
     this.memberships.push(membership);
+    this.createTrialSubscription(tenant, now);
     return { tenant, membership };
   }
 
@@ -438,6 +479,13 @@ export class MemoryStore implements Store {
   }
 
   async deleteTable(tenantId: string, id: string) {
+    // Comanda (mesmo fechada) referencia a mesa: no Postgres o
+    // SET NULL violaria o CHECK type='table' => table_id NOT NULL
+    // (500). Nos dois stores: 409 orientando desativar.
+    if (this.tables.some((t) => t.tenantId === tenantId && t.id === id) &&
+        this.orders.some(
+          (o) => o.tenantId === tenantId && o.tableId === id))
+      throw conflict(TABLE_HAS_ORDERS_MSG);
     const before = this.tables.length;
     this.tables = this.tables.filter(
       (t) => !(t.tenantId === tenantId && t.id === id),
@@ -677,6 +725,11 @@ export class MemoryStore implements Store {
     changeCents: number;
     payments: PaymentInput[];
   }): OrderDetailView {
+    if (input.subtotalCents > MAX_CENTS || input.totalCents > MAX_CENTS ||
+        input.changeCents > MAX_CENTS)
+      throw badRequest(
+        "Valor da comanda acima do limite suportado; confira os " +
+        "preços e quantidades dos itens");
     const orderId = order.id;
     const now = new Date();
     for (const p of input.payments) {
@@ -736,8 +789,10 @@ export class MemoryStore implements Store {
         id: randomUUID(), tenantId, ingredientId, type: "saida",
         quantity,
         unitCostMillicents: ingredient.costMillicentsPerUnit,
-        totalCostCents: Math.round(
-          quantity * ingredient.costMillicentsPerUnit / 1000),
+        // total_cost_cents é integer no Postgres: satura no teto
+        // em vez de derrubar o fechamento (caso patológico).
+        totalCostCents: Math.min(MAX_CENTS, Math.round(
+          quantity * ingredient.costMillicentsPerUnit / 1000)),
         reason: "Baixa automática no fechamento da comanda",
         orderId: order.id, createdBy: null, createdAt: at,
       });
@@ -1293,6 +1348,11 @@ export class MemoryStore implements Store {
       membersCount: members.length,
       tablesCount: this.tables.filter(
         (t) => t.tenantId === tenant.id).length,
+      camerasCount: this.cameras.filter(
+        (c) => c.tenantId === tenant.id).length,
+      planName: this.currentSubscriptionSync(tenant.id)?.plan.name ?? null,
+      subscriptionStatus:
+        this.currentSubscriptionSync(tenant.id)?.subscription.status ?? null,
       lastActivityAt: new Date(
         Math.max(...activityDates.map((d) => d.getTime()))),
       sales30dCents: this.orders
@@ -1300,6 +1360,9 @@ export class MemoryStore implements Store {
           o.status === "closed" && o.closedAt &&
           o.closedAt >= windows.last30From &&
           o.closedAt < windows.last30To)
+        .reduce((s, o) => s + o.totalCents, 0),
+      salesTotalCents: this.orders
+        .filter((o) => o.tenantId === tenant.id && o.status === "closed")
         .reduce((s, o) => s + o.totalCents, 0),
     };
   }
@@ -1312,6 +1375,9 @@ export class MemoryStore implements Store {
         t.slug.toLowerCase().includes(search))
       .filter((t) => !filters.status || t.status === filters.status)
       .filter((t) => !filters.plan || t.plan === filters.plan)
+      .filter((t) => !filters.subscriptionStatus ||
+        this.currentSubscriptionSync(t.id)?.subscription.status ===
+          filters.subscriptionStatus)
       .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime() ||
         a.name.localeCompare(b.name));
     const start = (filters.page - 1) * filters.pageSize;
@@ -1326,12 +1392,14 @@ export class MemoryStore implements Store {
     const tenant = this.tenants.get(tenantId);
     if (!tenant) return null;
     const members = await this.listMembers(tenantId);
+    const raw = this.adminTenantRaw(tenant, now);
     return {
-      ...toAdminTenantSummary(this.adminTenantRaw(tenant, now)),
+      ...toAdminTenantSummary(raw),
       members: members.map((m) => ({
         userId: m.user.id, name: m.user.name,
         email: m.user.email, role: m.role,
       })),
+      salesTotalCents: raw.salesTotalCents,
     };
   }
 
@@ -1991,7 +2059,8 @@ export class MemoryStore implements Store {
       fulfillment: input.fulfillment, address: { ...input.address },
       neighborhood: input.neighborhood,
       deliveryFeeCents: input.deliveryFeeCents,
-      channelFeePercent: input.channel.config.feePercent ?? 0,
+      channelFeePercent: Math.round(
+        (input.channel.config.feePercent ?? 0) * 100) / 100,
       paymentChannel: input.paymentChannel,
       paymentMethod: input.paymentMethod,
       status: autoAccept ? "accepted" : "received",
@@ -2184,6 +2253,11 @@ export class MemoryStore implements Store {
       if (!this.ingredients.some((i) =>
           i.tenantId === tenantId && i.id === item.ingredientId))
         throw notFound("Insumo não encontrado");
+      // numeric(14,3): 0,0001 arredonda p/ 0 e violaria o CHECK
+      // quantity > 0 no Postgres (500). Rejeita igual nos dois.
+      if (roundQty(item.quantity) <= 0)
+        throw badRequest(
+          "Quantidade da ficha técnica pequena demais (mínimo 0,001)");
     }
     this.recipeItems = this.recipeItems.filter(
       (r) => !(r.tenantId === tenantId && r.productId === productId));
@@ -2209,6 +2283,9 @@ export class MemoryStore implements Store {
       (i) => i.tenantId === tenantId && i.id === input.ingredientId);
     if (!ingredient) return null;
     const quantity = roundQty(input.quantity);
+    if (quantity === 0)
+      throw badRequest("Quantidade pequena demais (mínimo 0,001)");
+    const before = { ...ingredient };
     let unitCostMillicents = ingredient.costMillicentsPerUnit;
     let totalCostCents: number;
     if (input.type === "entrada") {
@@ -2235,6 +2312,13 @@ export class MemoryStore implements Store {
         quantity * unitCostMillicents / 1000);
       ingredient.stockQuantity = roundQty(
         ingredient.stockQuantity - quantity);
+    }
+    if (Math.abs(totalCostCents) > MAX_CENTS ||
+        Math.abs(ingredient.stockQuantity) > MAX_STOCK_QUANTITY) {
+      Object.assign(ingredient, before); // nada muda se rejeitar
+      throw badRequest(
+        "Valor ou saldo acima do limite suportado; confira " +
+        "quantidade e custo do insumo");
     }
     ingredient.updatedAt = touch(ingredient.updatedAt);
     const movement: StockMovement = {
@@ -2333,6 +2417,273 @@ export class MemoryStore implements Store {
           } : null,
         };
       });
+  }
+
+  // ---- Painel do vendedor (migration 0010) ----
+
+  private clonePlan(plan: Plan): Plan {
+    return structuredClone(plan);
+  }
+  private currentSubscriptionSync(tenantId: string) {
+    const subs = this.subscriptions
+      .filter((sub) => sub.tenantId === tenantId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    const subscription = subs.find((sub) => sub.status !== "cancelada") ??
+      subs[0];
+    if (!subscription) return null;
+    const plan = this.plans.find((pl) => pl.id === subscription.planId);
+    if (!plan) return null;
+    return {
+      subscription: { ...subscription },
+      plan: this.clonePlan(plan),
+    };
+  }
+
+  async listPlans() {
+    return [...this.plans]
+      .sort((a, b) => a.priceCents - b.priceCents ||
+        a.name.localeCompare(b.name))
+      .map((plan) => this.clonePlan(plan));
+  }
+  async getPlanById(id: string) {
+    const plan = this.plans.find((pl) => pl.id === id);
+    return plan ? this.clonePlan(plan) : null;
+  }
+  async getPlanBySlug(slug: string) {
+    const plan = this.plans.find((pl) => pl.slug === slug);
+    return plan ? this.clonePlan(plan) : null;
+  }
+  async createPlan(input: PlanInput) {
+    if (this.plans.some((pl) => pl.slug === input.slug))
+      throw conflict(DUPLICATE_PLAN_MSG);
+    const now = new Date();
+    const plan: Plan = {
+      id: randomUUID(), ...structuredClone(input),
+      createdAt: now, updatedAt: now,
+    };
+    this.plans.push(plan);
+    return this.clonePlan(plan);
+  }
+  async updatePlan(id: string, patch: PlanPatch) {
+    const plan = this.plans.find((pl) => pl.id === id);
+    if (!plan) return null;
+    if (patch.slug !== undefined && patch.slug !== plan.slug &&
+        this.plans.some((pl) => pl.slug === patch.slug))
+      throw conflict(DUPLICATE_PLAN_MSG);
+    Object.assign(plan, cleanPatch(structuredClone(patch)));
+    plan.updatedAt = touch(plan.updatedAt);
+    return this.clonePlan(plan);
+  }
+
+  async getCurrentSubscription(tenantId: string) {
+    return this.currentSubscriptionSync(tenantId);
+  }
+  async ensureTenantSubscription(tenantId: string, now: Date) {
+    const tenant = this.tenants.get(tenantId);
+    if (!tenant) return null;
+    const existing = this.currentSubscriptionSync(tenantId);
+    if (existing) return existing;
+    // Legado sem assinatura: espelha tenants.plan/trial_ends_at,
+    // igual ao backfill da migration 0010.
+    const plan = this.plans.find((pl) => pl.slug === tenant.plan) ??
+      this.plans.find((pl) => pl.slug === "trial") ?? this.plans[0]!;
+    const isTrial = plan.slug === "trial";
+    const trialEndsAt = isTrial
+      ? tenant.trialEndsAt ??
+        new Date(tenant.createdAt.getTime() +
+          TRIAL_DAYS * 24 * 3600 * 1000)
+      : tenant.trialEndsAt;
+    this.subscriptions.push({
+      id: randomUUID(), tenantId, planId: plan.id,
+      status: tenant.status === "suspended"
+        ? "suspensa" : isTrial ? "trial" : "ativa",
+      billingCycle: "mensal", paymentMethod: null,
+      trialEndsAt,
+      nextBillingAt: isTrial
+        ? null : new Date(now.getTime() + 30 * 24 * 3600 * 1000),
+      currentPeriodStart: now, currentPeriodEnd: null,
+      graceDays: plan.graceDays, startedAt: tenant.createdAt,
+      cancelledAt: null, createdAt: now, updatedAt: now,
+    });
+    return this.currentSubscriptionSync(tenantId);
+  }
+  async createSubscription(input: SubscriptionInput) {
+    const now = new Date();
+    const subscription: Subscription = {
+      id: randomUUID(), tenantId: input.tenantId, planId: input.planId,
+      status: input.status, billingCycle: "mensal",
+      paymentMethod: input.paymentMethod ?? null,
+      trialEndsAt: input.trialEndsAt ?? null,
+      nextBillingAt: input.nextBillingAt ?? null,
+      currentPeriodStart: input.currentPeriodStart ?? null,
+      currentPeriodEnd: input.currentPeriodEnd ?? null,
+      graceDays: input.graceDays,
+      startedAt: input.startedAt ?? now,
+      cancelledAt: input.cancelledAt ?? null,
+      createdAt: now, updatedAt: now,
+    };
+    this.subscriptions.push(subscription);
+    return { ...subscription };
+  }
+  async updateSubscription(id: string, patch: SubscriptionPatch) {
+    const subscription = this.subscriptions.find((sub) => sub.id === id);
+    if (!subscription) return null;
+    Object.assign(subscription, cleanPatch(patch));
+    subscription.updatedAt = touch(subscription.updatedAt);
+    return { ...subscription };
+  }
+  async listAllSubscriptions() {
+    return this.subscriptions.flatMap((subscription) => {
+      const plan = this.plans.find((pl) => pl.id === subscription.planId);
+      const tenant = this.tenants.get(subscription.tenantId);
+      if (!plan || !tenant) return [];
+      return [{
+        subscription: { ...subscription },
+        plan: this.clonePlan(plan),
+        tenant: { ...tenant },
+      }];
+    });
+  }
+  async listAllTenants() {
+    return [...this.tenants.values()].map((tenant) => ({ ...tenant }));
+  }
+
+  async createInvoice(input: InvoiceInput) {
+    const now = new Date();
+    const invoice: SubscriptionInvoice = {
+      id: randomUUID(), tenantId: input.tenantId,
+      subscriptionId: input.subscriptionId,
+      amountCents: input.amountCents, status: input.status ?? "aberta",
+      method: input.method, provider: input.provider,
+      externalId: input.externalId, description: input.description,
+      paymentInstructions: input.paymentInstructions,
+      dueAt: input.dueAt, paidAt: input.paidAt ?? null,
+      createdAt: now, updatedAt: now,
+    };
+    this.subscriptionInvoices.push(invoice);
+    return { ...invoice };
+  }
+  async getInvoice(id: string) {
+    const invoice = this.subscriptionInvoices.find((i) => i.id === id);
+    return invoice ? { ...invoice } : null;
+  }
+  async listInvoices(tenantId?: string) {
+    return this.subscriptionInvoices
+      .filter((i) => !tenantId || i.tenantId === tenantId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .map((i) => ({ ...i }));
+  }
+  async updateInvoice(id: string, patch: InvoicePatch) {
+    const invoice = this.subscriptionInvoices.find((i) => i.id === id);
+    if (!invoice) return null;
+    Object.assign(invoice, cleanPatch(patch));
+    invoice.updatedAt = touch(invoice.updatedAt);
+    return { ...invoice };
+  }
+  async findInvoiceByExternalId(provider: string, externalId: string) {
+    const invoice = this.subscriptionInvoices.find(
+      (i) => i.provider === provider && i.externalId === externalId);
+    return invoice ? { ...invoice } : null;
+  }
+  async recordBillingWebhookEvent(
+    provider: string, eventId: string, _externalId: string | null,
+  ) {
+    const key = `${provider}:${eventId}`;
+    if (this.billingWebhookEvents.has(key)) return false;
+    this.billingWebhookEvents.add(key);
+    return true;
+  }
+
+  async addPlatformAudit(
+    actorId: string | null, action: string, tenantId: string | null,
+    details: Record<string, unknown> = {},
+  ) {
+    this.platformAuditLog.push({
+      id: randomUUID(), actorId, action, tenantId,
+      details: structuredClone(details), createdAt: new Date(),
+    });
+  }
+  async listPlatformAudit(filters: PlatformAuditFilters) {
+    const filtered = [...this.platformAuditLog]
+      .filter((entry) =>
+        !filters.tenantId || entry.tenantId === filters.tenantId)
+      .filter((entry) =>
+        !filters.action || entry.action === filters.action)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+    const start = (filters.page - 1) * filters.pageSize;
+    const items: PlatformAuditEntry[] = filtered
+      .slice(start, start + filters.pageSize)
+      .map((entry) => {
+        const actor = entry.actorId
+          ? this.users.get(entry.actorId) : undefined;
+        const tenant = entry.tenantId
+          ? this.tenants.get(entry.tenantId) : undefined;
+        return {
+          id: entry.id, actorId: entry.actorId,
+          actorName: actor?.name ?? null,
+          actorEmail: actor?.email ?? null,
+          action: entry.action, tenantId: entry.tenantId,
+          tenantName: tenant?.name ?? null,
+          details: structuredClone(entry.details),
+          createdAt: entry.createdAt,
+        };
+      });
+    return { items, total: filtered.length };
+  }
+
+  async addTenantNote(tenantId: string, authorId: string, body: string) {
+    const note: TenantNote = {
+      id: randomUUID(), tenantId, authorId,
+      authorName: this.users.get(authorId)?.name ?? null,
+      body, createdAt: new Date(),
+    };
+    this.tenantNotes.push(note);
+    return { ...note };
+  }
+  async listTenantNotes(tenantId: string) {
+    return this.tenantNotes
+      .filter((note) => note.tenantId === tenantId)
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .map((note) => ({ ...note }));
+  }
+  async deleteTenantNote(tenantId: string, noteId: string) {
+    const before = this.tenantNotes.length;
+    this.tenantNotes = this.tenantNotes.filter(
+      (note) => !(note.tenantId === tenantId && note.id === noteId));
+    return this.tenantNotes.length < before;
+  }
+
+  async tenantUsage(tenantId: string) {
+    const owner = this.memberships
+      .filter((m) => m.tenantId === tenantId && m.role === "owner")
+      .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())[0];
+    return {
+      tables: this.tables.filter((t) => t.tenantId === tenantId).length,
+      users: this.memberships.filter((m) => m.tenantId === tenantId).length,
+      cameras: this.cameras.filter((c) => c.tenantId === tenantId).length,
+      ownerTenants: owner ? await this.countOwnedTenants(owner.userId) : 0,
+    };
+  }
+  async countOwnedTenants(userId: string) {
+    return this.memberships.filter(
+      (m) => m.userId === userId && m.role === "owner").length;
+  }
+  async maxTenantsPerOwnerForUser(userId: string) {
+    const owned = this.memberships
+      .filter((m) => m.userId === userId && m.role === "owner")
+      .map((m) => m.tenantId);
+    if (owned.length === 0)
+      return this.plans.find((pl) => pl.slug === "trial")
+        ?.limits.tenantsPerOwner ?? null;
+    let best: number | null = 0;
+    for (const tenantId of owned) {
+      const limit = this.currentSubscriptionSync(tenantId)
+        ?.plan.limits.tenantsPerOwner;
+      if (limit === null) return null;
+      if (limit !== undefined && best !== null && limit > best)
+        best = limit;
+    }
+    return best;
   }
 
   async listTenantIds() {

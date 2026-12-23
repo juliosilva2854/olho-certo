@@ -116,3 +116,18 @@ web mostra o link `{origem}/convite/<token>` para copiar e compartilhar —
   de trial: fora desta entrega.
 - Hospedagem do web precisa de fallback de SPA também para `/convite/*` e
   `/redefinir-senha/*` (além de `/menu/*`).
+
+## Atualização (painel do vendedor, migration 0010)
+
+O admin básico descrito acima virou o **painel Plataforma**
+(visão do vendedor): planos com preço/limites/recursos, assinaturas,
+faturas de cobrança **simulada** com régua automática
+(trial → inadimplente → graça → suspensão → pagamento reativa),
+limites aplicados nas rotas do tenant, métricas (MRR, receita do
+mês, trials, inadimplentes, churn, crescimento), ficha do cliente
+com notas internas, auditoria da plataforma e "ver como o cliente"
+somente-leitura. As rotas antigas (`/admin/overview`,
+`/admin/tenants`, PATCH) seguem funcionando; `tenants.plan` deixou
+de ser enum fechado (é o slug de um plano cadastrado). Detalhes,
+régua, limites e como plugar gateway real:
+[`docs/plataforma-vendedor.md`](plataforma-vendedor.md).

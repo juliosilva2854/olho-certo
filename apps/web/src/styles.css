@@ -6719,3 +6719,147 @@ fieldset {
     box-shadow: 0 0 0 3px var(--danger-soft), var(--shadow-sm);
   }
 }
+
+/* ---------- Painel Plataforma (vendedor, 0010) ---------- */
+
+.platform-columns {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+  margin-top: 16px;
+}
+
+.platform-growth {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  height: 180px;
+  padding-top: 8px;
+}
+
+.platform-growth-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
+  height: 100%;
+  gap: 6px;
+  min-width: 0;
+}
+
+.platform-growth-bar {
+  width: min(42px, 80%);
+  border-radius: 10px 10px 4px 4px;
+  background: var(--accent);
+  opacity: 0.85;
+}
+
+.platform-growth-value {
+  font-weight: 800;
+  font-size: 0.85rem;
+}
+
+.platform-growth-label {
+  font-size: 0.75rem;
+  color: var(--muted, inherit);
+}
+
+.platform-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.platform-plans {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 14px;
+  margin-top: 14px;
+}
+
+.platform-plan-card {
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--surface, transparent);
+}
+
+.platform-plan-price {
+  font-size: 1.5rem;
+}
+
+.platform-plan-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.92rem;
+}
+
+.platform-usage-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 14px;
+}
+
+.platform-usage-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.92rem;
+  margin-bottom: 5px;
+}
+
+.platform-usage-track {
+  height: 10px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+
+.platform-usage-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}
+
+.platform-usage-full {
+  background: #c2410c;
+}
+
+.platform-instructions {
+  word-break: break-all;
+  font-size: 0.8rem;
+}
+
+.platform-impersonation {
+  border: 1.5px dashed var(--accent);
+}
+
+.platform-features {
+  border: 1.5px dashed var(--border);
+  border-radius: var(--radius-lg);
+  padding: 12px 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 20px;
+}
+
+.platform-feature {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  cursor: pointer;
+}
+
+.platform-audit-details {
+  word-break: break-all;
+  font-size: 0.8rem;
+}

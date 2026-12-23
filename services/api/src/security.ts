@@ -161,3 +161,57 @@ export function hashOpaqueToken(token: string): string {
 export function newOpaqueToken(bytes = 24): string {
   return randomBytes(bytes).toString("base64url");
 }
+
+/**
+ * Token de impersonação SOMENTE-LEITURA do painel da plataforma
+ * ("ver como o cliente"): assinado, curto (15 min), preso a UM
+ * tenant e ao admin que o emitiu. Não é access token: a API só o
+ * aceita em GET de rotas daquele tenant e bloqueia qualquer escrita
+ * no servidor (ver requireMembership em app.ts). Emissão sempre
+ * registrada em platform_audit_log.
+ */
+export function signImpersonationToken(
+  adminId: string,
+  tenantId: string,
+  secret: string,
+  ttlSeconds = 15 * 60,
+  now = Math.floor(Date.now() / 1000),
+): string {
+  const payload = b64url(JSON.stringify({
+    typ: "impersonate", sub: adminId, tenantId,
+    iat: now, exp: now + ttlSeconds,
+  }));
+  const signature = createHmac("sha256", secret)
+    .update(`impersonate.${payload}`)
+    .digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+export function verifyImpersonationToken(
+  token: string,
+  secret: string,
+  now = Math.floor(Date.now() / 1000),
+): { adminId: string; tenantId: string } | null {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, signature] = parts as [string, string];
+  const expected = createHmac("sha256", secret)
+    .update(`impersonate.${payload}`)
+    .digest();
+  const given = Buffer.from(signature, "base64url");
+  if (given.length !== expected.length || !timingSafeEqual(given, expected))
+    return null;
+  try {
+    const claims = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8"),
+    ) as { typ?: unknown; sub?: unknown; tenantId?: unknown; exp?: unknown };
+    if (claims.typ !== "impersonate" || typeof claims.sub !== "string" ||
+        typeof claims.tenantId !== "string" ||
+        typeof claims.exp !== "number")
+      return null;
+    if (claims.exp <= now) return null;
+    return { adminId: claims.sub, tenantId: claims.tenantId };
+  } catch {
+    return null;
+  }
+}
