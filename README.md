@@ -6,13 +6,18 @@ Takeat, Sischef, Colibri/TOTVS) e com um diferencial: **visão computacional no
 salão** para detectar mesa vaga, cliente esperando, mesa pedindo atenção e
 outros eventos, cruzando câmera + estado do pedido no PDV.
 
-> Status: **dashboard + admin da plataforma implementados** em 22/12/2026,
+> Status: **refatoração visual/UX completa + customização do tenant**
+> implementadas em 22/12/2026 (visual acolhedor e suave, design system
+> novo, tema claro/escuro, 8 cores de acento por estabelecimento,
+> densidade, sidebar agrupada recolhível, busca Ctrl+K, onboarding
+> guiado; ver `docs/ux-referencias.md`), sobre dashboard + admin da
+> plataforma e
 > sobre as fases 1–4 (fundação multi-tenant, catálogo/salão,
 > pedidos/PDV/KDS/QR e pagamentos/fiscal como adaptadores **simulados
 > (sandbox)**: nenhum provedor real conectado, nenhuma nota com valor
 > fiscal). Dashboard interativo do estabelecimento, admin do SaaS
 > (planos/status, suspender/reativar), convite de membro por link e
-> recuperação de senha. 36 testes de API passando. Nome de trabalho:
+> recuperação de senha. 44 testes de API passando. Nome de trabalho:
 > **Olho Certo** ("Seu salão, no olho certo."). Arquitetura e roadmap:
 > [`docs/arquitetura.md`](docs/arquitetura.md); adaptadores:
 > [`docs/integracoes.md`](docs/integracoes.md); gestão:
@@ -106,7 +111,7 @@ Dois processos em dev: **API na porta 3333** e **web na porta 5173**.
 # terminal 1 — API (Node 24 + Fastify + PostgreSQL 16)
 cd services/api
 npm install
-npm test                                  # 36 testes, store em memória
+npm test                                  # 44 testes, store em memória
 cp .env.example .env                      # ajuste DATABASE_URL/JWT_SECRET
 export $(grep -v '^#' .env | xargs)
 npm run migrate && npm run dev            # http://localhost:3333/health
@@ -155,6 +160,14 @@ Detalhes: [`services/api/README.md`](services/api/README.md) e
   trial/básico/pro, suspender/reativar tenant), convite de membro por link
   e recuperação de senha com adaptador de e-mail simulado
   (ver `docs/admin-e-dashboard.md`).
+- **UX (entre as fases 4 e 5)** ✅: refatoração visual completa —
+  design system acolhedor (creme quente, raios generosos, sombras
+  difusas, ícones SVG próprios), tema claro/escuro, customização por
+  tenant (cor de acento de paleta fechada, nome/logo, mensagem do QR,
+  taxa de serviço padrão, gorjeta sugerida) e preferências do usuário
+  (tema/densidade/sidebar), menus agrupados, command palette Ctrl+K,
+  microinterações com `prefers-reduced-motion`, onboarding guiado
+  (ver `docs/ux-referencias.md`).
 - **Fase 5 — Câmera/alertas**: edge RTSP/ONVIF, zonas por mesa, regras de
   alerta ligadas aos eventos reais.
 - **Fase 6 — Delivery/integrações**: iFood/99Food, WhatsApp, estoque/CMV,

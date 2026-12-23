@@ -1,8 +1,11 @@
 # Olho Certo — Web
 
 Front de produção do Olho Certo (React + Vite + TypeScript, CSS próprio,
-sem biblioteca de UI). Identidade: grafite profundo + verde "certo" +
-branco, logo olho com check, tagline *"Seu salão, no olho certo."*
+sem biblioteca de UI nem fonte web — pilha de fontes do sistema).
+Identidade acolhedora (fase 6): fundo creme quente, superfícies claras,
+grafite suave e cor de acento do estabelecimento (verde "certo" é o
+padrão), tema escuro quente equivalente, logo olho com check na cor do
+tenant, tagline *"Seu salão, no olho certo."*
 Arquitetura geral em [`../../docs/arquitetura.md`](../../docs/arquitetura.md).
 
 ## Rodar local
@@ -90,8 +93,9 @@ npm run preview     # serve o dist/ na porta 5173
   selo "via QR", lançamento com busca + categorias, quantidade e
   observação, cancelar item pendente, transferir de mesa, pedir a conta
   e cancelar a comanda (dono/gerente, com confirmação e motivo).
-  Fechamento: desconto em % ou R$, taxa de serviço (padrão 10%,
-  editável), divisão por N com valor por pessoa, pagamentos múltiplos
+  Fechamento: desconto em % ou R$, taxa de serviço (padrão das
+  Configurações do estabelecimento, editável), divisão por N com valor
+  por pessoa, pagamentos múltiplos
   com atalho "restante", troco calculado e confirmação com resumo.
   A prévia calcula desconto sobre o subtotal e taxa sobre
   (subtotal − desconto); o valor que vale é o retornado pela API.
@@ -176,6 +180,48 @@ npm run preview     # serve o dist/ na porta 5173
   outro e-mail". Link inválido/vencido/revogado: mensagem amigável
   (a API responde 404 genérico).
 
+## O que tem (fase 6 — visual acolhedor + customização)
+
+- **Design system próprio** (`src/styles.css`) — tokens CSS, tema claro
+  creme e escuro quente (`data-theme`), 8 cores de acento do tenant
+  (`data-accent`: verde, oliva, terracota, âmbar, azul, roxo, rosa,
+  grafite) tingindo interface e cardápio QR, densidade
+  confortável/compacta (`data-density`), raios generosos, sombras
+  quentes, ícones SVG próprios (`src/icons.tsx`, sem emoji), logo
+  olho+check redesenhado, skeleton loading, estados vazios ilustrados,
+  toasts com ícone, modais/drawer animados e microinterações
+  (transição de página, contadores e gráfico animados, check de sucesso
+  ao fechar comanda/Pix/pedido QR, pulso em mesa pedindo conta, sombra
+  ao arrastar mesa) respeitando `prefers-reduced-motion`. Contraste AA
+  nos dois temas e nos 8 acentos; alvos ≥44px nas telas operacionais
+  mesmo na densidade compacta.
+- **Navegação** — sidebar agrupada (Operação: Início/PDV/KDS/Caixa;
+  Gestão: Catálogo/Salão/Equipe/Integrações/Configurações; Plataforma:
+  Admin) e recolhível (persistido em `user_preferences.sidebarCollapsed`),
+  busca de telas e ações com **Ctrl+K** (teclado: setas + Enter, Esc
+  fecha; atalhos documentados no menu do usuário), menu do usuário
+  (nome, trocar de estabelecimento, tema claro/escuro/automático, sair)
+  e barra inferior mobile refeita (Início/PDV/KDS/Caixa + folha "Mais"
+  com todas as telas).
+- **Configurações** (nova tela) — Aparência (cor de acento com prévia ao
+  vivo, tema padrão e densidade do tenant), Estabelecimento (nome de
+  exibição, logo por URL com fallback de iniciais, mensagem do cardápio
+  QR), Operação (taxa de serviço padrão — usada no fechamento da
+  comanda em vez dos antigos 10% fixos —, mostrar/ocultar a taxa e
+  gorjeta sugerida) e Minha conta (tema e densidade pessoais). Só
+  owner/manager edita as settings do tenant (`GET/PUT
+  /tenants/:id/settings`); preferências pessoais via
+  `GET/PUT /me/preferences`. Precedência do tema: usuário > tenant >
+  sistema; aplicado sem flash (cache em `localStorage` + script inline
+  no `index.html`).
+- **Onboarding** — tenant sem catálogo/mesas vê checklist guiado no
+  Início (categoria → produto → área → mesa → abrir caixa) com
+  progresso e botão dispensar (persistido em `localStorage` por tenant;
+  só dono/gerente).
+- **Cardápio público QR** — usa `settings` da resposta (nome de
+  exibição, cor de acento, mensagem da casa, taxa/gorjeta), navegação
+  por categoria fixa no topo e check animado ao enviar o pedido.
+
 ## Estrutura
 
 ```
@@ -183,21 +229,29 @@ index.html          entrada (título, favicon olho+check)
 src/main.tsx        bootstrap React + rotas públicas /menu/:token,
                     /convite/:token, /redefinir-senha/:token
                     (+ /reset-password?token= do e-mail da API)
-src/App.tsx         shell autenticado, navegação, troca de estabelecimento
+src/App.tsx         shell autenticado (sidebar agrupada/recolhível,
+                    menus, barra mobile), troca de estabelecimento
+src/CommandPalette.tsx  busca Ctrl+K + diálogo de atalhos
+src/theme.tsx       aparência: tema/densidade/acento (settings do
+                    tenant + preferências), cache anti-flash
+src/icons.tsx       ícones SVG próprios (traço arredondado)
 src/auth.tsx        sessão (login/cadastro/logout, tenant ativo,
                     platformRole/plano/status, tenant suspenso)
 src/api.ts          cliente HTTP + refresh automático no 401 (+ details)
 src/resources.ts    chamadas tipadas (catálogo/salão/equipe/comandas/KDS/
                     caixa/QR/cardápio público/ticket SSE/dashboard/
-                    admin/convites/senha)
+                    admin/convites/senha/settings/preferences)
 src/realtime.ts     hook SSE por tenant (reconexão + polling de reserva)
 src/types.ts        tipos e rótulos do contrato da API
 src/lib.ts          formatação (R$ <-> centavos, tempos decorridos)
-src/components.tsx  logo, modal, confirmação, toast, estados de lista
-src/pages/          AuthPage (+ AuthForm embutível), HomePage (dashboard),
-                    AdminPage, PublicAuthPages (convite/redefinir senha),
+src/components.tsx  logo, modal/drawer, confirmação, toast, estados de
+                    lista, skeleton, check animado, contador animado
+src/pages/          AuthPage (+ AuthForm embutível), HomePage (dashboard
+                    + onboarding), SettingsPage, AdminPage,
+                    PublicAuthPages (convite/redefinir senha),
                     PdvPage, OrderModal, KdsPage, CatalogPage, SalonPage,
-                    TableQrModal, CashPage, TeamPage, PublicMenuPage
+                    TableQrModal, CashPage, TeamPage, PublicMenuPage,
+                    IntegrationsPage
 src/styles.css      identidade visual completa (CSS próprio)
 ```
 

@@ -1,7 +1,26 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+// Shell autenticado (fase 6): sidebar agrupada e recolhível
+// (Operação/Gestão/Plataforma), menu do usuário, troca de
+// estabelecimento, command palette Ctrl+K, barra inferior mobile com
+// folha "Mais", tenant suspenso e escolha de estabelecimento.
+// Os fluxos e papéis são os mesmos das fases anteriores.
+
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type ReactNode,
+} from "react";
 import { errorMessage } from "./api";
 import { useAuth } from "./auth";
-import { Brand, Loading, Logo, Modal, useToast } from "./components";
+import {
+  CommandPalette,
+  ShortcutsDialog,
+  type PaletteAction,
+} from "./CommandPalette";
+import { Brand, Loading, Logo, Modal, TenantAvatar, useToast } from "./components";
+import { Icon, type IconName } from "./icons";
 import { initials } from "./lib";
 import { AdminPage } from "./pages/AdminPage";
 import { AuthPage } from "./pages/AuthPage";
@@ -12,11 +31,14 @@ import { IntegrationsPage } from "./pages/IntegrationsPage";
 import { KdsPage } from "./pages/KdsPage";
 import { PdvPage } from "./pages/PdvPage";
 import { SalonPage } from "./pages/SalonPage";
+import { SettingsPage } from "./pages/SettingsPage";
 import { TeamPage } from "./pages/TeamPage";
+import { useAppearance } from "./theme";
 import {
   ROLE_LABELS,
   TENANT_PLAN_LABELS,
   canOperateCash,
+  type ThemeMode,
 } from "./types";
 
 export type Page =
@@ -28,34 +50,77 @@ export type Page =
   | "cash"
   | "team"
   | "integrations"
+  | "settings"
   | "admin";
 
-// A barra inferior do celular é rolável (ver styles.css), então itens
-// extras entram no mesmo padrão em vez de exigir um menu "mais".
-const NAV: { page: Page; label: string; icon: string }[] = [
-  { page: "home", label: "Início", icon: "⌂" },
-  { page: "pdv", label: "PDV", icon: "▤" },
-  { page: "kds", label: "KDS", icon: "♨" },
-  { page: "catalog", label: "Catálogo", icon: "▦" },
-  { page: "salon", label: "Salão", icon: "◎" },
-  { page: "cash", label: "Caixa", icon: "▣" },
-  { page: "team", label: "Equipe", icon: "☰" },
-  { page: "integrations", label: "Integrações", icon: "⇄" },
+interface NavItem {
+  page: Page;
+  label: string;
+  icon: IconName;
+  keywords: string;
+}
+
+interface NavGroup {
+  label: string;
+  items: NavItem[];
+}
+
+const NAV_GROUPS: NavGroup[] = [
+  {
+    label: "Operação",
+    items: [
+      { page: "home", label: "Início", icon: "home", keywords: "dashboard vendas resumo" },
+      { page: "pdv", label: "PDV", icon: "pdv", keywords: "mesas comandas pedidos balcão" },
+      { page: "kds", label: "KDS", icon: "kds", keywords: "cozinha bar produção pedidos" },
+      { page: "cash", label: "Caixa", icon: "cash", keywords: "turno sangria suprimento fechar" },
+    ],
+  },
+  {
+    label: "Gestão",
+    items: [
+      { page: "catalog", label: "Catálogo", icon: "catalog", keywords: "produtos categorias cardápio preços" },
+      { page: "salon", label: "Salão", icon: "salon", keywords: "mesas áreas mapa qr" },
+      { page: "team", label: "Equipe", icon: "team", keywords: "membros papéis convites" },
+      { page: "integrations", label: "Integrações", icon: "integrations", keywords: "pix tef fiscal impressora" },
+      { page: "settings", label: "Configurações", icon: "settings", keywords: "aparência cor tema taxa logo" },
+    ],
+  },
 ];
 
-// Fase 5: só aparece para platformRole "admin" (a API responde 404 ao resto).
-const ADMIN_NAV_ITEM: (typeof NAV)[number] = {
+const ADMIN_ITEM: NavItem = {
   page: "admin",
   label: "Admin",
-  icon: "⬢",
+  icon: "admin",
+  keywords: "plataforma estabelecimentos planos suspender",
 };
 
+const MOBILE_PRIMARY: Page[] = ["home", "pdv", "kds", "cash"];
+
 export function App() {
-  const { status, user, activeTenant, activeTenantSuspended } = useAuth();
+  const { status, user, activeTenant, activeTenantSuspended, selectTenant, logout } =
+    useAuth();
+  const { settings, sidebarCollapsed, setSidebarCollapsed, savePreferences, preferences } =
+    useAppearance();
+  const toast = useToast();
   const isPlatformAdmin = user?.platformRole === "admin";
-  const navItems = isPlatformAdmin ? [...NAV, ADMIN_NAV_ITEM] : NAV;
   const [page, setPage] = useState<Page>("home");
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const [creatingTenant, setCreatingTenant] = useState(false);
   const landedTenantId = useRef<string | null>(null);
+
+  const navGroups = useMemo<NavGroup[]>(
+    () =>
+      isPlatformAdmin
+        ? [...NAV_GROUPS, { label: "Plataforma", items: [ADMIN_ITEM] }]
+        : NAV_GROUPS,
+    [isPlatformAdmin],
+  );
+  const allNavItems = useMemo(
+    () => navGroups.flatMap((group) => group.items),
+    [navGroups],
+  );
 
   // Ao entrar num estabelecimento, cozinha cai direto no KDS (a tela dela);
   // os demais papéis começam no Início.
@@ -65,10 +130,23 @@ export function App() {
     setPage(activeTenant.role === "kitchen" ? "kds" : "home");
   }, [activeTenant]);
 
+  // Ctrl/Cmd+K abre a busca de telas e ações (só dentro do shell).
+  useEffect(() => {
+    if (!activeTenant) return;
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [activeTenant]);
+
   if (status === "loading") {
     return (
       <main className="splash">
-        <Logo size={64} />
+        <Logo size={76} />
         <Loading label="Abrindo o Olho Certo…" />
       </main>
     );
@@ -86,7 +164,7 @@ export function App() {
             className="link-button"
             onClick={() => setPage("home")}
           >
-            ← Voltar aos estabelecimentos
+            <Icon name="chevron-left" size={17} /> Voltar aos estabelecimentos
           </button>
           <AdminPage />
         </main>
@@ -96,59 +174,199 @@ export function App() {
   }
 
   const cashLocked = !canOperateCash(activeTenant.role);
-  const navClass = (item: (typeof NAV)[number], base: string) =>
-    [
-      base,
-      page === item.page ? `${base}-active` : "",
-      item.page === "kds" && activeTenant.role === "kitchen" ? "nav-highlight" : "",
-      item.page === "cash" && cashLocked ? "nav-locked" : "",
-    ]
-      .filter(Boolean)
-      .join(" ");
-  const navTitle = (item: (typeof NAV)[number]) =>
-    item.page === "cash" && cashLocked
-      ? "Caixa é para dono, gerente e caixa"
-      : item.page === "kds" && activeTenant.role === "kitchen"
-        ? "Sua tela principal"
-        : undefined;
+  const displayName = settings?.displayName ?? activeTenant.name;
+
+  function navBadge(item: NavItem): ReactNode {
+    if (item.page === "kds" && activeTenant!.role === "kitchen") {
+      return <span className="nav-badge">principal</span>;
+    }
+    if (item.page === "cash" && cashLocked) {
+      return <span className="nav-badge nav-badge-locked">restrito</span>;
+    }
+    if (item.page === "admin") {
+      return <span className="nav-badge">plataforma</span>;
+    }
+    return null;
+  }
+
+  function navTitle(item: NavItem): string | undefined {
+    if (item.page === "cash" && cashLocked) return "Caixa é para dono, gerente e caixa";
+    if (item.page === "kds" && activeTenant!.role === "kitchen") return "Sua tela principal";
+    return sidebarCollapsed ? item.label : undefined;
+  }
+
+  function goTo(next: Page) {
+    setPage(next);
+    setMobileSheetOpen(false);
+  }
+
+  const paletteActions: PaletteAction[] = [
+    ...navGroups.flatMap((group) =>
+      group.items.map((item) => ({
+        id: `go-${item.page}`,
+        group: group.label,
+        label: `Ir para ${item.label}`,
+        hint:
+          item.page === "cash" && cashLocked
+            ? "Restrito ao seu papel"
+            : item.page === "kds" && activeTenant.role === "kitchen"
+              ? "Sua tela principal"
+              : undefined,
+        icon: item.icon,
+        keywords: item.keywords,
+        run: () => goTo(item.page),
+      })),
+    ),
+    {
+      id: "new-tenant",
+      group: "Ações",
+      label: "Novo estabelecimento",
+      hint: "Criar outra loja e ser o dono dela",
+      icon: "plus",
+      keywords: "criar loja tenant",
+      run: () => setCreatingTenant(true),
+    },
+    {
+      id: "toggle-sidebar",
+      group: "Ações",
+      label: sidebarCollapsed ? "Expandir menu lateral" : "Recolher menu lateral",
+      icon: sidebarCollapsed ? "expand" : "collapse",
+      keywords: "sidebar menu recolher expandir",
+      run: () => setSidebarCollapsed(!sidebarCollapsed),
+    },
+    ...(
+      [
+        ["light", "Tema claro", "sun"],
+        ["dark", "Tema escuro", "moon"],
+        ["auto", "Tema automático", "monitor"],
+      ] as [ThemeMode, string, IconName][]
+    ).map(([theme, label, icon]) => ({
+      id: `theme-${theme}`,
+      group: "Ações",
+      label,
+      hint: preferences?.theme === theme ? "Tema atual" : undefined,
+      icon,
+      keywords: "aparência modo",
+      run: () => {
+        void savePreferences({ theme }).catch((err: unknown) =>
+          toast("error", errorMessage(err)),
+        );
+      },
+    })),
+    {
+      id: "shortcuts",
+      group: "Ações",
+      label: "Atalhos de teclado",
+      icon: "keyboard",
+      keywords: "ctrl k teclas",
+      run: () => setShortcutsOpen(true),
+    },
+    {
+      id: "logout",
+      group: "Ações",
+      label: "Sair da conta",
+      icon: "logout",
+      keywords: "logout encerrar sessão",
+      run: () => void logout(),
+    },
+  ];
 
   return (
     <div className="shell">
-      <aside className="sidebar">
-        <Brand compact />
-        <TenantSwitcher />
+      <aside className={`sidebar${sidebarCollapsed ? " sidebar-collapsed" : ""}`}>
+        <div className="sidebar-head">
+          <Brand compact />
+          <button
+            type="button"
+            className="sidebar-toggle"
+            aria-label={sidebarCollapsed ? "Expandir menu lateral" : "Recolher menu lateral"}
+            title={sidebarCollapsed ? "Expandir menu" : "Recolher menu"}
+            onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
+          >
+            <Icon name={sidebarCollapsed ? "expand" : "collapse"} size={19} />
+          </button>
+        </div>
+
+        <TenantMenu
+          displayName={displayName}
+          logoUrl={settings?.logoUrl}
+          collapsed={sidebarCollapsed}
+          onCreateTenant={() => setCreatingTenant(true)}
+          onSelectTenant={selectTenant}
+        />
+
+        <button
+          type="button"
+          className="sidebar-search"
+          onClick={() => setPaletteOpen(true)}
+          aria-label="Buscar telas e ações (Ctrl+K)"
+          title="Buscar telas e ações (Ctrl+K)"
+        >
+          <Icon name="search" size={19} />
+          <span className="nav-label">Buscar…</span>
+          <kbd>Ctrl K</kbd>
+        </button>
+
         <nav className="sidebar-nav" aria-label="Principal">
-          {navItems.map((item) => (
-            <button
-              key={item.page}
-              type="button"
-              className={navClass(item, "nav-item")}
-              aria-current={page === item.page ? "page" : undefined}
-              title={navTitle(item)}
-              onClick={() => setPage(item.page)}
-            >
-              <span className="nav-icon" aria-hidden="true">{item.icon}</span>
-              {item.label}
-              {item.page === "kds" && activeTenant.role === "kitchen" && (
-                <span className="nav-badge">principal</span>
-              )}
-              {item.page === "cash" && cashLocked && (
-                <span className="nav-badge nav-badge-locked">restrito</span>
-              )}
-              {item.page === "admin" && (
-                <span className="nav-badge">plataforma</span>
-              )}
-            </button>
+          {navGroups.map((group) => (
+            <div key={group.label}>
+              <div className="nav-group-label">{group.label}</div>
+              {group.items.map((item) => (
+                <button
+                  key={item.page}
+                  type="button"
+                  className={[
+                    "nav-item",
+                    page === item.page ? "nav-item-active" : "",
+                    item.page === "kds" && activeTenant.role === "kitchen"
+                      ? "nav-highlight"
+                      : "",
+                    item.page === "cash" && cashLocked ? "nav-locked" : "",
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
+                  aria-current={page === item.page ? "page" : undefined}
+                  aria-label={item.label}
+                  title={navTitle(item)}
+                  onClick={() => goTo(item.page)}
+                >
+                  <span className="nav-icon" aria-hidden="true">
+                    <Icon name={item.icon} size={21} />
+                  </span>
+                  <span className="nav-label">{item.label}</span>
+                  {navBadge(item)}
+                </button>
+              ))}
+            </div>
           ))}
         </nav>
-        <UserBox />
+
+        <UserMenu
+          collapsed={sidebarCollapsed}
+          onNavigate={goTo}
+          onCreateTenant={() => setCreatingTenant(true)}
+          onShortcuts={() => setShortcutsOpen(true)}
+        />
       </aside>
 
       <div className="shell-main">
         <header className="mobile-topbar">
           <Brand compact />
-          <TenantSwitcher compact />
-          <MobileLogout />
+          <TenantMenu
+            displayName={displayName}
+            logoUrl={settings?.logoUrl}
+            compact
+            onCreateTenant={() => setCreatingTenant(true)}
+            onSelectTenant={selectTenant}
+          />
+          <div className="mobile-user">
+            <UserMenu
+              compact
+              onNavigate={goTo}
+              onCreateTenant={() => setCreatingTenant(true)}
+              onShortcuts={() => setShortcutsOpen(true)}
+            />
+          </div>
         </header>
 
         {/* key por tenant: trocar de estabelecimento recarrega as telas. */}
@@ -157,12 +375,13 @@ export function App() {
           key={activeTenant.id}
         >
           {/* Tenant suspenso: aviso claro no lugar das telas (o Admin da
-              plataforma continua acessível para reativar). Trocar de
-              estabelecimento e sair seguem no seletor/menu. */}
+              plataforma continua acessível para reativar). */}
           {activeTenantSuspended && page !== "admin" ? (
-            <SuspendedScreen onOpenAdmin={isPlatformAdmin ? () => setPage("admin") : undefined} />
+            <SuspendedScreen
+              onOpenAdmin={isPlatformAdmin ? () => setPage("admin") : undefined}
+            />
           ) : (
-            <>
+            <div className="page-enter" key={page}>
               {page === "home" && <HomePage onNavigate={setPage} />}
               {page === "pdv" && <PdvPage onNavigate={setPage} />}
               {page === "kds" && <KdsPage />}
@@ -171,32 +390,432 @@ export function App() {
               {page === "cash" && <CashPage />}
               {page === "team" && <TeamPage />}
               {page === "integrations" && <IntegrationsPage />}
+              {page === "settings" && <SettingsPage />}
               {page === "admin" &&
                 (isPlatformAdmin ? (
                   <AdminPage />
                 ) : (
                   <HomePage onNavigate={setPage} />
                 ))}
-            </>
+            </div>
           )}
         </main>
 
         <nav className="mobile-nav" aria-label="Principal">
-          {navItems.map((item) => (
-            <button
-              key={item.page}
-              type="button"
-              className={navClass(item, "mobile-nav-item")}
-              aria-current={page === item.page ? "page" : undefined}
-              title={navTitle(item)}
-              onClick={() => setPage(item.page)}
-            >
-              <span className="nav-icon" aria-hidden="true">{item.icon}</span>
-              {item.label}
-            </button>
-          ))}
+          {MOBILE_PRIMARY.map((pageId) => {
+            const item = allNavItems.find((i) => i.page === pageId);
+            if (!item) return null;
+            return (
+              <button
+                key={item.page}
+                type="button"
+                className={`mobile-nav-item${page === item.page ? " mobile-nav-item-active" : ""}`}
+                aria-current={page === item.page ? "page" : undefined}
+                onClick={() => goTo(item.page)}
+              >
+                <Icon name={item.icon} size={23} />
+                {item.label}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            className={`mobile-nav-item${mobileSheetOpen || !MOBILE_PRIMARY.includes(page) ? " mobile-nav-item-active" : ""}`}
+            aria-haspopup="dialog"
+            aria-expanded={mobileSheetOpen}
+            onClick={() => setMobileSheetOpen(true)}
+          >
+            <Icon name="menu" size={23} />
+            Mais
+          </button>
         </nav>
       </div>
+
+      {mobileSheetOpen && (
+        <div
+          className="mobile-sheet-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setMobileSheetOpen(false);
+          }}
+        >
+          <div className="mobile-sheet" role="dialog" aria-modal="true" aria-label="Todas as telas">
+            <div className="mobile-sheet-grip" aria-hidden="true" />
+            {navGroups.map((group) => (
+              <div key={group.label}>
+                <div className="nav-group-label">{group.label}</div>
+                {group.items.map((item) => (
+                  <button
+                    key={item.page}
+                    type="button"
+                    className={`mobile-sheet-item${page === item.page ? " mobile-sheet-item-active" : ""}`}
+                    aria-current={page === item.page ? "page" : undefined}
+                    onClick={() => goTo(item.page)}
+                  >
+                    <Icon name={item.icon} size={22} />
+                    <span className="nav-label">{item.label}</span>
+                    {navBadge(item)}
+                  </button>
+                ))}
+              </div>
+            ))}
+            <div className="menu-separator" />
+            <button
+              type="button"
+              className="mobile-sheet-item"
+              onClick={() => {
+                setMobileSheetOpen(false);
+                setPaletteOpen(true);
+              }}
+            >
+              <Icon name="search" size={22} />
+              <span className="nav-label">Buscar telas e ações</span>
+            </button>
+            <button
+              type="button"
+              className="mobile-sheet-item"
+              onClick={() => setMobileSheetOpen(false)}
+            >
+              <Icon name="x" size={22} />
+              <span className="nav-label">Fechar</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {paletteOpen && (
+        <CommandPalette actions={paletteActions} onClose={() => setPaletteOpen(false)} />
+      )}
+      {shortcutsOpen && <ShortcutsDialog onClose={() => setShortcutsOpen(false)} />}
+      {creatingTenant && (
+        <CreateTenantModal onClose={() => setCreatingTenant(false)} />
+      )}
+    </div>
+  );
+}
+
+/** Fecha popover ao clicar fora ou apertar Esc. */
+function usePopover() {
+  const [open, setOpen] = useState(false);
+  const ref = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onPointer);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onPointer);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  return { open, setOpen, ref };
+}
+
+function TenantMenu({
+  displayName,
+  logoUrl,
+  collapsed = false,
+  compact = false,
+  onCreateTenant,
+  onSelectTenant,
+}: {
+  displayName: string;
+  logoUrl?: string | null;
+  collapsed?: boolean;
+  compact?: boolean;
+  onCreateTenant: () => void;
+  onSelectTenant: (tenantId: string) => void;
+}) {
+  const { tenants, activeTenant } = useAuth();
+  const { open, setOpen, ref } = usePopover();
+  if (!activeTenant) return null;
+
+  return (
+    <div className="tenant-switcher" ref={ref}>
+      <button
+        type="button"
+        className="tenant-card"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-label={`Estabelecimento ativo: ${displayName}. Trocar de estabelecimento`}
+        title={collapsed ? displayName : undefined}
+        onClick={() => setOpen(!open)}
+      >
+        <TenantAvatar name={displayName} logoUrl={logoUrl} size={compact ? 34 : 40} />
+        {!collapsed && (
+          <>
+            <span className="tenant-card-text">
+              <strong>{displayName}</strong>
+              <span className="tenant-role">
+                {ROLE_LABELS[activeTenant.role]}
+                {activeTenant.plan &&
+                  ` · plano ${TENANT_PLAN_LABELS[activeTenant.plan]}`}
+                {activeTenant.status === "suspended" && (
+                  <>
+                    {" · "}
+                    <strong className="tenant-suspended-tag">suspenso</strong>
+                  </>
+                )}
+              </span>
+            </span>
+            <Icon name="chevron-down" size={17} />
+          </>
+        )}
+      </button>
+
+      {open && (
+        <div className="menu-popover menu-popover-down" role="menu" aria-label="Estabelecimentos">
+          <div className="menu-label">Trabalhar em</div>
+          {tenants.map((tenant) => (
+            <button
+              key={tenant.id}
+              type="button"
+              role="menuitem"
+              className="menu-item"
+              onClick={() => {
+                setOpen(false);
+                if (tenant.id !== activeTenant.id) onSelectTenant(tenant.id);
+              }}
+            >
+              <TenantAvatar
+                name={tenant.id === activeTenant.id ? displayName : tenant.name}
+                logoUrl={tenant.id === activeTenant.id ? logoUrl : null}
+                size={34}
+              />
+              <span className="menu-item-text">
+                {tenant.id === activeTenant.id ? displayName : tenant.name}
+                <small>
+                  {ROLE_LABELS[tenant.role]}
+                  {tenant.plan ? ` · plano ${TENANT_PLAN_LABELS[tenant.plan]}` : ""}
+                  {tenant.status === "suspended" ? " · suspenso" : ""}
+                </small>
+              </span>
+              {tenant.id === activeTenant.id && <Icon name="check" size={18} />}
+            </button>
+          ))}
+          <div className="menu-separator" />
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            onClick={() => {
+              setOpen(false);
+              onCreateTenant();
+            }}
+          >
+            <Icon name="plus" size={19} />
+            Novo estabelecimento
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function UserMenu({
+  collapsed = false,
+  compact = false,
+  onNavigate,
+  onCreateTenant,
+  onShortcuts,
+}: {
+  collapsed?: boolean;
+  compact?: boolean;
+  onNavigate: (page: Page) => void;
+  onCreateTenant: () => void;
+  onShortcuts: () => void;
+}) {
+  const { user, tenants, activeTenant, selectTenant, logout } = useAuth();
+  const { preferences, savePreferences } = useAppearance();
+  const toast = useToast();
+  const { open, setOpen, ref } = usePopover();
+  const [busy, setBusy] = useState(false);
+  if (!user) return null;
+
+  async function handleLogout() {
+    setBusy(true);
+    await logout();
+  }
+
+  function handleTheme(theme: ThemeMode) {
+    void savePreferences({ theme }).catch((err: unknown) =>
+      toast("error", errorMessage(err)),
+    );
+  }
+
+  const themeOptions: { value: ThemeMode; label: string; icon: IconName }[] = [
+    { value: "light", label: "Claro", icon: "sun" },
+    { value: "dark", label: "Escuro", icon: "moon" },
+    { value: "auto", label: "Auto", icon: "monitor" },
+  ];
+
+  return (
+    <div className={compact ? undefined : "user-box"} ref={ref}>
+      {compact ? (
+        <button
+          type="button"
+          className="mobile-user-button"
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-label={`Menu de ${user.name}`}
+          onClick={() => setOpen(!open)}
+        >
+          <span className="avatar" aria-hidden="true">
+            {initials(user.name)}
+          </span>
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="user-button"
+          aria-haspopup="menu"
+          aria-expanded={open}
+          aria-label={`Menu de ${user.name}`}
+          title={collapsed ? user.name : undefined}
+          onClick={() => setOpen(!open)}
+        >
+          <span className="avatar" aria-hidden="true">
+            {initials(user.name)}
+          </span>
+          {!collapsed && (
+            <>
+              <span className="user-box-text">
+                <strong>
+                  {user.name}
+                  {user.platformRole === "admin" && (
+                    <span className="nav-badge user-platform-badge">plataforma</span>
+                  )}
+                </strong>
+                <span>{user.email}</span>
+              </span>
+              <Icon name="chevron-down" size={17} />
+            </>
+          )}
+        </button>
+      )}
+
+      {open && (
+        <div
+          className={`menu-popover ${compact ? "menu-popover-down menu-popover-right" : "menu-popover-up"}`}
+          role="menu"
+          aria-label="Menu do usuário"
+        >
+          <div className="menu-head">
+            <strong>{user.name}</strong>
+            <span>
+              {user.email}
+              {activeTenant &&
+                ` · ${ROLE_LABELS[activeTenant.role].toLowerCase()} em ${activeTenant.name}`}
+            </span>
+          </div>
+
+          <div className="menu-label">Tema</div>
+          <div className="menu-theme-row" role="group" aria-label="Tema">
+            {themeOptions.map((option) => (
+              <button
+                key={option.value}
+                type="button"
+                className={
+                  (preferences?.theme ?? "auto") === option.value
+                    ? "menu-theme-active"
+                    : ""
+                }
+                aria-pressed={(preferences?.theme ?? "auto") === option.value}
+                onClick={() => handleTheme(option.value)}
+              >
+                <Icon name={option.icon} size={16} />
+                {option.label}
+              </button>
+            ))}
+          </div>
+
+          {tenants.length > 1 && (
+            <>
+              <div className="menu-separator" />
+              <div className="menu-label">Trocar de estabelecimento</div>
+              {tenants.map((tenant) => (
+                <button
+                  key={tenant.id}
+                  type="button"
+                  role="menuitem"
+                  className="menu-item"
+                  onClick={() => {
+                    setOpen(false);
+                    if (tenant.id !== activeTenant?.id) selectTenant(tenant.id);
+                  }}
+                >
+                  <Icon name="store" size={19} />
+                  <span className="menu-item-text">
+                    {tenant.name}
+                    <small>
+                      {ROLE_LABELS[tenant.role]}
+                      {tenant.status === "suspended" ? " · suspenso" : ""}
+                    </small>
+                  </span>
+                  {tenant.id === activeTenant?.id && <Icon name="check" size={18} />}
+                </button>
+              ))}
+            </>
+          )}
+
+          <div className="menu-separator" />
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            onClick={() => {
+              setOpen(false);
+              onNavigate("settings");
+            }}
+          >
+            <Icon name="settings" size={19} />
+            Configurações
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            onClick={() => {
+              setOpen(false);
+              onCreateTenant();
+            }}
+          >
+            <Icon name="plus" size={19} />
+            Novo estabelecimento
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item"
+            onClick={() => {
+              setOpen(false);
+              onShortcuts();
+            }}
+          >
+            <Icon name="keyboard" size={19} />
+            Atalhos de teclado
+          </button>
+          <div className="menu-separator" />
+          <button
+            type="button"
+            role="menuitem"
+            className="menu-item menu-item-danger"
+            disabled={busy}
+            onClick={() => void handleLogout()}
+          >
+            <Icon name="logout" size={19} />
+            {busy ? "Saindo…" : "Sair da conta"}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -204,8 +823,7 @@ export function App() {
 /**
  * Estabelecimento suspenso (status no /me ou 403 TENANT_SUSPENDED):
  * aviso claro em vez de telas quebradas. Trocar de estabelecimento e
- * sair continuam disponíveis no seletor e no menu; "verificar de novo"
- * relê o /me para quando o suporte reativar.
+ * sair continuam disponíveis; "verificar de novo" relê o /me.
  */
 function SuspendedScreen({ onOpenAdmin }: { onOpenAdmin?: () => void }) {
   const { activeTenant, tenants, selectTenant, logout, refreshSession } =
@@ -232,6 +850,9 @@ function SuspendedScreen({ onOpenAdmin }: { onOpenAdmin?: () => void }) {
   return (
     <div className="page suspended-page">
       <section className="card suspended-card" role="alert">
+        <span className="state-illustration state-illustration-error" aria-hidden="true">
+          <Icon name="lock" size={27} />
+        </span>
         <span className="badge badge-suspended">Estabelecimento suspenso</span>
         <h1>{activeTenant.name} está suspenso</h1>
         <p className="muted">
@@ -252,6 +873,7 @@ function SuspendedScreen({ onOpenAdmin }: { onOpenAdmin?: () => void }) {
             disabled={checking}
             onClick={() => void handleRecheck()}
           >
+            <Icon name="refresh" size={17} />
             {checking ? "Verificando…" : "Verificar de novo"}
           </button>
           {onOpenAdmin && (
@@ -294,101 +916,6 @@ function SuspendedScreen({ onOpenAdmin }: { onOpenAdmin?: () => void }) {
   );
 }
 
-function TenantSwitcher({ compact = false }: { compact?: boolean }) {
-  const { tenants, activeTenant, selectTenant } = useAuth();
-  const [creating, setCreating] = useState(false);
-
-  if (!activeTenant) return null;
-
-  return (
-    <div className={`tenant-switcher${compact ? " tenant-switcher-compact" : ""}`}>
-      <label className="field">
-        <span className="sr-only">Estabelecimento</span>
-        <select
-          value={activeTenant.id}
-          onChange={(e) => {
-            if (e.target.value === "__new__") setCreating(true);
-            else selectTenant(e.target.value);
-          }}
-          aria-label="Estabelecimento ativo"
-        >
-          {tenants.map((tenant) => (
-            <option key={tenant.id} value={tenant.id}>
-              {tenant.name} · {ROLE_LABELS[tenant.role]}
-              {tenant.status === "suspended" ? " · suspenso" : ""}
-            </option>
-          ))}
-          <option value="__new__">+ Novo estabelecimento…</option>
-        </select>
-      </label>
-      {!compact && (
-        <span className="tenant-role">
-          Seu papel: <strong>{ROLE_LABELS[activeTenant.role]}</strong>
-          {activeTenant.plan && (
-            <> · plano {TENANT_PLAN_LABELS[activeTenant.plan]}</>
-          )}
-          {activeTenant.status === "suspended" && (
-            <> · <strong className="tenant-suspended-tag">suspenso</strong></>
-          )}
-        </span>
-      )}
-      {creating && <CreateTenantModal onClose={() => setCreating(false)} />}
-    </div>
-  );
-}
-
-function UserBox() {
-  const { user, logout } = useAuth();
-  const [busy, setBusy] = useState(false);
-  if (!user) return null;
-
-  async function handleLogout() {
-    setBusy(true);
-    await logout();
-  }
-
-  return (
-    <div className="user-box">
-      <span className="avatar" aria-hidden="true">{initials(user.name)}</span>
-      <div className="user-box-text">
-        <strong>
-          {user.name}
-          {user.platformRole === "admin" && (
-            <span className="nav-badge user-platform-badge">plataforma</span>
-          )}
-        </strong>
-        <span>{user.email}</span>
-      </div>
-      <button
-        type="button"
-        className="button button-small button-ghost-light"
-        onClick={() => void handleLogout()}
-        disabled={busy}
-      >
-        {busy ? "Saindo…" : "Sair"}
-      </button>
-    </div>
-  );
-}
-
-function MobileLogout() {
-  const { logout } = useAuth();
-  const [busy, setBusy] = useState(false);
-  return (
-    <button
-      type="button"
-      className="button button-small button-ghost-light"
-      disabled={busy}
-      onClick={() => {
-        setBusy(true);
-        void logout();
-      }}
-    >
-      {busy ? "…" : "Sair"}
-    </button>
-  );
-}
-
 function TenantChooser({ onOpenAdmin }: { onOpenAdmin: () => void }) {
   const { user, tenants, selectTenant, logout } = useAuth();
   const [creating, setCreating] = useState(false);
@@ -412,6 +939,7 @@ function TenantChooser({ onOpenAdmin }: { onOpenAdmin: () => void }) {
             className="chooser-card"
             onClick={() => selectTenant(tenant.id)}
           >
+            <TenantAvatar name={tenant.name} size={48} />
             <strong>{tenant.name}</strong>
             <span>
               {tenant.slug} · você é {ROLE_LABELS[tenant.role].toLowerCase()}
@@ -429,19 +957,20 @@ function TenantChooser({ onOpenAdmin }: { onOpenAdmin: () => void }) {
           className="chooser-card chooser-card-new"
           onClick={() => setCreating(true)}
         >
-          <strong>+ Novo estabelecimento</strong>
+          <Icon name="plus" size={24} />
+          <strong>Novo estabelecimento</strong>
           <span>Criar outra loja e ser o dono dela</span>
         </button>
       </div>
 
       {user?.platformRole === "admin" && (
         <button type="button" className="button button-secondary" onClick={onOpenAdmin}>
-          Admin da plataforma
+          <Icon name="admin" size={18} /> Admin da plataforma
         </button>
       )}
 
       <button type="button" className="link-button" onClick={() => void logout()}>
-        Sair da conta
+        <Icon name="logout" size={16} /> Sair da conta
       </button>
 
       {creating && <CreateTenantModal onClose={() => setCreating(false)} />}
@@ -484,6 +1013,7 @@ function CreateTenantModal({ onClose }: { onClose: () => void }) {
             autoFocus
             placeholder="Ex.: Lanchonete da Praça"
           />
+          <small>Depois dá para personalizar cor, logo e taxa em Configurações.</small>
         </label>
         {error && (
           <div className="alert alert-error" role="alert">

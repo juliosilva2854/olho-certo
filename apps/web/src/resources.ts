@@ -6,6 +6,7 @@
 
 import { api, unwrapItem, unwrapList } from "./api";
 import type {
+  AccentColor,
   AdminOverview,
   AdminTenant,
   AdminTenantDetail,
@@ -43,9 +44,17 @@ import type {
   Role,
   Station,
   TableQrToken,
+  Density,
+  PublicMenuSettings,
   TableShape,
   TableStatus,
+  TenantSettings,
+  TenantSettingsPatch,
+  ThemeMode,
+  UserPreferences,
+  UserPreferencesPatch,
 } from "./types";
+import { ACCENT_COLORS } from "./types";
 
 const base = (tenantId: string) => `/tenants/${tenantId}`;
 
@@ -560,6 +569,9 @@ export async function getPublicMenu(token: string): Promise<PublicMenu> {
   return {
     tenant: { name: data.tenant?.name ?? "Estabelecimento" },
     table: { label: data.table?.label ?? "Mesa" },
+    settings: data.settings
+      ? normalizePublicMenuSettings(data.settings)
+      : undefined,
     categories: (data.categories ?? [])
       .map((c) => ({ id: c.id, name: c.name, sortOrder: num(c.sortOrder) }))
       .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, "pt-BR")),
@@ -1180,4 +1192,130 @@ export async function resetPassword(
     body: { token, newPassword },
     auth: false,
   });
+}
+
+// ---- Fase 6: customização do tenant + preferências do usuário ----
+// Contrato: GET/PUT parcial retornando o objeto completo. As respostas
+// são normalizadas com padrões seguros para a interface nunca quebrar
+// com campo faltando (ex.: tenant antigo sem settings gravadas).
+
+function normalizeAccent(value: unknown): AccentColor {
+  return ACCENT_COLORS.includes(value as AccentColor)
+    ? (value as AccentColor)
+    : "verde";
+}
+
+function normalizeTheme(value: unknown): ThemeMode {
+  return value === "light" || value === "dark" ? value : "auto";
+}
+
+function normalizeDensity(value: unknown): Density {
+  return value === "compact" ? "compact" : "comfortable";
+}
+
+function normalizeTenantSettings(
+  raw: Partial<TenantSettings> | null | undefined,
+  tenantId: string,
+): TenantSettings {
+  const data = raw ?? {};
+  return {
+    tenantId: typeof data.tenantId === "string" ? data.tenantId : tenantId,
+    displayName: strOrNull(data.displayName),
+    logoUrl: strOrNull(data.logoUrl),
+    accentColor: normalizeAccent(data.accentColor),
+    defaultTheme: normalizeTheme(data.defaultTheme),
+    density: normalizeDensity(data.density),
+    serviceFeePercent:
+      typeof data.serviceFeePercent === "number" &&
+      Number.isFinite(data.serviceFeePercent)
+        ? data.serviceFeePercent
+        : 10,
+    qrMessage: strOrNull(data.qrMessage),
+    showServiceFee: data.showServiceFee !== false,
+    suggestedTipPercent:
+      typeof data.suggestedTipPercent === "number" &&
+      Number.isFinite(data.suggestedTipPercent)
+        ? data.suggestedTipPercent
+        : 0,
+  };
+}
+
+function normalizePublicMenuSettings(
+  raw: Partial<PublicMenuSettings>,
+): PublicMenuSettings {
+  return {
+    displayName: strOrNull(raw.displayName),
+    accentColor: normalizeAccent(raw.accentColor),
+    qrMessage: strOrNull(raw.qrMessage),
+    showServiceFee: raw.showServiceFee !== false,
+    serviceFeePercent:
+      typeof raw.serviceFeePercent === "number" &&
+      Number.isFinite(raw.serviceFeePercent)
+        ? raw.serviceFeePercent
+        : 10,
+    suggestedTipPercent:
+      typeof raw.suggestedTipPercent === "number" &&
+      Number.isFinite(raw.suggestedTipPercent)
+        ? raw.suggestedTipPercent
+        : 0,
+  };
+}
+
+function normalizePreferences(
+  raw: Partial<UserPreferences> | null | undefined,
+): UserPreferences {
+  const data = raw ?? {};
+  return {
+    theme: normalizeTheme(data.theme),
+    density:
+      data.density === "compact" || data.density === "comfortable"
+        ? data.density
+        : null,
+    sidebarCollapsed: data.sidebarCollapsed === true,
+  };
+}
+
+export async function getTenantSettings(
+  tenantId: string,
+): Promise<TenantSettings> {
+  const data = await api<unknown>(`${base(tenantId)}/settings`);
+  return normalizeTenantSettings(
+    unwrapItem<Partial<TenantSettings>>(data, "settings"),
+    tenantId,
+  );
+}
+
+/** PUT parcial (owner/manager); retorna as settings completas. */
+export async function updateTenantSettings(
+  tenantId: string,
+  patch: TenantSettingsPatch,
+): Promise<TenantSettings> {
+  const data = await api<unknown>(`${base(tenantId)}/settings`, {
+    method: "PUT",
+    body: patch,
+  });
+  return normalizeTenantSettings(
+    unwrapItem<Partial<TenantSettings>>(data, "settings"),
+    tenantId,
+  );
+}
+
+export async function getMyPreferences(): Promise<UserPreferences> {
+  const data = await api<unknown>("/me/preferences");
+  return normalizePreferences(
+    unwrapItem<Partial<UserPreferences>>(data, "preferences"),
+  );
+}
+
+/** PUT parcial; retorna as preferências completas. */
+export async function updateMyPreferences(
+  patch: UserPreferencesPatch,
+): Promise<UserPreferences> {
+  const data = await api<unknown>("/me/preferences", {
+    method: "PUT",
+    body: patch,
+  });
+  return normalizePreferences(
+    unwrapItem<Partial<UserPreferences>>(data, "preferences"),
+  );
 }

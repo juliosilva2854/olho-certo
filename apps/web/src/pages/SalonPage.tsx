@@ -13,11 +13,12 @@ import {
   ConfirmDialog,
   EmptyState,
   ErrorState,
-  Loading,
   Modal,
+  SkeletonList,
   ReadOnlyNotice,
   useToast,
 } from "../components";
+import { Icon } from "../icons";
 import { clamp } from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
 import { TableQrModal } from "./TableQrModal";
@@ -199,7 +200,7 @@ export function SalonPage() {
         {writable && (
           <div className="page-actions">
             <button type="button" className="button button-secondary" onClick={() => setAreaForm("new")}>
-              Nova área
+              <Icon name="plus" size={17} /> Nova área
             </button>
             <button
               type="button"
@@ -208,7 +209,7 @@ export function SalonPage() {
               disabled={!areas || areas.length === 0}
               title={areas && areas.length === 0 ? "Crie uma área antes da primeira mesa" : undefined}
             >
-              Nova mesa
+              <Icon name="plus" size={17} /> Nova mesa
             </button>
           </div>
         )}
@@ -219,9 +220,10 @@ export function SalonPage() {
       {error ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !areas || !tables ? (
-        <Loading label="Carregando o salão…" />
+        <SkeletonList rows={4} label="Carregando o salão…" />
       ) : areas.length === 0 ? (
         <EmptyState
+          icon="salon"
           title="Nenhuma área ainda"
           message="Áreas são os setores do salão: Salão principal, Varanda, Balcão… Crie a primeira para montar o mapa de mesas."
           action={
@@ -333,13 +335,13 @@ export function SalonPage() {
                   {writable && (
                     <div className="item-actions">
                       <button type="button" className="button button-small button-secondary" onClick={() => setQrTable(table)}>
-                        QR da mesa
+                        <Icon name="qr" size={15} /> QR da mesa
                       </button>
                       <button type="button" className="button button-small button-ghost" onClick={() => setTableForm(table)}>
-                        Editar
+                        <Icon name="edit" size={15} /> Editar
                       </button>
                       <button type="button" className="button button-small button-ghost button-text-danger" onClick={() => setDeletingTable(table)}>
-                        Excluir
+                        <Icon name="trash" size={15} /> Excluir
                       </button>
                     </div>
                   )}

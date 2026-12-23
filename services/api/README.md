@@ -143,7 +143,7 @@ leitura (comandas, KDS, caixa atual) = qualquer membro.
 | POST | `/tenants/:tenantId/cash/close` | `{countedCents?}` → `{session, summary}` |
 | GET | `/tenants/:tenantId/tables/:id/qr-token` | owner/manager; gera se não houver → `{token, path: "/menu/<token>", exists: true}` |
 | POST | `/tenants/:tenantId/tables/:id/qr-token` | owner/manager; rotaciona (invalida o anterior) → `{token, path, exists: true}` |
-| GET | `/public/menu/:token` | cardápio público da mesa (sem auth): `{tenant:{name}, table:{label}, categories[], products[]}` só ativos |
+| GET | `/public/menu/:token` | cardápio público da mesa (sem auth): `{tenant:{name}, settings:{...}, table:{label}, categories[], products[]}` só ativos (settings públicas: ver customização) |
 | POST | `/public/menu/:token/orders` | pedido do cliente `{items:[{productId, quantity, note?}]}` (1–50 linhas) → `201 {orderId, items}`; cria a comanda da mesa ou reusa a aberta, `source: "qr"` |
 | POST | `/public/menu/:token/call` | `{kind: "waiter"\|"bill"}` → `202 {ok:true}`; `bill` marca conta/mesa, `waiter` marca mesa `waiting_service` se ocupada |
 | POST | `/tenants/:tenantId/events/ticket` | membro → `{ticket, expiresIn: 60}` p/ abrir o SSE |
@@ -493,6 +493,59 @@ curl -s -X POST localhost:3333/auth/forgot \
   -d '{ "email": "julio@exemplo.com" }'
 ```
 
+## Endpoints (customização — settings do tenant e preferências)
+
+Identidade/aparência do estabelecimento e preferências do usuário
+(migration `0007`; direção visual em
+[`../../docs/ux-referencias.md`](../../docs/ux-referencias.md)).
+Linha é opcional: sem linha gravada, a API devolve os defaults.
+PUT é **parcial e estrito** (campo desconhecido, ex. `tenantId` →
+`400 validation_error`); campo ausente não mexe, `null` limpa onde
+aceito. Escrita grava auditoria (`tenant.settings_update` /
+`user.preferences_update`, só os nomes dos campos).
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET | `/tenants/:tenantId/settings` | qualquer membro → `{settings}` completo (defaults se não houver linha; `displayName` = nome do tenant). Não-membro `404`; tenant suspenso `403 TENANT_SUSPENDED` |
+| PUT | `/tenants/:tenantId/settings` | owner/manager (outros papéis `403`); objeto parcial → `{settings}` completo |
+| GET | `/me/preferences` | `{preferences:{theme, density, sidebarCollapsed}}` (defaults se não houver) |
+| PUT | `/me/preferences` | parcial `{theme?, density?, sidebarCollapsed?}` → `{preferences}` completo |
+
+`settings` = `{tenantId, displayName, logoUrl, accentColor,
+defaultTheme, density, serviceFeePercent, qrMessage, showServiceFee,
+suggestedTipPercent}`. Valores: `accentColor` ∈
+`verde|oliva|terracota|ambar|azul|roxo|rosa|grafite` (padrão
+`verde`); `defaultTheme`/`theme` ∈ `light|dark|auto` (padrão
+`auto`); `density` ∈ `comfortable|compact` (padrão do tenant `comfortable`);
+`serviceFeePercent` número 0–30, aceita decimal (ex. `10.5`, padrão
+`10`); `suggestedTipPercent` `null` (padrão, não sugerir) ou inteiro
+0–50; `displayName` `null` (usa o nome do tenant) ou 1–80 chars;
+`logoUrl` `null` ou URL http(s) até 500 chars; `qrMessage` `null` ou
+até 280 chars; `showServiceFee` boolean (padrão `true`).
+Preferências: `theme` padrão `auto`, `density` padrão `null`
+(herda a do estabelecimento; `null` no PUT limpa a preferência
+pessoal), `sidebarCollapsed` padrão `false` — valem em qualquer
+tenant e vencem o padrão do estabelecimento no web.
+
+O cardápio público (`GET /public/menu/:token`) inclui o subconjunto
+público em `settings`: `{displayName, accentColor, qrMessage,
+showServiceFee, serviceFeePercent, suggestedTipPercent}` — sem
+tema/densidade/logo nem qualquer dado interno.
+
+```bash
+# Customizar o estabelecimento e ler de volta
+curl -s -X PUT localhost:3333/tenants/$TENANT_ID/settings \
+  -H "Authorization: Bearer $ACCESS_TOKEN" -H 'content-type: application/json' \
+  -d '{ "accentColor": "terracota", "serviceFeePercent": 10.5,
+        "qrMessage": "Bem-vindo! Peça pelo QR." }'
+curl -s localhost:3333/tenants/$TENANT_ID/settings \
+  -H "Authorization: Bearer $ACCESS_TOKEN"
+# Preferências do usuário
+curl -s -X PUT localhost:3333/me/preferences \
+  -H "Authorization: Bearer $ACCESS_TOKEN" -H 'content-type: application/json' \
+  -d '{ "theme": "dark", "sidebarCollapsed": true }'
+```
+
 ## Exemplos
 
 ```bash
@@ -548,7 +601,8 @@ migrations/        SQL versionado (0001 fundação, 0002 catálogo+salão,
                    0003 unicidade case-insensitive de nomes/label,
                    0004 comandas/itens/pagamentos/caixa/token QR,
                    0005 integrações/intents/fiscal/print + NCM/CFOP/CSOSN,
-                   0006 platform_role/status/plano/convites/reset)
+                   0006 platform_role/status/plano/convites/reset,
+                   0007 tenant_settings/user_preferences)
 src/app.ts         rotas Fastify + autorização por papel + CORS
 src/store.ts       interface de persistência
 src/pg-store.ts    PostgreSQL (produção, DATABASE_URL)
@@ -569,4 +623,6 @@ test/payments-fiscal.test.ts fase 4: BR Code, webhook, TEF, fiscal,
                    impressão, isolamento (store em memória)
 test/platform-dashboard.test.ts fase 5: dashboard, admin/suspensão,
                    convites, recuperação de senha (store em memória)
+test/tenant-settings.test.ts customização: settings do tenant,
+                   preferências, papéis/isolamento, menu público QR
 ```

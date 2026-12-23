@@ -16,9 +16,12 @@ import {
   Loading,
   Modal,
   QtyStepper,
+  SuccessCheck,
   useNow,
   useToast,
 } from "../components";
+import { Icon } from "../icons";
+import { useAppearance } from "../theme";
 import {
   centsToInput,
   elapsedSecondsSince,
@@ -121,6 +124,7 @@ export function OrderModal({
   onChanged: () => void;
 }) {
   const toast = useToast();
+  const { settings } = useAppearance();
   const now = useNow(5000);
   const [detail, setDetail] = useState<OrderDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -143,8 +147,24 @@ export function OrderModal({
   const [closeOpen, setCloseOpen] = useState(false);
   const [discountMode, setDiscountMode] = useState<"percent" | "cents">("percent");
   const [discountValue, setDiscountValue] = useState("");
-  const [serviceFeeValue, setServiceFeeValue] = useState("10");
+  // Taxa padrão vem das configurações do estabelecimento (showServiceFee
+  // desligado começa sem taxa; o operador pode ajustar na hora).
+  const [serviceFeeValue, setServiceFeeValue] = useState(() =>
+    settings
+      ? String(settings.showServiceFee ? settings.serviceFeePercent : 0).replace(".", ",")
+      : "10",
+  );
   const [splitValue, setSplitValue] = useState("1");
+  // Se as settings chegarem depois de abrir a comanda (login recente),
+  // a taxa padrão entra — desde que o fechamento ainda não tenha aberto.
+  const feeSyncedRef = useRef(Boolean(settings));
+  useEffect(() => {
+    if (!settings || feeSyncedRef.current || closeOpen) return;
+    feeSyncedRef.current = true;
+    setServiceFeeValue(
+      String(settings.showServiceFee ? settings.serviceFeePercent : 0).replace(".", ","),
+    );
+  }, [settings, closeOpen]);
   const [paymentLines, setPaymentLines] = useState<PaymentLine[]>([]);
   const [closeError, setCloseError] = useState<string | null>(null);
   const [confirmingClose, setConfirmingClose] = useState(false);
@@ -157,6 +177,7 @@ export function OrderModal({
   const [electronicAmount, setElectronicAmount] = useState("");
   const [electronicError, setElectronicError] = useState<string | null>(null);
   const [refundConfirmId, setRefundConfirmId] = useState<string | null>(null);
+  const [paidFlash, setPaidFlash] = useState<string | null>(null);
   const notifiedPaidRef = useRef<Set<string>>(new Set());
   const intentsSeededRef = useRef(false);
   const pixPayloadRef = useRef<HTMLTextAreaElement | null>(null);
@@ -337,14 +358,15 @@ export function OrderModal({
     (intent: PaymentIntent) => {
       if (notifiedPaidRef.current.has(intent.id)) return;
       notifiedPaidRef.current.add(intent.id);
-      toast(
-        "success",
+      const message =
         intent.method === "pix"
           ? `Pix de ${formatPrice(intent.amountCents)} confirmado (simulado).`
           : `Cartão de ${formatPrice(intent.amountCents)} aprovado (simulado)${
               intent.nsu ? ` · NSU ${intent.nsu}` : ""
-            }.`,
-      );
+            }.`;
+      toast("success", message);
+      setPaidFlash(message);
+      window.setTimeout(() => setPaidFlash(null), 7000);
     },
     [toast],
   );
@@ -713,7 +735,7 @@ export function OrderModal({
 
       {closedResult ? (
         <div className="close-result">
-          <p className="close-result-check" aria-hidden="true">✓</p>
+          <SuccessCheck size={84} />
           <h3>Comanda fechada</h3>
           <dl className="totals-list">
             <div><dt>Subtotal</dt><dd>{formatPrice(closedResult.subtotalCents)}</dd></div>
@@ -757,6 +779,7 @@ export function OrderModal({
             <h3 className="order-section-title">Itens</h3>
             {detail.items.length === 0 ? (
               <EmptyState
+                icon="receipt"
                 title="Nenhum item ainda"
                 message="Lance o primeiro item pelo catálogo ao lado — ele cai direto na praça certa do KDS."
               />
@@ -1033,6 +1056,7 @@ export function OrderModal({
                 </div>
                 {products.length === 0 ? (
                   <EmptyState
+                    icon="catalog"
                     title="Catálogo vazio"
                     message="Cadastre produtos ativos no Catálogo para lançar itens."
                   />
@@ -1154,7 +1178,12 @@ export function OrderModal({
                             onChange={(e) => setServiceFeeValue(e.target.value)}
                             inputMode="decimal"
                           />
-                          <small>0 = sem taxa</small>
+                          <small>
+                            0 = sem taxa
+                            {settings && settings.suggestedTipPercent > 0
+                              ? ` · gorjeta sugerida pela casa: ${String(settings.suggestedTipPercent).replace(".", ",")}%`
+                              : ""}
+                          </small>
                         </label>
                       </div>
                       <label className="field">
@@ -1319,7 +1348,7 @@ export function OrderModal({
                                       className="button button-small button-secondary"
                                       onClick={() => void handleCopyPayload()}
                                     >
-                                      Copiar código
+                                      <Icon name="copy" size={15} /> Copiar código
                                     </button>
                                   </>
                                 ) : (
@@ -1367,6 +1396,13 @@ export function OrderModal({
                                   “Simular pagamento” faz o papel do webhook do
                                   PSP — só existe no sandbox.
                                 </p>
+                              </div>
+                            )}
+
+                            {paidFlash && (
+                              <div className="pix-paid-flash" role="status">
+                                <SuccessCheck size={46} />
+                                <span>{paidFlash}</span>
                               </div>
                             )}
 
@@ -1507,7 +1543,7 @@ export function OrderModal({
                                 setPaymentLines((lines) => lines.filter((l) => l.id !== line.id))
                               }
                             >
-                              ×
+                              <Icon name="x" size={16} />
                             </button>
                           </div>
                         ))}
@@ -1677,7 +1713,7 @@ function PixQrImage({ payload }: { payload: string }) {
         mod.default.toDataURL(payload, {
           width: 480,
           margin: 2,
-          color: { dark: "#101418", light: "#ffffff" },
+          color: { dark: "#2e2a24", light: "#ffffff" },
         }),
       )
       .then((dataUrl) => {
@@ -1736,7 +1772,7 @@ function NestedOverlay({
         <div className="modal-header">
           <h2>{title}</h2>
           <button type="button" className="icon-button" onClick={onClose} aria-label="Fechar">
-            ×
+            <Icon name="x" size={19} />
           </button>
         </div>
         {children}

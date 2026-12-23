@@ -264,6 +264,8 @@ export interface TableQrToken {
 export interface PublicMenu {
   tenant: { name: string };
   table: { label: string };
+  /** Customização do tenant para o cardápio QR (fase 6); pode faltar. */
+  settings?: PublicMenuSettings;
   categories: { id: string; name: string; sortOrder: number }[];
   products: {
     id: string;
@@ -643,4 +645,91 @@ export interface PublicInvite {
   email: string;
   role: Role;
   expiresAt: string;
+}
+
+// ---- Fase 6: customização do tenant + preferências do usuário ----
+
+/** Cor de acento do estabelecimento (tinge a interface e o cardápio QR). */
+export type AccentColor =
+  | "verde"
+  | "oliva"
+  | "terracota"
+  | "ambar"
+  | "azul"
+  | "roxo"
+  | "rosa"
+  | "grafite";
+
+export const ACCENT_COLORS: AccentColor[] = [
+  "verde",
+  "oliva",
+  "terracota",
+  "ambar",
+  "azul",
+  "roxo",
+  "rosa",
+  "grafite",
+];
+
+export const ACCENT_LABELS: Record<AccentColor, string> = {
+  verde: "Verde certo",
+  oliva: "Oliva",
+  terracota: "Terracota",
+  ambar: "Âmbar",
+  azul: "Azul",
+  roxo: "Roxo",
+  rosa: "Rosa",
+  grafite: "Grafite",
+};
+
+export type ThemeMode = "light" | "dark" | "auto";
+export type Density = "comfortable" | "compact";
+
+export const THEME_LABELS: Record<ThemeMode, string> = {
+  light: "Claro",
+  dark: "Escuro",
+  auto: "Automático",
+};
+
+export const DENSITY_LABELS: Record<Density, string> = {
+  comfortable: "Confortável",
+  compact: "Compacta",
+};
+
+/** GET/PUT /tenants/:id/settings — só owner/manager edita. */
+export interface TenantSettings {
+  tenantId: string;
+  displayName: string | null;
+  logoUrl: string | null;
+  accentColor: AccentColor;
+  defaultTheme: ThemeMode;
+  density: Density;
+  serviceFeePercent: number;
+  qrMessage: string | null;
+  showServiceFee: boolean;
+  suggestedTipPercent: number;
+}
+
+export type TenantSettingsPatch = Partial<
+  Omit<TenantSettings, "tenantId">
+>;
+
+/** GET/PUT /me/preferences — preferência pessoal de quem está logado. */
+export interface UserPreferences {
+  theme: ThemeMode;
+  /** null = seguir a densidade do estabelecimento. */
+  density: Density | null;
+  sidebarCollapsed: boolean;
+}
+
+export type UserPreferencesPatch = Partial<UserPreferences>;
+
+/** Subconjunto das settings que o cardápio público QR recebe. */
+export interface PublicMenuSettings {
+  displayName: string | null;
+  accentColor: AccentColor;
+  qrMessage: string | null;
+  showServiceFee: boolean;
+  serviceFeePercent: number;
+  suggestedTipPercent: number;
 }

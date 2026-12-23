@@ -6,6 +6,7 @@ import { useState, type FormEvent } from "react";
 import { errorMessage } from "../api";
 import { useAuth } from "../auth";
 import { Brand } from "../components";
+import { Icon, type IconName } from "../icons";
 import { forgotPassword } from "../resources";
 
 type AuthMode = "login" | "register" | "forgot";
@@ -21,9 +22,19 @@ export function AuthPage() {
           de olho nas mesas vagas e nos pedidos parados.
         </p>
         <ul className="auth-hero-points">
-          <li>Cardápio e praças organizados</li>
-          <li>Mapa do salão do seu jeito</li>
-          <li>Papéis por estabelecimento</li>
+          {(
+            [
+              ["catalog", "Cardápio e praças organizados"],
+              ["salon", "Mapa do salão do seu jeito"],
+              ["team", "Equipe com papéis por estabelecimento"],
+              ["qr", "Cardápio QR na mesa, com a sua cor"],
+            ] as [IconName, string][]
+          ).map(([icon, label]) => (
+            <li key={label}>
+              <Icon name={icon} size={21} />
+              {label}
+            </li>
+          ))}
         </ul>
       </section>
 

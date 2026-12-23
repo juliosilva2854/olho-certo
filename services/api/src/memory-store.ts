@@ -21,7 +21,9 @@ import type {
   PaymentIntent, PaymentIntentInput, PaymentMethod, PrintJob,
   PrintJobInput, PrintJobStatus, Product, ProductFilters, ProductInput,
   ProductPatch, RefreshTokenRecord, Role, Station, Store, TableFilters,
-  TableInput, TablePatch, TableStatus, Tenant, TenantIntegration, User,
+  TableInput, TablePatch, TableStatus, Tenant, TenantIntegration,
+  TenantSettings, TenantSettingsPatch, User, UserPreferences,
+  UserPreferencesPatch,
 } from "./store.js";
 
 const lower = (s: string) => s.toLowerCase();
@@ -56,6 +58,8 @@ export class MemoryStore implements Store {
   printJobs: PrintJob[] = [];
   memberInvites: MemberInvite[] = [];
   passwordResets: PasswordReset[] = [];
+  tenantSettings = new Map<string, TenantSettings>();
+  userPreferences = new Map<string, UserPreferences>();
   auditLog: Array<Record<string, unknown>> = [];
 
   async ping() { return true; }
@@ -1330,6 +1334,45 @@ export class MemoryStore implements Store {
     user.passwordHash = newPasswordHash;
     await this.revokeAllRefreshTokens(reset.userId);
     return true;
+  }
+
+  // ---- Customização do tenant / preferências do usuário (0007) ----
+
+  async getTenantSettings(tenantId: string) {
+    const found = this.tenantSettings.get(tenantId);
+    return found ? { ...found } : null;
+  }
+
+  async upsertTenantSettings(tenantId: string, patch: TenantSettingsPatch) {
+    const existing = this.tenantSettings.get(tenantId);
+    const now = existing ? touch(existing.updatedAt) : new Date();
+    // Sem linha: defaults da migration + patch. Com linha: mescla
+    // (cleanPatch tira undefined; null limpa de verdade).
+    const settings: TenantSettings = {
+      tenantId, displayName: null, logoUrl: null, accentColor: "verde",
+      defaultTheme: "auto", density: "comfortable", serviceFeePercent: 10,
+      qrMessage: null, showServiceFee: true, suggestedTipPercent: null,
+      ...existing, ...cleanPatch(patch), updatedAt: now,
+    };
+    this.tenantSettings.set(tenantId, settings);
+    return { ...settings };
+  }
+
+  async getUserPreferences(userId: string) {
+    const found = this.userPreferences.get(userId);
+    return found ? { ...found } : null;
+  }
+
+  async upsertUserPreferences(userId: string, patch: UserPreferencesPatch) {
+    const existing = this.userPreferences.get(userId);
+    const now = existing ? touch(existing.updatedAt) : new Date();
+    const preferences: UserPreferences = {
+      userId, theme: "auto", density: null,
+      sidebarCollapsed: false,
+      ...existing, ...cleanPatch(patch), updatedAt: now,
+    };
+    this.userPreferences.set(userId, preferences);
+    return { ...preferences };
   }
 
   async audit(

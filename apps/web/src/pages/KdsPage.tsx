@@ -5,7 +5,8 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { errorMessage } from "../api";
 import { useAuth } from "../auth";
-import { ErrorState, LiveIndicator, Loading, useNow, useToast } from "../components";
+import { ErrorState, LiveIndicator, SkeletonList, useNow, useToast } from "../components";
+import { Icon } from "../icons";
 import { elapsedSecondsSince, formatElapsed, formatTime } from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
 import { advanceKdsItem, listKdsItems } from "../resources";
@@ -119,7 +120,7 @@ export function KdsPage() {
       {error && !items ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !items ? (
-        <Loading label="Carregando a produção…" />
+        <SkeletonList rows={4} label="Carregando a produção…" />
       ) : (
         <div className="kds-columns">
           {COLUMNS.map((column) => {
@@ -161,6 +162,7 @@ export function KdsPage() {
                             {item.tableLabel ?? ORDER_TYPE_LABELS[item.orderType]}
                           </strong>
                           <span className="kds-elapsed" title={`Lançado às ${formatTime(item.createdAt)}`}>
+                            <Icon name="clock" size={14} />
                             {formatElapsed(elapsed)}
                           </span>
                         </div>
@@ -181,7 +183,13 @@ export function KdsPage() {
                           disabled={advancingId === item.id}
                           onClick={() => void handleAdvance(item)}
                         >
-                          {advancingId === item.id ? "Avançando…" : column.action}
+                          {advancingId === item.id ? (
+                            "Avançando…"
+                          ) : (
+                            <>
+                              {column.action} <Icon name="arrow-right" size={18} />
+                            </>
+                          )}
                         </button>
                       </article>
                     );

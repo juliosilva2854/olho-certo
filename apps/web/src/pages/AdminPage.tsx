@@ -7,13 +7,16 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import { errorMessage } from "../api";
 import { useAuth } from "../auth";
 import {
+  AnimatedNumber,
   ConfirmDialog,
   EmptyState,
   ErrorState,
-  Loading,
   Modal,
+  SkeletonCards,
+  SkeletonList,
   useToast,
 } from "../components";
+import { Icon } from "../icons";
 import { formatDate, formatDateTime, formatPrice } from "../lib";
 import {
   getAdminOverview,
@@ -122,7 +125,7 @@ export function AdminPage() {
               void loadList();
             }}
           >
-            Atualizar
+            <Icon name="refresh" size={15} /> Atualizar
           </button>
         </div>
       </header>
@@ -130,12 +133,14 @@ export function AdminPage() {
       {overviewError && !overview ? (
         <ErrorState message={overviewError} onRetry={() => void loadOverview()} />
       ) : !overview ? (
-        <Loading label="Carregando o panorama da plataforma…" />
+        <SkeletonCards cards={5} />
       ) : (
         <div className="kpi-grid admin-kpis">
           <article className="kpi-card kpi-card-main">
             <span className="kpi-label">Estabelecimentos</span>
-            <strong className="kpi-value">{overview.tenants.total}</strong>
+            <strong className="kpi-value">
+              <AnimatedNumber value={overview.tenants.total} format={(v) => String(Math.round(v))} />
+            </strong>
             <span className="kpi-hint">
               {overview.tenants.active} ativos · {overview.tenants.suspended}{" "}
               suspensos
@@ -150,12 +155,16 @@ export function AdminPage() {
           </article>
           <article className="kpi-card">
             <span className="kpi-label">Usuários</span>
-            <strong className="kpi-value">{overview.users.total}</strong>
+            <strong className="kpi-value">
+              <AnimatedNumber value={overview.users.total} format={(v) => String(Math.round(v))} />
+            </strong>
             <span className="kpi-hint">contas na plataforma</span>
           </article>
           <article className="kpi-card">
             <span className="kpi-label">Comandas hoje</span>
-            <strong className="kpi-value">{overview.orders.today}</strong>
+            <strong className="kpi-value">
+              <AnimatedNumber value={overview.orders.today} format={(v) => String(Math.round(v))} />
+            </strong>
             <span className="kpi-hint">
               {overview.orders.last30d} nos últimos 30 dias
             </span>
@@ -163,7 +172,10 @@ export function AdminPage() {
           <article className="kpi-card">
             <span className="kpi-label">Volume hoje</span>
             <strong className="kpi-value">
-              {formatPrice(overview.volumeCents.today)}
+              <AnimatedNumber
+                value={overview.volumeCents.today}
+                format={(v) => formatPrice(Math.round(v))}
+              />
             </strong>
             <span className="kpi-hint">
               {formatPrice(overview.volumeCents.last30d)} nos últimos 30 dias
@@ -220,9 +232,10 @@ export function AdminPage() {
         {listError ? (
           <ErrorState message={listError} onRetry={() => void loadList()} />
         ) : !result ? (
-          <Loading label="Carregando estabelecimentos…" />
+          <SkeletonList rows={5} label="Carregando estabelecimentos…" />
         ) : result.items.length === 0 ? (
           <EmptyState
+            icon="store"
             title="Nenhum estabelecimento"
             message="Nada encontrado com esses filtros. Limpe a busca ou troque status/plano."
           />
@@ -461,7 +474,7 @@ function TenantDetailModal({
       {error && !detail ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !detail ? (
-        <Loading label="Carregando o estabelecimento…" />
+        <SkeletonList rows={3} label="Carregando o estabelecimento…" />
       ) : (
         <div className="admin-detail">
           <div className="badge-row">

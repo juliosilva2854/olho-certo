@@ -4,7 +4,16 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { errorMessage } from "../api";
-import { Brand, EmptyState, ErrorState, Loading, QtyStepper } from "../components";
+import {
+  Brand,
+  EmptyState,
+  ErrorState,
+  Loading,
+  QtyStepper,
+  SuccessCheck,
+  TenantAvatar,
+} from "../components";
+import { Icon } from "../icons";
 import { formatPrice } from "../lib";
 import { callFromTable, getPublicMenu, submitPublicOrder } from "../resources";
 import type { PublicMenu } from "../types";
@@ -128,11 +137,11 @@ export function PublicMenuPage({ token }: { token: string }) {
 
   if (error) {
     return (
-      <main className="public-menu">
+      <main className="public-menu" data-accent={menu?.settings?.accentColor ?? "verde"}>
         <header className="public-hero">
           <Brand compact />
         </header>
-        <div className="public-body">
+      <div className="public-body">
           <ErrorState
             message={`Não deu para abrir o cardápio: ${error} Confira se escaneou o QR da mesa ou chame o garçom.`}
             onRetry={() => void load()}
@@ -144,17 +153,18 @@ export function PublicMenuPage({ token }: { token: string }) {
 
   if (!menu) {
     return (
-      <main className="public-menu">
+      <main className="public-menu" data-accent="verde">
         <header className="public-hero">
           <Brand compact />
         </header>
-        <div className="public-body">
+      <div className="public-body">
           <Loading label="Abrindo o cardápio da sua mesa…" />
         </div>
       </main>
     );
   }
 
+  const displayName = menu.settings?.displayName ?? menu.tenant.name;
   const visibleCategories = menu.categories
     .map((category) => ({
       category,
@@ -168,14 +178,23 @@ export function PublicMenuPage({ token }: { token: string }) {
   );
 
   return (
-    <main className="public-menu">
+    <main className="public-menu" data-accent={menu.settings?.accentColor ?? "verde"}>
       <header className="public-hero">
         <Brand compact />
-        <h1>{menu.tenant.name}</h1>
+        <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
+          <TenantAvatar name={displayName} size={56} />
+          <h1>{displayName}</h1>
+        </div>
         <p>
           Você está na <strong>{menu.table.label}</strong>. Monte seu pedido e
           envie — ele cai direto na comanda da mesa.
         </p>
+        {menu.settings?.qrMessage && (
+          <p className="public-qr-message">
+            <Icon name="sparkle" size={18} />
+            <span>{menu.settings.qrMessage}</span>
+          </p>
+        )}
         <div className="public-call-actions">
           <button
             type="button"
@@ -183,6 +202,7 @@ export function PublicMenuPage({ token }: { token: string }) {
             disabled={calling !== null || cooldown > 0}
             onClick={() => void handleCall("waiter")}
           >
+            <Icon name="bell" size={18} />
             {calling === "waiter"
               ? "Chamando…"
               : cooldown > 0
@@ -195,6 +215,7 @@ export function PublicMenuPage({ token }: { token: string }) {
             disabled={calling !== null || cooldown > 0}
             onClick={() => void handleCall("bill")}
           >
+            <Icon name="receipt" size={18} />
             {calling === "bill" ? "Pedindo…" : "Pedir a conta"}
           </button>
         </div>
@@ -205,10 +226,20 @@ export function PublicMenuPage({ token }: { token: string }) {
         )}
       </header>
 
+      {visibleCategories.length > 1 && (
+        <nav className="public-category-nav" aria-label="Categorias do cardápio">
+          {visibleCategories.map(({ category }) => (
+            <a key={category.id} href={`#categoria-${category.id}`}>
+              {category.name}
+            </a>
+          ))}
+        </nav>
+      )}
+
       <div className="public-body">
         {sentSummary && (
           <section className="card public-sent" role="status">
-            <p className="close-result-check" aria-hidden="true">✓</p>
+            <SuccessCheck size={80} />
             <h2>Pedido enviado!</h2>
             <p className="muted">
               {sentSummary}. A cozinha já recebeu — qualquer coisa, chame o
@@ -226,13 +257,18 @@ export function PublicMenuPage({ token }: { token: string }) {
 
         {visibleCategories.length === 0 && uncategorized.length === 0 ? (
           <EmptyState
+            icon="catalog"
             title="Cardápio em preparo"
             message="Ainda não há itens disponíveis por aqui. Chame o garçom para fazer seu pedido."
           />
         ) : (
           <>
             {visibleCategories.map(({ category, products }) => (
-              <section key={category.id} className="public-category">
+              <section
+                key={category.id}
+                id={`categoria-${category.id}`}
+                className="public-category"
+              >
                 <h2>{category.name}</h2>
                 <ul className="public-products">
                   {products.map((product) => (
@@ -305,6 +341,26 @@ export function PublicMenuPage({ token }: { token: string }) {
                 </li>
               ))}
             </ul>
+            {menu.settings &&
+              (menu.settings.showServiceFee || menu.settings.suggestedTipPercent > 0) && (
+                <div className="public-fee-note">
+                  {menu.settings.showServiceFee &&
+                    menu.settings.serviceFeePercent > 0 && (
+                      <span>
+                        Taxa de serviço de{" "}
+                        {String(menu.settings.serviceFeePercent).replace(".", ",")}%
+                        pode ser adicionada na conta.
+                      </span>
+                    )}
+                  {menu.settings.suggestedTipPercent > 0 && (
+                    <span>
+                      Gorjeta sugerida:{" "}
+                      {String(menu.settings.suggestedTipPercent).replace(".", ",")}%
+                      — obrigado pelo carinho!
+                    </span>
+                  )}
+                </div>
+              )}
             {sendError && (
               <div className="alert alert-error" role="alert">
                 {sendError}
@@ -329,6 +385,7 @@ export function PublicMenuPage({ token }: { token: string }) {
             onClick={() => void handleSend()}
           >
             {sending ? "Enviando…" : "Enviar pedido"}
+            {!sending && <Icon name="arrow-right" size={19} />}
           </button>
         </footer>
       )}

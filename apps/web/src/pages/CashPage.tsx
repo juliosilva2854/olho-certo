@@ -9,10 +9,12 @@ import {
   EmptyState,
   ErrorState,
   LiveIndicator,
-  Loading,
   Modal,
+  SkeletonList,
+  SuccessCheck,
   useToast,
 } from "../components";
+import { Icon } from "../icons";
 import { centsToInput, formatDateTime, formatPrice, parsePriceToCents } from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
 import {
@@ -85,6 +87,7 @@ export function CashPage() {
           </div>
         </header>
         <EmptyState
+          icon="lock"
           title="Caixa é para dono, gerente e caixa"
           message="Seu papel aqui não opera o caixa. Se precisar fechar uma conta ou fazer uma sangria, chame quem está no caixa — ou peça ao dono para ajustar seu papel em Equipe."
         />
@@ -194,12 +197,13 @@ export function CashPage() {
       {error && !current ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !current ? (
-        <Loading label="Carregando o caixa…" />
+        <SkeletonList rows={3} label="Carregando o caixa…" />
       ) : !session ? (
         <>
           {lastClose && (
             <section className="card">
-              <h2>Resumo do último fechamento</h2>
+              <SuccessCheck size={64} />
+              <h2 style={{ textAlign: "center" }}>Caixa fechado — resumo do turno</h2>
               <SummaryList summary={lastClose} />
               <button
                 type="button"
@@ -227,6 +231,7 @@ export function CashPage() {
                 />
               </label>
               <button type="submit" className="button button-primary" disabled={opening}>
+                <Icon name="cash" size={17} />
                 {opening ? "Abrindo…" : "Abrir caixa"}
               </button>
             </form>
@@ -336,7 +341,7 @@ export function CashPage() {
             {differencePreview !== null && (
               <p className={differencePreview === 0 ? "muted" : "cash-difference"}>
                 {differencePreview === 0
-                  ? "Contado bate com o esperado. ✓"
+                  ? "Contado bate com o esperado."
                   : differencePreview > 0
                     ? `Sobram ${formatPrice(differencePreview)} em relação ao esperado.`
                     : `Faltam ${formatPrice(-differencePreview)} em relação ao esperado.`}
@@ -435,7 +440,7 @@ function SummaryList({
           <dt>Diferença</dt>
           <dd>
             {difference === 0
-              ? "Bateu ✓"
+              ? "Bateu"
               : difference > 0
                 ? `Sobra ${formatPrice(difference)}`
                 : `Falta ${formatPrice(-difference)}`}

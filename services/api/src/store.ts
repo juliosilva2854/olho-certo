@@ -631,6 +631,72 @@ export interface AdminTenantPatch {
   trialEndsAt?: Date | null;
 }
 
+// ---- Customização do tenant e preferências do usuário (migration 0007) ----
+
+/** Paleta fechada de acento do tenant ('verde' = verde "certo"). */
+export type AccentColor =
+  | "verde" | "oliva" | "terracota" | "ambar"
+  | "azul" | "roxo" | "rosa" | "grafite";
+export const ACCENT_COLORS: AccentColor[] = [
+  "verde", "oliva", "terracota", "ambar", "azul", "roxo", "rosa", "grafite",
+];
+export type ThemePreference = "light" | "dark" | "auto";
+export const THEME_PREFERENCES: ThemePreference[] = ["light", "dark", "auto"];
+export type Density = "comfortable" | "compact";
+export const DENSITIES: Density[] = ["comfortable", "compact"];
+
+/**
+ * Configurações do estabelecimento (linha de tenant_settings).
+ * displayName/logoUrl/qrMessage/suggestedTipPercent null = não
+ * configurado (displayName cai p/ o nome do tenant na resposta).
+ * serviceFeePercent aceita decimal (ex.: 10.5), 0–30.
+ */
+export interface TenantSettings {
+  tenantId: string;
+  displayName: string | null;
+  logoUrl: string | null;
+  accentColor: AccentColor;
+  defaultTheme: ThemePreference;
+  density: Density;
+  serviceFeePercent: number;
+  qrMessage: string | null;
+  showServiceFee: boolean;
+  suggestedTipPercent: number | null;
+  updatedAt: Date;
+}
+/** Patch parcial: undefined não mexe; null limpa (onde aceito). */
+export type TenantSettingsPatch = Partial<
+  Omit<TenantSettings, "tenantId" | "updatedAt">
+>;
+
+/** Preferências do usuário (valem em qualquer tenant). */
+export interface UserPreferences {
+  userId: string;
+  theme: ThemePreference;
+  /** null = herda a densidade do estabelecimento. */
+  density: Density | null;
+  sidebarCollapsed: boolean;
+  updatedAt: Date;
+}
+export type UserPreferencesPatch = Partial<
+  Omit<UserPreferences, "userId" | "updatedAt">
+>;
+
+/** Defaults sem linha gravada (espelham os DEFAULT da migration 0007). */
+export const tenantSettingsDefaults = (
+  tenantId: string, tenantName: string,
+): Omit<TenantSettings, "updatedAt"> => ({
+  tenantId, displayName: tenantName, logoUrl: null,
+  accentColor: "verde", defaultTheme: "auto", density: "comfortable",
+  serviceFeePercent: 10, qrMessage: null, showServiceFee: true,
+  suggestedTipPercent: null,
+});
+export const userPreferencesDefaults = (
+  userId: string,
+): Omit<UserPreferences, "updatedAt"> => ({
+  userId, theme: "auto", density: null, sidebarCollapsed: false,
+});
+
 export const OPEN_ORDER_ON_TABLE_MSG =
   "Mesa já possui comanda aberta";
 export const ORDER_NOT_OPEN_MSG = "Comanda não está aberta";
@@ -994,4 +1060,17 @@ export interface Store {
   consumePasswordReset(
     resetId: string, newPasswordHash: string,
   ): Promise<boolean>;
+
+  // Customização/preferências (migration 0007). Linha opcional:
+  // get devolve null sem linha (a rota aplica os defaults); upsert
+  // parcial cria com defaults + patch ou mescla na linha existente
+  // (undefined não mexe, null limpa) e devolve a linha completa.
+  getTenantSettings(tenantId: string): Promise<TenantSettings | null>;
+  upsertTenantSettings(
+    tenantId: string, patch: TenantSettingsPatch,
+  ): Promise<TenantSettings>;
+  getUserPreferences(userId: string): Promise<UserPreferences | null>;
+  upsertUserPreferences(
+    userId: string, patch: UserPreferencesPatch,
+  ): Promise<UserPreferences>;
 }

@@ -20,10 +20,12 @@ import {
   verifyWebhookSignature, type FiscalConfigLike, type PrintWidth,
 } from "./integrations.js";
 import {
-  DASHBOARD_RANGES, FISCAL_DOCUMENT_TYPES, INTEGRATION_TYPES, ITEM_STATUSES,
+  ACCENT_COLORS, DASHBOARD_RANGES, DENSITIES, FISCAL_DOCUMENT_TYPES,
+  INTEGRATION_TYPES, ITEM_STATUSES,
   ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, PRINT_JOB_KINDS,
   PRINT_JOB_STATUSES, ROLES, STATIONS, TABLE_SHAPES,
-  TABLE_STATUSES, TENANT_PLANS, TENANT_STATUSES,
+  TABLE_STATUSES, TENANT_PLANS, TENANT_STATUSES, THEME_PREFERENCES,
+  tenantSettingsDefaults, userPreferencesDefaults,
   type AdminTenantPatch, type Area, type CashMovement, type CashSession,
   type Category, type DashboardRange, type MemberInvite,
   type DiningTable, type FiscalDocument, type FiscalDocumentType,
@@ -31,8 +33,10 @@ import {
   type OrderItem, type OrderType, type OrderView, type Payment,
   type PaymentIntent, type PaymentMethod, type PrintJob,
   type PrintJobKind, type PrintJobStatus, type Product, type Role,
-  type Station, type Store, type TableShape, type TableStatus,
-  type Tenant, type TenantIntegration, type User,
+  type AccentColor, type Density, type Station, type Store,
+  type TableShape, type TableStatus, type Tenant, type TenantIntegration,
+  type TenantSettings, type ThemePreference, type User,
+  type UserPreferences,
 } from "./store.js";
 
 export interface AppConfig {
@@ -363,6 +367,43 @@ const resetPasswordSchema = z.object({
   newPassword: passwordSchema,
 });
 
+// ---- Customização do tenant / preferências do usuário (0007) ----
+// PUT parcial e ESTRITO: campo desconhecido (ex.: tenantId) = 400.
+// null limpa displayName/logoUrl/qrMessage/suggestedTipPercent;
+// campo ausente não mexe. Contrato exato com o web — não desviar.
+const accentColorSchema = z.enum(
+  ACCENT_COLORS as [AccentColor, ...AccentColor[]]);
+const themeSchema = z.enum(
+  THEME_PREFERENCES as [ThemePreference, ...ThemePreference[]]);
+const densitySchema = z.enum(DENSITIES as [Density, ...Density[]]);
+const logoUrlSchema = z.string().trim().max(500)
+  .refine((v) => {
+    try {
+      const url = new URL(v);
+      return url.protocol === "http:" || url.protocol === "https:";
+    } catch { return false; }
+  }, "logoUrl deve ser uma URL http(s) válida")
+  .nullable().optional();
+const putTenantSettingsSchema = z.object({
+  displayName: z.string().trim().min(1).max(80).nullable().optional(),
+  logoUrl: logoUrlSchema,
+  accentColor: accentColorSchema.optional(),
+  defaultTheme: themeSchema.optional(),
+  density: densitySchema.optional(),
+  // Aceita decimal (ex.: 10.5); 0 desliga a taxa padrão.
+  serviceFeePercent: z.number().finite().min(0).max(30).optional(),
+  qrMessage: z.string().trim().max(280).nullable().optional(),
+  showServiceFee: z.boolean().optional(),
+  suggestedTipPercent: z.number().int().min(0).max(50)
+    .nullable().optional(),
+}).strict();
+const putUserPreferencesSchema = z.object({
+  theme: themeSchema.optional(),
+  // null limpa a preferência pessoal (herda a do estabelecimento).
+  density: densitySchema.nullable().optional(),
+  sidebarCollapsed: z.boolean().optional(),
+}).strict();
+
 const iso = (d: Date | null) => (d ? d.toISOString() : null);
 
 const publicOrderItem = (i: OrderItem) => ({
@@ -488,6 +529,23 @@ const publicInvite = (i: MemberInvite) => ({
   id: i.id, email: i.email, role: i.role,
   expiresAt: i.expiresAt.toISOString(),
   createdAt: i.createdAt.toISOString(), createdBy: i.createdBy,
+});
+/** Settings completas; displayName null/sem linha = nome do tenant. */
+const publicTenantSettings = (
+  s: Omit<TenantSettings, "updatedAt">, tenantName: string,
+) => ({
+  tenantId: s.tenantId, displayName: s.displayName ?? tenantName,
+  logoUrl: s.logoUrl, accentColor: s.accentColor,
+  defaultTheme: s.defaultTheme, density: s.density,
+  serviceFeePercent: s.serviceFeePercent, qrMessage: s.qrMessage,
+  showServiceFee: s.showServiceFee,
+  suggestedTipPercent: s.suggestedTipPercent,
+});
+const publicUserPreferences = (
+  p: Omit<UserPreferences, "updatedAt">,
+) => ({
+  theme: p.theme, density: p.density,
+  sidebarCollapsed: p.sidebarCollapsed,
 });
 const publicCategory = (c: Category) => ({
   id: c.id, name: c.name, sortOrder: c.sortOrder, active: c.active,
@@ -785,6 +843,26 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     };
   });
 
+  // Preferências do usuário (tema/densidade/sidebar): valem em
+  // qualquer tenant; sem linha gravada, devolve os defaults.
+  app.get("/me/preferences", async (req) => {
+    const user = await requireUser(req);
+    const preferences = await store.getUserPreferences(user.id);
+    return {
+      preferences: publicUserPreferences(
+        preferences ?? userPreferencesDefaults(user.id)),
+    };
+  });
+
+  app.put("/me/preferences", async (req) => {
+    const user = await requireUser(req);
+    const body = putUserPreferencesSchema.parse(req.body ?? {});
+    const preferences = await store.upsertUserPreferences(user.id, body);
+    await store.audit(null, user.id, "user.preferences_update",
+      { fields: Object.keys(body) });
+    return { preferences: publicUserPreferences(preferences) };
+  });
+
   app.get("/tenants", async (req) => {
     const user = await requireUser(req);
     const tenants = await store.listTenantsForUser(user.id);
@@ -874,6 +952,38 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       await store.audit(req.params.id, user.id, "member.remove",
         { memberUserId: req.params.userId });
       return reply.status(204).send();
+    },
+  );
+
+  // ---- Customização do estabelecimento (migration 0007) ----
+  // Leitura: qualquer membro. Escrita: owner/manager (403 p/ demais
+  // papéis). Não-membro: 404; tenant suspenso: 403 TENANT_SUSPENDED
+  // (requireMembership). Sem linha gravada: defaults, com
+  // displayName = nome do tenant.
+  app.get<{ Params: { tenantId: string } }>(
+    "/tenants/:tenantId/settings", async (req) => {
+      const { tenant } = await requireMembership(req, req.params.tenantId);
+      const settings = await store.getTenantSettings(tenant.id);
+      return {
+        settings: publicTenantSettings(
+          settings ?? tenantSettingsDefaults(tenant.id, tenant.name),
+          tenant.name),
+      };
+    },
+  );
+
+  app.put<{ Params: { tenantId: string } }>(
+    "/tenants/:tenantId/settings", async (req) => {
+      const { user, membership, tenant } =
+        await requireMembership(req, req.params.tenantId);
+      if (membership.role !== "owner" && membership.role !== "manager")
+        throw forbidden(
+          "Só owner ou manager altera as configurações do estabelecimento");
+      const body = putTenantSettingsSchema.parse(req.body ?? {});
+      const settings = await store.upsertTenantSettings(tenant.id, body);
+      await store.audit(tenant.id, user.id, "tenant.settings_update",
+        { fields: Object.keys(body) });
+      return { settings: publicTenantSettings(settings, tenant.name) };
     },
   );
 
@@ -1588,12 +1698,25 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   app.get<{ Params: { token: string } }>(
     "/public/menu/:token", async (req) => {
       const { tenant, table } = await resolveQrTable(req.params.token);
-      const [categories, products] = await Promise.all([
+      const [categories, products, storedSettings] = await Promise.all([
         store.listCategories(tenant.id),
         store.listProducts(tenant.id, { active: true }),
+        store.getTenantSettings(tenant.id),
       ]);
+      const settings = storedSettings ??
+        tenantSettingsDefaults(tenant.id, tenant.name);
       return {
         tenant: { name: tenant.name },
+        // Só o subconjunto público da customização (identidade +
+        // taxa/gorjeta/mensagem); nada além do subconjunto contratado.
+        settings: {
+          displayName: settings.displayName ?? tenant.name,
+          accentColor: settings.accentColor,
+          qrMessage: settings.qrMessage,
+          showServiceFee: settings.showServiceFee,
+          serviceFeePercent: settings.serviceFeePercent,
+          suggestedTipPercent: settings.suggestedTipPercent,
+        },
         table: { label: table.label },
         categories: categories.filter((c) => c.active)
           .map((c) => ({ id: c.id, name: c.name })),

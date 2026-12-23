@@ -5,6 +5,7 @@ import { AuthProvider } from "./auth";
 import { ToastProvider } from "./components";
 import { InvitePage, ResetPasswordPage } from "./pages/PublicAuthPages";
 import { PublicMenuPage } from "./pages/PublicMenuPage";
+import { AppearanceProvider } from "./theme";
 import "./styles.css";
 
 const root = document.getElementById("root");
@@ -34,13 +35,15 @@ createRoot(root).render(
         <PublicMenuPage token={decodeURIComponent(publicMenuMatch[1])} />
       ) : (
         <AuthProvider>
-          {inviteMatch?.[1] ? (
-            <InvitePage token={decodeURIComponent(inviteMatch[1])} />
-          ) : resetMatch?.[1] ? (
-            <ResetPasswordPage token={decodeURIComponent(resetMatch[1])} />
-          ) : (
-            <App />
-          )}
+          <AppearanceProvider>
+            {inviteMatch?.[1] ? (
+              <InvitePage token={decodeURIComponent(inviteMatch[1])} />
+            ) : resetMatch?.[1] ? (
+              <ResetPasswordPage token={decodeURIComponent(resetMatch[1])} />
+            ) : (
+              <App />
+            )}
+          </AppearanceProvider>
         </AuthProvider>
       )}
     </ToastProvider>

@@ -17,10 +17,11 @@ import {
   EmptyState,
   ErrorState,
   LiveIndicator,
-  Loading,
   ReadOnlyNotice,
+  SkeletonList,
   useToast,
 } from "../components";
+import { Icon, type IconName } from "../icons";
 import { formatDateTime, formatTime } from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
 import {
@@ -179,7 +180,7 @@ export function IntegrationsPage() {
       {error && !integrations ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !integrations ? (
-        <Loading label="Carregando as integrações…" />
+        <SkeletonList rows={4} label="Carregando as integrações…" />
       ) : (
         <div className="integrations-grid">
           <PixCard
@@ -240,9 +241,10 @@ export function IntegrationsPage() {
         {jobsError && !jobs ? (
           <ErrorState message={jobsError} onRetry={() => void loadJobs()} />
         ) : !jobs ? (
-          <Loading label="Carregando a fila…" />
+          <SkeletonList rows={3} label="Carregando a fila…" />
         ) : jobs.length === 0 ? (
           <EmptyState
+            icon="printer"
             title="Nenhum trabalho de impressão"
             message={
               jobFilter === "all"
@@ -333,6 +335,7 @@ export function IntegrationsPage() {
 
 function IntegrationCard({
   title,
+  icon,
   description,
   enabled,
   onToggleEnabled,
@@ -344,6 +347,7 @@ function IntegrationCard({
   children,
 }: {
   title: string;
+  icon: IconName;
   description: string;
   enabled: boolean;
   onToggleEnabled: (enabled: boolean) => void;
@@ -357,7 +361,12 @@ function IntegrationCard({
   return (
     <section className="card integration-card" aria-label={title}>
       <div className="card-head-row">
-        <h2>{title}</h2>
+        <h2 style={{ display: "flex", alignItems: "center", gap: 9 }}>
+          <span className="shortcut-icon" style={{ width: 40, height: 40, marginBottom: 0 }} aria-hidden="true">
+            <Icon name={icon} size={21} />
+          </span>
+          {title}
+        </h2>
         <span className="badge-row">
           <span className="badge badge-sandbox">Simulado</span>
           <span className={`badge ${enabled ? "badge-on" : "badge-off"}`}>
@@ -387,7 +396,7 @@ function IntegrationCard({
           <div className="modal-actions integration-actions">
             {savedAt && (
               <span className="muted small-note" role="status">
-                Salvo às {savedAt} ✓
+                Salvo às {savedAt}
               </span>
             )}
             <button type="submit" className="button button-primary" disabled={busy}>
@@ -489,6 +498,7 @@ function PixCard(props: CardProps) {
   return (
     <IntegrationCard
       title="Pix"
+      icon="pix"
       description="QR code e copia-e-cola no fechamento. No sandbox, a confirmação é simulada pelo botão na comanda — nenhum banco é acionado."
       enabled={enabled}
       onToggleEnabled={setEnabled}
@@ -571,6 +581,7 @@ function TefCard(props: CardProps) {
   return (
     <IntegrationCard
       title="TEF (cartão)"
+      icon="card"
       description="Cartão de crédito/débito no fechamento, com NSU e código de autorização. No sandbox a maquininha é simulada — TEF real exige contrato com adquirente."
       enabled={enabled}
       onToggleEnabled={setEnabled}
@@ -671,6 +682,7 @@ function FiscalCard(props: CardProps) {
   return (
     <IntegrationCard
       title="Fiscal"
+      icon="receipt"
       description="Emissão de NFC-e/SAT/MFE após fechar a comanda, com DANFE para ver e imprimir. No sandbox a autorização é simulada — emissão real exige certificado A1, CSC e SEFAZ."
       enabled={enabled}
       onToggleEnabled={setEnabled}
@@ -886,6 +898,7 @@ function PrinterCard(props: CardProps) {
   return (
     <IntegrationCard
       title="Impressoras"
+      icon="printer"
       description="Uma impressora térmica por praça. Sem agente local, os trabalhos ficam na fila abaixo (sandbox) — nada sai no papel ainda."
       enabled={enabled}
       onToggleEnabled={setEnabled}

@@ -7,7 +7,8 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError, errorMessage } from "../api";
 import { useAuth } from "../auth";
-import { Brand, EmptyState, ErrorState, Loading } from "../components";
+import { Brand, EmptyState, ErrorState, Loading, SuccessCheck } from "../components";
+import { Icon } from "../icons";
 import { formatDateTime } from "../lib";
 import { acceptInvite, getPublicInvite, resetPassword } from "../resources";
 import { ROLE_LABELS, type PublicInvite } from "../types";
@@ -28,7 +29,7 @@ function PublicShell({
         {children}
       </section>
       <a className="link-button" href="/">
-        Ir para o Olho Certo
+        <Icon name="arrow-right" size={16} /> Ir para o Olho Certo
       </a>
     </main>
   );
@@ -72,6 +73,7 @@ export function ResetPasswordPage({ token }: { token: string }) {
   if (done) {
     return (
       <PublicShell title="Senha redefinida">
+        <SuccessCheck size={76} />
         <div className="alert alert-success" role="status">
           Pronto! Sua senha nova já vale. Faça login para entrar.
         </div>
@@ -199,6 +201,7 @@ export function InvitePage({ token }: { token: string }) {
   if (accepted && invite) {
     return (
       <PublicShell title="Convite aceito">
+        <SuccessCheck size={76} />
         <div className="alert alert-success" role="status">
           Você agora faz parte de <strong>{invite.tenantName}</strong> como{" "}
           {ROLE_LABELS[invite.role].toLowerCase()}. Bom trabalho!

@@ -9,11 +9,12 @@ import {
   EmptyState,
   ErrorState,
   LiveIndicator,
-  Loading,
   Modal,
+  SkeletonList,
   useNow,
   useToast,
 } from "../components";
+import { Icon } from "../icons";
 import { elapsedSecondsSince, formatElapsed, formatPrice } from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
 import { createOrder, listAreas, listOpenOrders, listTables } from "../resources";
@@ -196,7 +197,7 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
       {error && !tables ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !areas || !tables || !orders ? (
-        <Loading label="Carregando mesas e comandas…" />
+        <SkeletonList rows={5} label="Carregando mesas e comandas…" />
       ) : (
         <>
           <div className="pdv-stats">
@@ -216,13 +217,14 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                 className="button button-secondary"
                 onClick={() => setCreatingType(type)}
               >
-                + Comanda {ORDER_TYPE_LABELS[type].toLowerCase()}
+                <Icon name="plus" size={17} /> Comanda {ORDER_TYPE_LABELS[type].toLowerCase()}
               </button>
             ))}
           </div>
 
           {tables.filter((t) => t.active).length === 0 ? (
             <EmptyState
+              icon="salon"
               title="Nenhuma mesa ativa"
               message="Monte o mapa no Salão para atender mesas aqui — balcão, retirada e delivery já funcionam pelos botões acima."
               action={

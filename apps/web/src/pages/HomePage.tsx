@@ -6,7 +6,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "../api";
 import { useAuth } from "../auth";
-import { ErrorState, LiveIndicator, Loading, useToast } from "../components";
+import {
+  AnimatedNumber,
+  ErrorState,
+  LiveIndicator,
+  SkeletonCards,
+  useToast,
+} from "../components";
+import { Icon, type IconName } from "../icons";
 import {
   formatChangePct,
   formatDate,
@@ -15,15 +22,25 @@ import {
   formatTime,
 } from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
-import { getDashboard } from "../resources";
+import {
+  getCurrentCash,
+  getDashboard,
+  listAreas,
+  listCategories,
+  listProducts,
+  listTables,
+} from "../resources";
+import { useAppearance } from "../theme";
 import {
   PAYMENT_METHOD_LABELS,
   ROLE_LABELS,
   STATION_LABELS,
   TENANT_PLAN_LABELS,
   canViewDashboard,
+  canWrite,
   type DashboardData,
   type DashboardRange,
+  type Role,
 } from "../types";
 import type { Page } from "../App";
 
@@ -35,7 +52,9 @@ const RANGES: { value: DashboardRange; label: string }[] = [
 
 export function HomePage({ onNavigate }: { onNavigate: (page: Page) => void }) {
   const { user, activeTenant } = useAuth();
+  const { settings } = useAppearance();
   if (!activeTenant) return null;
+  const displayName = settings?.displayName ?? activeTenant.name;
 
   const firstName = user?.name.split(/\s+/)[0] ?? "";
   const header = (
@@ -43,7 +62,7 @@ export function HomePage({ onNavigate }: { onNavigate: (page: Page) => void }) {
       <div>
         <h1>Olá, {firstName}</h1>
         <p className="page-subtitle">
-          {activeTenant.name} · você é {ROLE_LABELS[activeTenant.role].toLowerCase()}{" "}
+          {displayName} · você é {ROLE_LABELS[activeTenant.role].toLowerCase()}{" "}
           aqui
           {activeTenant.plan && (
             <>
@@ -65,6 +84,7 @@ export function HomePage({ onNavigate }: { onNavigate: (page: Page) => void }) {
     return (
       <div className="page">
         {header}
+        <Onboarding tenantId={activeTenant.id} role={activeTenant.role} onNavigate={onNavigate} />
         <SimpleHome
           role={activeTenant.role as "waiter" | "kitchen"}
           onNavigate={onNavigate}
@@ -76,6 +96,7 @@ export function HomePage({ onNavigate }: { onNavigate: (page: Page) => void }) {
   return (
     <div className="page">
       {header}
+      <Onboarding tenantId={activeTenant.id} role={activeTenant.role} onNavigate={onNavigate} />
       <Dashboard
         tenantId={activeTenant.id}
         role={activeTenant.role as "owner" | "manager" | "cashier"}
@@ -93,18 +114,18 @@ function SimpleHome({
   role: "waiter" | "kitchen";
   onNavigate: (page: Page) => void;
 }) {
-  const shortcuts: { page: Page; title: string; hint: string }[] =
+  const shortcuts: { page: Page; title: string; hint: string; icon: IconName }[] =
     role === "kitchen"
       ? [
-          { page: "kds", title: "KDS", hint: "Pedidos da cozinha e do bar, por status" },
-          { page: "catalog", title: "Catálogo", hint: "Cardápio e praças (modo leitura)" },
-          { page: "salon", title: "Salão", hint: "Mapa e status das mesas" },
+          { page: "kds", title: "KDS", hint: "Pedidos da cozinha e do bar, por status", icon: "kds" },
+          { page: "catalog", title: "Catálogo", hint: "Cardápio e praças (modo leitura)", icon: "catalog" },
+          { page: "salon", title: "Salão", hint: "Mapa e status das mesas", icon: "salon" },
         ]
       : [
-          { page: "pdv", title: "PDV", hint: "Mesas, comandas e lançamento de pedidos" },
-          { page: "salon", title: "Salão", hint: "Mapa e status das mesas" },
-          { page: "kds", title: "KDS", hint: "Acompanhe o que está saindo da cozinha" },
-          { page: "catalog", title: "Catálogo", hint: "Cardápio e preços (modo leitura)" },
+          { page: "pdv", title: "PDV", hint: "Mesas, comandas e lançamento de pedidos", icon: "pdv" },
+          { page: "salon", title: "Salão", hint: "Mapa e status das mesas", icon: "salon" },
+          { page: "kds", title: "KDS", hint: "Acompanhe o que está saindo da cozinha", icon: "kds" },
+          { page: "catalog", title: "Catálogo", hint: "Cardápio e preços (modo leitura)", icon: "catalog" },
         ];
   return (
     <>
@@ -120,6 +141,9 @@ function SimpleHome({
             className="summary-card shortcut-card"
             onClick={() => onNavigate(item.page)}
           >
+            <span className="shortcut-icon" aria-hidden="true">
+              <Icon name={item.icon} size={24} />
+            </span>
             <span className="shortcut-title">{item.title}</span>
             <span className="summary-label">{item.hint}</span>
           </button>
@@ -204,6 +228,7 @@ function Dashboard({
             onClick={() => void load()}
             disabled={refreshing}
           >
+            <Icon name="refresh" size={15} />
             {refreshing ? "Atualizando…" : "Atualizar"}
           </button>
         </div>
@@ -217,7 +242,7 @@ function Dashboard({
       {error && !data ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !data ? (
-        <Loading label="Carregando o movimento do estabelecimento…" />
+        <SkeletonCards cards={6} />
       ) : (
         <>
           {error && (
@@ -269,8 +294,12 @@ function DashboardBody({
 
       <div className="kpi-grid">
         <article className="kpi-card kpi-card-main">
-          <span className="kpi-label">Vendas {rangeLabel}</span>
-          <strong className="kpi-value">{formatPrice(sales.totalCents)}</strong>
+          <span className="kpi-label">
+            <Icon name="sparkle" size={16} /> Vendas {rangeLabel}
+          </span>
+          <strong className="kpi-value">
+            <AnimatedNumber value={sales.totalCents} format={(v) => formatPrice(Math.round(v))} />
+          </strong>
           <span className="kpi-hint">
             {sales.changePct === null ? (
               <>sem base no período anterior ({formatPrice(sales.previousTotalCents)})</>
@@ -285,7 +314,11 @@ function DashboardBody({
                         : "kpi-delta"
                   }
                 >
-                  {sales.changePct > 0 ? "▲" : sales.changePct < 0 ? "▼" : "="}{" "}
+                  {sales.changePct > 0 ? (
+                    <Icon name="arrow-up" size={13} />
+                  ) : sales.changePct < 0 ? (
+                    <Icon name="arrow-down" size={13} />
+                  ) : null}{" "}
                   {formatChangePct(sales.changePct)}
                 </span>{" "}
                 vs. período anterior ({formatPrice(sales.previousTotalCents)})
@@ -295,14 +328,22 @@ function DashboardBody({
         </article>
 
         <article className="kpi-card">
-          <span className="kpi-label">Comandas fechadas</span>
-          <strong className="kpi-value">{sales.ordersClosed}</strong>
+          <span className="kpi-label">
+            <Icon name="receipt" size={16} /> Comandas fechadas
+          </span>
+          <strong className="kpi-value">
+            <AnimatedNumber value={sales.ordersClosed} format={(v) => String(Math.round(v))} />
+          </strong>
           <span className="kpi-hint">período anterior: {sales.previousOrdersClosed}</span>
         </article>
 
         <article className="kpi-card">
-          <span className="kpi-label">Ticket médio</span>
-          <strong className="kpi-value">{formatPrice(sales.avgTicketCents)}</strong>
+          <span className="kpi-label">
+            <Icon name="card" size={16} /> Ticket médio
+          </span>
+          <strong className="kpi-value">
+            <AnimatedNumber value={sales.avgTicketCents} format={(v) => formatPrice(Math.round(v))} />
+          </strong>
           <span className="kpi-hint">por comanda fechada</span>
         </article>
 
@@ -311,8 +352,12 @@ function DashboardBody({
           className="kpi-card kpi-card-button"
           onClick={() => onNavigate("pdv")}
         >
-          <span className="kpi-label">Comandas abertas agora</span>
-          <strong className="kpi-value">{data.openOrders.count}</strong>
+          <span className="kpi-label">
+            <Icon name="pdv" size={16} /> Comandas abertas agora
+          </span>
+          <strong className="kpi-value">
+            <AnimatedNumber value={data.openOrders.count} format={(v) => String(Math.round(v))} />
+          </strong>
           <span className="kpi-hint">
             {formatPrice(data.openOrders.totalCents)} em aberto · abrir o PDV
           </span>
@@ -323,9 +368,11 @@ function DashboardBody({
           className="kpi-card kpi-card-button"
           onClick={() => onNavigate("salon")}
         >
-          <span className="kpi-label">Mesas ocupadas</span>
+          <span className="kpi-label">
+            <Icon name="salon" size={16} /> Mesas ocupadas
+          </span>
           <strong className="kpi-value">
-            {data.tables.occupied}
+            <AnimatedNumber value={data.tables.occupied} format={(v) => String(Math.round(v))} />
             <span className="kpi-value-total">/{data.tables.total}</span>
           </strong>
           <span className="kpi-hint">
@@ -340,7 +387,9 @@ function DashboardBody({
           className="kpi-card kpi-card-button"
           onClick={() => onNavigate("cash")}
         >
-          <span className="kpi-label">Caixa</span>
+          <span className="kpi-label">
+            <Icon name="cash" size={16} /> Caixa
+          </span>
           <strong className="kpi-value kpi-value-text">
             {data.cash.open ? "Aberto" : "Fechado"}
           </strong>
@@ -577,6 +626,7 @@ function SalesChart({ data }: { data: DashboardData }) {
                   className={`chart-bar${point.totalCents === 0 ? " chart-bar-zero" : ""}`}
                   style={{
                     height: `${Math.max(heightPct, point.totalCents > 0 ? 3 : 0)}%`,
+                    animationDelay: `${Math.min(index * 35, 700)}ms`,
                   }}
                 />
               </div>
@@ -594,5 +644,164 @@ function SalesChart({ data }: { data: DashboardData }) {
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * Onboarding acolhedor (fase 6): tenant ainda sem catálogo/mesas vê um
+ * checklist guiado no Início. Só dono/gerente (quem cadastra); some
+ * quando a montagem termina ou ao dispensar (localStorage por tenant).
+ * Abrir o caixa é o passo final, mas caixa fechado sozinho (rotina do
+ * dia a dia) não traz o checklist de volta.
+ */
+function Onboarding({
+  tenantId,
+  role,
+  onNavigate,
+}: {
+  tenantId: string;
+  role: Role;
+  onNavigate: (page: Page) => void;
+}) {
+  const dismissKey = `olho-certo.onboarding.dismissed.${tenantId}`;
+  const [dismissed, setDismissed] = useState(
+    () => localStorage.getItem(dismissKey) === "1",
+  );
+  const [steps, setSteps] = useState<boolean[] | null>(null);
+
+  useEffect(() => {
+    if (!canWrite(role) || dismissed) return;
+    let cancelled = false;
+    Promise.all([
+      listCategories(tenantId),
+      listProducts(tenantId),
+      listAreas(tenantId),
+      listTables(tenantId),
+      getCurrentCash(tenantId).catch(() => null),
+    ])
+      .then(([categories, products, areas, tables, cash]) => {
+        if (cancelled) return;
+        setSteps([
+          categories.length > 0,
+          products.length > 0,
+          areas.length > 0,
+          tables.length > 0,
+          cash?.session != null,
+        ]);
+      })
+      .catch(() => {
+        // Sem os dados, o Início segue normal (sem checklist quebrado).
+        if (!cancelled) setSteps(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [tenantId, role, dismissed]);
+
+  if (!canWrite(role) || dismissed || !steps) return null;
+  const setupDone = steps.slice(0, 4).every(Boolean);
+  if (setupDone) return null;
+
+  const definitions: {
+    title: string;
+    hint: string;
+    page: Page;
+    cta: string;
+  }[] = [
+    {
+      title: "Criar uma categoria",
+      hint: "Lanches, Bebidas, Sobremesas… o cardápio começa aqui.",
+      page: "catalog",
+      cta: "Ir ao Catálogo",
+    },
+    {
+      title: "Cadastrar um produto",
+      hint: "Nome, preço e praça de preparo (cozinha, bar…).",
+      page: "catalog",
+      cta: "Ir ao Catálogo",
+    },
+    {
+      title: "Criar uma área",
+      hint: "Salão principal, Varanda, Balcão — os setores da casa.",
+      page: "salon",
+      cta: "Ir ao Salão",
+    },
+    {
+      title: "Adicionar as mesas",
+      hint: "Monte o mapa arrastando cada mesa para o lugar dela.",
+      page: "salon",
+      cta: "Ir ao Salão",
+    },
+    {
+      title: "Abrir o caixa",
+      hint: "Informe o fundo inicial e comece a vender.",
+      page: "cash",
+      cta: "Ir ao Caixa",
+    },
+  ];
+  const doneCount = steps.filter(Boolean).length;
+  const nextIndex = steps.findIndex((done) => !done);
+
+  function dismiss() {
+    localStorage.setItem(dismissKey, "1");
+    setDismissed(true);
+  }
+
+  return (
+    <section className="onboarding" aria-label="Primeiros passos">
+      <div className="onboarding-head">
+        <div>
+          <h2>
+            <Icon name="sparkle" size={22} /> Vamos deixar a casa pronta?
+          </h2>
+          <p className="muted">
+            {doneCount} de {definitions.length} passos — em poucos minutos o
+            salão está vendendo.
+          </p>
+        </div>
+        <button type="button" className="button button-ghost button-small" onClick={dismiss}>
+          Dispensar
+        </button>
+      </div>
+      <div
+        className="onboarding-progress"
+        role="progressbar"
+        aria-valuemin={0}
+        aria-valuemax={definitions.length}
+        aria-valuenow={doneCount}
+        aria-label="Progresso da montagem"
+      >
+        <span style={{ width: `${(doneCount / definitions.length) * 100}%` }} />
+      </div>
+      <ol className="onboarding-steps">
+        {definitions.map((step, index) => {
+          const done = steps[index];
+          const isNext = index === nextIndex;
+          return (
+            <li
+              key={step.title}
+              className={`onboarding-step${done ? " onboarding-step-done" : ""}${isNext ? " onboarding-step-next" : ""}`}
+            >
+              <span className="onboarding-step-head">
+                <span className="onboarding-step-mark" aria-hidden="true">
+                  {done ? <Icon name="check" size={15} /> : index + 1}
+                </span>
+                {step.title}
+              </span>
+              <p>{done ? "Pronto!" : step.hint}</p>
+              {!done && (
+                <button
+                  type="button"
+                  className={`button button-small ${isNext ? "button-primary" : "button-secondary"}`}
+                  onClick={() => onNavigate(step.page)}
+                >
+                  {step.cta} <Icon name="arrow-right" size={15} />
+                </button>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+    </section>
   );
 }

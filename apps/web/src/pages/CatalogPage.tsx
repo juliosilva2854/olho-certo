@@ -5,11 +5,12 @@ import {
   ConfirmDialog,
   EmptyState,
   ErrorState,
-  Loading,
   Modal,
+  SkeletonList,
   ReadOnlyNotice,
   useToast,
 } from "../components";
+import { Icon } from "../icons";
 import { centsToInput, formatPrice, parsePriceToCents } from "../lib";
 import {
   createCategory,
@@ -137,7 +138,7 @@ export function CatalogPage() {
                 className="button button-primary"
                 onClick={() => setCategoryForm("new")}
               >
-                Nova categoria
+                <Icon name="plus" size={17} /> Nova categoria
               </button>
             ) : (
               <button
@@ -151,7 +152,7 @@ export function CatalogPage() {
                     : undefined
                 }
               >
-                Novo produto
+                <Icon name="plus" size={17} /> Novo produto
               </button>
             )}
           </div>
@@ -184,10 +185,11 @@ export function CatalogPage() {
       {error ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !categories || !products ? (
-        <Loading label="Carregando o catálogo…" />
+        <SkeletonList rows={5} label="Carregando o catálogo…" />
       ) : tab === "categories" ? (
         categories.length === 0 ? (
           <EmptyState
+            icon="catalog"
             title="Nenhuma categoria ainda"
             message="Categorias organizam o cardápio: Lanches, Bebidas, Sobremesas…"
             action={
@@ -221,13 +223,13 @@ export function CatalogPage() {
                 {writable && (
                   <div className="item-actions">
                     <button type="button" className="button button-small button-ghost" onClick={() => setCategoryForm(category)}>
-                      Editar
+                      <Icon name="edit" size={15} /> Editar
                     </button>
                     <button type="button" className="button button-small button-ghost" onClick={() => void toggleCategory(category)}>
                       {category.active ? "Desativar" : "Ativar"}
                     </button>
                     <button type="button" className="button button-small button-ghost button-text-danger" onClick={() => setDeletingCategory(category)}>
-                      Excluir
+                      <Icon name="trash" size={15} /> Excluir
                     </button>
                   </div>
                 )}
@@ -273,6 +275,7 @@ export function CatalogPage() {
 
           {products.length === 0 ? (
             <EmptyState
+              icon="catalog"
               title="Nenhum produto ainda"
               message={
                 categories.length === 0
@@ -295,6 +298,7 @@ export function CatalogPage() {
             />
           ) : visibleProducts.length === 0 ? (
             <EmptyState
+              icon="search"
               title="Nada por aqui"
               message="Nenhum produto bate com a busca e os filtros escolhidos."
             />
@@ -317,13 +321,13 @@ export function CatalogPage() {
                   {writable && (
                     <div className="item-actions">
                       <button type="button" className="button button-small button-ghost" onClick={() => setProductForm(product)}>
-                        Editar
+                        <Icon name="edit" size={15} /> Editar
                       </button>
                       <button type="button" className="button button-small button-ghost" onClick={() => void toggleProduct(product)}>
                         {product.active ? "Desativar" : "Ativar"}
                       </button>
                       <button type="button" className="button button-small button-ghost button-text-danger" onClick={() => setDeletingProduct(product)}>
-                        Excluir
+                        <Icon name="trash" size={15} /> Excluir
                       </button>
                     </div>
                   )}

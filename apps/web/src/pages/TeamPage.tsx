@@ -5,9 +5,10 @@ import {
   ConfirmDialog,
   EmptyState,
   ErrorState,
-  Loading,
+  SkeletonList,
   useToast,
 } from "../components";
+import { Icon } from "../icons";
 import { copyText, formatDateTime, initials } from "../lib";
 import {
   addMember,
@@ -192,6 +193,7 @@ export function TeamPage() {
               </select>
             </label>
             <button type="submit" className="button button-primary" disabled={adding}>
+              <Icon name="plus" size={16} />
               {adding ? "Adicionando…" : "Adicionar"}
             </button>
           </form>
@@ -236,6 +238,7 @@ export function TeamPage() {
               </select>
             </label>
             <button type="submit" className="button button-primary" disabled={inviting}>
+              <Icon name="qr" size={16} />
               {inviting ? "Gerando…" : "Gerar link"}
             </button>
           </form>
@@ -259,7 +262,7 @@ export function TeamPage() {
                 className="button button-secondary"
                 onClick={() => void handleCopyInviteLink()}
               >
-                Copiar link
+                <Icon name="copy" size={16} /> Copiar link
               </button>
             </div>
           )}
@@ -268,7 +271,7 @@ export function TeamPage() {
           {invitesError ? (
             <ErrorState message={invitesError} onRetry={() => void loadInvites()} />
           ) : !invites ? (
-            <Loading label="Carregando convites…" />
+            <SkeletonList rows={2} label="Carregando convites…" />
           ) : invites.length === 0 ? (
             <p className="muted">Nenhum convite pendente.</p>
           ) : (
@@ -295,7 +298,7 @@ export function TeamPage() {
                         className="button button-small button-ghost button-text-danger"
                         onClick={() => setRevoking(invite)}
                       >
-                        Revogar
+                        <Icon name="trash" size={15} /> Revogar
                       </button>
                     </div>
                   </li>
@@ -309,9 +312,9 @@ export function TeamPage() {
       {error ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !members ? (
-        <Loading label="Carregando a equipe…" />
+        <SkeletonList rows={4} label="Carregando a equipe…" />
       ) : members.length === 0 ? (
-        <EmptyState title="Equipe vazia" message="Ninguém tem acesso a este estabelecimento ainda." />
+        <EmptyState icon="team" title="Equipe vazia" message="Ninguém tem acesso a este estabelecimento ainda." />
       ) : (
         <ul className="item-list">
           {members.map((member) => {
@@ -358,7 +361,7 @@ export function TeamPage() {
                       className="button button-small button-ghost button-text-danger"
                       onClick={() => setRemoving(member)}
                     >
-                      Remover
+                      <Icon name="trash" size={15} /> Remover
                     </button>
                   </div>
                 )}

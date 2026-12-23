@@ -6,6 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "../api";
 import { ErrorState, Loading, Modal, useToast } from "../components";
+import { Icon } from "../icons";
 import { getTableQrToken, rotateTableQrToken } from "../resources";
 import type { DiningTable, TableQrToken } from "../types";
 
@@ -53,7 +54,7 @@ export function TableQrModal({
         mod.default.toDataURL(fullUrl, {
           width: 480,
           margin: 2,
-          color: { dark: "#101418", light: "#ffffff" },
+          color: { dark: "#2e2a24", light: "#ffffff" },
         }),
       )
       .then((dataUrl) => {
@@ -124,7 +125,7 @@ export function TableQrModal({
               </label>
               <div className="order-actions-row">
                 <button type="button" className="button button-secondary" onClick={() => void handleCopy()}>
-                  Copiar link
+                  <Icon name="copy" size={16} /> Copiar link
                 </button>
                 <a className="button button-ghost" href={fullUrl} target="_blank" rel="noreferrer">
                   Abrir cardápio

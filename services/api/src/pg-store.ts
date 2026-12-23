@@ -21,7 +21,9 @@ import type {
   PaymentIntent, PaymentIntentInput, PaymentMethod, PrintJob,
   PrintJobInput, PrintJobStatus, Product, ProductFilters, ProductInput,
   ProductPatch, RefreshTokenRecord, Role, Station, Store, TableFilters,
-  TableInput, TablePatch, TableStatus, Tenant, TenantIntegration, User,
+  TableInput, TablePatch, TableStatus, Tenant, TenantIntegration,
+  TenantSettings, TenantSettingsPatch, User, UserPreferences,
+  UserPreferencesPatch,
 } from "./store.js";
 
 type Row = Record<string, any>;
@@ -149,6 +151,20 @@ const toCashSession = (r: Row): CashSession => ({
   openingFloatCents: r.opening_float_cents, countedCents: r.counted_cents,
   openedBy: r.opened_by, closedBy: r.closed_by, openedAt: r.opened_at,
   closedAt: r.closed_at, createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toTenantSettings = (r: Row): TenantSettings => ({
+  tenantId: r.tenant_id, displayName: r.display_name,
+  logoUrl: r.logo_url, accentColor: r.accent_color,
+  defaultTheme: r.default_theme, density: r.density,
+  // numeric volta como string do pg; contrato é número (ex.: 10.5).
+  serviceFeePercent: Number(r.service_fee_percent),
+  qrMessage: r.qr_message, showServiceFee: r.show_service_fee,
+  suggestedTipPercent: r.suggested_tip_percent,
+  updatedAt: r.updated_at,
+});
+const toUserPreferences = (r: Row): UserPreferences => ({
+  userId: r.user_id, theme: r.theme, density: r.density,
+  sidebarCollapsed: r.sidebar_collapsed, updatedAt: r.updated_at,
 });
 const toCashMovement = (r: Row): CashMovement => ({
   id: r.id, tenantId: r.tenant_id, sessionId: r.session_id, kind: r.kind,
@@ -1931,6 +1947,98 @@ export class PgStore implements Store {
          WHERE user_id = $1 AND revoked_at IS NULL`, [reset.userId]);
       return true;
     });
+  }
+
+  // ---- Customização do tenant / preferências do usuário (0007) ----
+  // Upsert parcial atômico: cada campo vai com uma flag "veio no
+  // patch" p/ distinguir ausente (não mexe) de null (limpa). Sem
+  // linha, INSERT usa os defaults da migration p/ o que não veio.
+
+  async getTenantSettings(tenantId: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM tenant_settings WHERE tenant_id = $1", [tenantId]);
+    return rows[0] ? toTenantSettings(rows[0]) : null;
+  }
+
+  async upsertTenantSettings(tenantId: string, patch: TenantSettingsPatch) {
+    const has = (v: unknown) => v !== undefined;
+    const { rows } = await this.pool.query(
+      `INSERT INTO tenant_settings (
+         tenant_id, display_name, logo_url, accent_color, default_theme,
+         density, service_fee_percent, qr_message, show_service_fee,
+         suggested_tip_percent)
+       VALUES ($1,
+         CASE WHEN $2 THEN $3 ELSE NULL END,
+         CASE WHEN $4 THEN $5 ELSE NULL END,
+         CASE WHEN $6 THEN $7 ELSE 'verde' END,
+         CASE WHEN $8 THEN $9 ELSE 'auto' END,
+         CASE WHEN $10 THEN $11 ELSE 'comfortable' END,
+         CASE WHEN $12 THEN $13 ELSE 10 END,
+         CASE WHEN $14 THEN $15 ELSE NULL END,
+         CASE WHEN $16 THEN $17 ELSE true END,
+         CASE WHEN $18 THEN $19 ELSE NULL END)
+       ON CONFLICT (tenant_id) DO UPDATE SET
+         display_name = CASE WHEN $2 THEN $3
+           ELSE tenant_settings.display_name END,
+         logo_url = CASE WHEN $4 THEN $5
+           ELSE tenant_settings.logo_url END,
+         accent_color = CASE WHEN $6 THEN $7
+           ELSE tenant_settings.accent_color END,
+         default_theme = CASE WHEN $8 THEN $9
+           ELSE tenant_settings.default_theme END,
+         density = CASE WHEN $10 THEN $11
+           ELSE tenant_settings.density END,
+         service_fee_percent = CASE WHEN $12 THEN $13
+           ELSE tenant_settings.service_fee_percent END,
+         qr_message = CASE WHEN $14 THEN $15
+           ELSE tenant_settings.qr_message END,
+         show_service_fee = CASE WHEN $16 THEN $17
+           ELSE tenant_settings.show_service_fee END,
+         suggested_tip_percent = CASE WHEN $18 THEN $19
+           ELSE tenant_settings.suggested_tip_percent END,
+         updated_at = now()
+       RETURNING *`,
+      [tenantId,
+       has(patch.displayName), patch.displayName ?? null,
+       has(patch.logoUrl), patch.logoUrl ?? null,
+       has(patch.accentColor), patch.accentColor ?? null,
+       has(patch.defaultTheme), patch.defaultTheme ?? null,
+       has(patch.density), patch.density ?? null,
+       has(patch.serviceFeePercent), patch.serviceFeePercent ?? null,
+       has(patch.qrMessage), patch.qrMessage ?? null,
+       has(patch.showServiceFee), patch.showServiceFee ?? null,
+       has(patch.suggestedTipPercent), patch.suggestedTipPercent ?? null]);
+    return toTenantSettings(rows[0]);
+  }
+
+  async getUserPreferences(userId: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM user_preferences WHERE user_id = $1", [userId]);
+    return rows[0] ? toUserPreferences(rows[0]) : null;
+  }
+
+  async upsertUserPreferences(userId: string, patch: UserPreferencesPatch) {
+    const has = (v: unknown) => v !== undefined;
+    const { rows } = await this.pool.query(
+      `INSERT INTO user_preferences (
+         user_id, theme, density, sidebar_collapsed)
+       VALUES ($1,
+         CASE WHEN $2 THEN $3 ELSE 'auto' END,
+         CASE WHEN $4 THEN $5 ELSE NULL END,
+         CASE WHEN $6 THEN $7 ELSE false END)
+       ON CONFLICT (user_id) DO UPDATE SET
+         theme = CASE WHEN $2 THEN $3 ELSE user_preferences.theme END,
+         density = CASE WHEN $4 THEN $5
+           ELSE user_preferences.density END,
+         sidebar_collapsed = CASE WHEN $6 THEN $7
+           ELSE user_preferences.sidebar_collapsed END,
+         updated_at = now()
+       RETURNING *`,
+      [userId,
+       has(patch.theme), patch.theme ?? null,
+       has(patch.density), patch.density ?? null,
+       has(patch.sidebarCollapsed), patch.sidebarCollapsed ?? null]);
+    return toUserPreferences(rows[0]);
   }
 
   async audit(
