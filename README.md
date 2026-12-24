@@ -175,7 +175,9 @@ git, Node.js (≥ 20; o projeto usa Node 24), npm e Docker — avisando o
 que instalar, com link, se faltar algo —, pergunta se quer atualizar
 (`git pull --ff-only`, sem merge surpresa), cria o `services/api/.env`
 na primeira vez pedindo o e-mail do admin da plataforma
-(`PLATFORM_ADMIN_EMAILS`) e gera um `JWT_SECRET` forte e único daquela
+(`PLATFORM_ADMIN_EMAILS`; a promoção a admin exige entrar com esse
+e-mail pelo **login Google verificado** — ver docs/login-google.md)
+e gera um `JWT_SECRET` forte e único daquela
 máquina (o do `.env.example` é conhecido — nunca use ele de verdade),
 roda `npm ci` onde faltar dependência (exatamente o `package-lock`,
 sobe o banco (`docker compose up -d db`) e espera ele ficar pronto,
@@ -255,7 +257,7 @@ o celular abrir pelo IP e os QRs funcionarem. Isso tem consequências:
 - **Gestão (entre as fases 4 e 5)** ✅: dashboard interativo do
   estabelecimento (KPIs com variação, vendas por hora/dia, top produtos,
   formas de pagamento, KDS, caixa; ao vivo via SSE), admin da plataforma
-  (`platform_role`, bootstrap por `PLATFORM_ADMIN_EMAILS`, planos
+  (`platform_role`, bootstrap por `PLATFORM_ADMIN_EMAILS` via login Google verificado, planos
   trial/básico/pro, suspender/reativar tenant), convite de membro por link
   e recuperação de senha com adaptador de e-mail simulado
   (ver `docs/admin-e-dashboard.md`).
@@ -272,8 +274,17 @@ o celular abrir pelo IP e os QRs funcionarem. Isso tem consequências:
   impersonação somente-leitura cercada (migration 0010; ver
   `docs/plataforma-vendedor.md`). Gateway real, e-mail de cobrança e
   NFS-e da assinatura são os próximos passos comerciais.
+- **Login com Google** ✅: OAuth 2.0 (authorization code + PKCE)
+  no web e no painel master, com vínculo por `sub`/e-mail
+  verificado, convite aceito pelo Google, cadastro com nome da
+  loja no `complete`, TOTP depois do Google igual ao login por
+  senha e promoção a admin da plataforma **só** com e-mail Google
+  verificado (senha não promove mais). Desligado sem as envs
+  `GOOGLE_*`; configuração parcial nem sobe (migration 0014; ver
+  `docs/login-google.md` — inclui o passo a passo no Google Cloud
+  e por que IP privado da rede local não serve de redirect).
 - **Login rápido por PIN (terminal da equipe)** ✅: dono/gerente
-  define PIN de 4–6 dígitos por pessoa na tela Equipe (hash scrypt,
+  define PIN de 8 dígitos por pessoa na tela Equipe (hash scrypt,
   único por estabelecimento); no terminal compartilhado, aba "PIN da
   equipe" com o estabelecimento lembrado no aparelho e teclado
   numérico grande — entra direto com o papel da pessoa. Sessão curta
@@ -281,7 +292,9 @@ o celular abrir pelo IP e os QRs funcionarem. Isso tem consequências:
   automático por inatividade configurável (padrão 5 min), trava após
   tentativas erradas e auditoria. PIN **não** abre financeiro,
   configurações, equipe, integrações nem o painel master
-  (migration 0012; ver `docs/login-pin-terminal.md`).
+  (migrations 0012/0014 — PINs antigos de 4–6 dígitos foram
+  invalidados e precisam ser redefinidos; ver
+  `docs/login-pin-terminal.md`).
 - **UX (entre as fases 4 e 5)** ✅: refatoração visual completa —
   design system acolhedor (creme quente, raios generosos, sombras
   difusas, ícones SVG próprios), tema claro/escuro, customização por

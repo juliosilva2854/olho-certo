@@ -53,9 +53,12 @@ Não existe endpoint público para virar admin. Defina no ambiente da API:
 PLATFORM_ADMIN_EMAILS=julio@exemplo.com,outra@exemplo.com
 ```
 
-A lista (case-insensitive) é aplicada no **cadastro e no login**: quem logar
-com um desses e-mails é promovido a `platform_role='admin'` (com auditoria
-`platform.admin_promote`). Para tirar o acesso, remova o e-mail da lista e
+A lista (case-insensitive) só promove quem entrar com **login Google de
+e-mail verificado** igual a um dos endereços (auditoria
+`platform.admin_promote`); cadastro/login por senha **não** promove —
+era o alto pendente da auditoria de segurança, fechado em
+[login-google.md](login-google.md). Instalação nova, portanto, exige o
+Google configurado para o primeiro admin; quem já é admin continua. Para tirar o acesso, remova o e-mail da lista e
 ajuste `platform_role` no banco — a promoção não é revertida sozinha.
 
 ### Planos e status do tenant

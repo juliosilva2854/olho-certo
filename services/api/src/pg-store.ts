@@ -27,7 +27,8 @@ import type {
   CashMovement, CashMovementKind, CashSession, DashboardRange,
   CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
   FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
-  IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberInvite,
+  GoogleLoginTicket, IntegrationInput, IntegrationType, ItemStatus,
+  KdsItemView, MemberInvite,
   MemberView, Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
   PasswordReset, PlatformRole, RetentionPruneResult, UserTotp,
   OrderParticipant, OrderStatus, OrderType, OrderView, ParticipantMode,
@@ -55,7 +56,19 @@ type Row = Record<string, any>;
 const toUser = (r: Row): User => ({
   id: r.id, email: r.email, name: r.name,
   passwordHash: r.password_hash,
-  platformRole: r.platform_role ?? "none", createdAt: r.created_at,
+  platformRole: r.platform_role ?? "none",
+  googleSub: r.google_sub ?? null,
+  emailVerifiedAt: r.email_verified_at
+    ? new Date(r.email_verified_at) : null,
+  createdAt: r.created_at,
+});
+const toGoogleTicket = (r: Row): GoogleLoginTicket => ({
+  id: r.id, tokenHash: r.token_hash, kind: r.kind,
+  userId: r.user_id ?? null, googleSub: r.google_sub,
+  email: r.email, name: r.name, app: r.app,
+  expiresAt: new Date(r.expires_at),
+  usedAt: r.used_at ? new Date(r.used_at) : null,
+  createdAt: r.created_at,
 });
 const asDate = (value: unknown): Date | null =>
   value === null || value === undefined ? null
@@ -568,6 +581,99 @@ export class PgStore implements Store {
     return rows[0] ? toUser(rows[0]) : null;
   }
 
+  async findUserByGoogleSub(googleSub: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM users WHERE google_sub = $1", [googleSub],
+    );
+    return rows[0] ? toUser(rows[0]) : null;
+  }
+
+  async createGoogleUser(input: {
+    email: string; name: string; passwordHash: string;
+    googleSub: string; emailVerifiedAt: Date;
+  }) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO users
+           (email, name, password_hash, google_sub, email_verified_at)
+         VALUES ($1,$2,$3,$4,$5) RETURNING *`,
+        [input.email, input.name, input.passwordHash,
+         input.googleSub, input.emailVerifiedAt],
+      );
+      return toUser(rows[0]);
+    } catch (err) {
+      const e = err as { code?: string };
+      if (e.code === "23505")
+        throw conflict("Conta já existe para este e-mail ou Google");
+      throw err;
+    }
+  }
+
+  async linkGoogleAccount(
+    userId: string, googleSub: string, emailVerifiedAt: Date,
+  ) {
+    try {
+      return await this.tx(async (c) => {
+        const found = await c.query(
+          "SELECT * FROM users WHERE id = $1 FOR UPDATE", [userId]);
+        if (!found.rows[0]) return null;
+        const current = toUser(found.rows[0]);
+        if (current.googleSub && current.googleSub !== googleSub)
+          throw conflict(
+            "Esta conta já está vinculada a outra conta Google");
+        const { rows } = await c.query(
+          `UPDATE users
+           SET google_sub = $2, email_verified_at = $3,
+               updated_at = now()
+           WHERE id = $1 RETURNING *`,
+          [userId, googleSub, emailVerifiedAt],
+        );
+        return toUser(rows[0]);
+      });
+    } catch (err) {
+      const e = err as { code?: string };
+      if (e.code === "23505")
+        throw conflict(
+          "Esta conta Google já está vinculada a outro usuário");
+      throw err;
+    }
+  }
+
+  async createGoogleLoginTicket(input: {
+    tokenHash: string; kind: GoogleLoginTicket["kind"];
+    userId: string | null; googleSub: string; email: string;
+    name: string; app: "web" | "admin"; expiresAt: Date;
+  }) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO google_login_tickets
+         (token_hash, kind, user_id, google_sub, email, name, app,
+          expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+      [input.tokenHash, input.kind, input.userId, input.googleSub,
+       input.email, input.name, input.app, input.expiresAt],
+    );
+    return toGoogleTicket(rows[0]);
+  }
+
+  async peekGoogleLoginTicket(tokenHash: string, now: Date) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM google_login_tickets
+       WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2`,
+      [tokenHash, now],
+    );
+    return rows[0] ? toGoogleTicket(rows[0]) : null;
+  }
+
+  async consumeGoogleLoginTicket(id: string, now: Date) {
+    // Claim atômico: só um exchange/complete consome o ticket.
+    const { rowCount } = await this.pool.query(
+      `UPDATE google_login_tickets SET used_at = $2
+       WHERE id = $1 AND used_at IS NULL AND expires_at > $2`,
+      [id, now],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
   async listTenantsForUser(userId: string) {
     const { rows } = await this.pool.query(
       `SELECT t.*, m.role FROM memberships m
@@ -704,6 +810,7 @@ export class PgStore implements Store {
   async findMemberByPinLookup(tenantId: string, pinLookup: string) {
     const { rows } = await this.pool.query(
       `SELECT m.*, u.email, u.name, u.password_hash, u.platform_role,
+              u.google_sub, u.email_verified_at,
               u.created_at AS user_created_at
        FROM memberships m JOIN users u ON u.id = m.user_id
        WHERE m.tenant_id = $1 AND m.pin_lookup = $2`,
@@ -716,6 +823,9 @@ export class PgStore implements Store {
         id: r.user_id, email: r.email, name: r.name,
         passwordHash: r.password_hash,
         platformRole: r.platform_role ?? "none",
+        googleSub: r.google_sub ?? null,
+        emailVerifiedAt: r.email_verified_at
+          ? new Date(r.email_verified_at) : null,
         createdAt: r.user_created_at,
       },
       membership: toMembership(r),
@@ -2659,6 +2769,16 @@ export class PgStore implements Store {
     });
   }
 
+  async consumeMemberInvite(inviteId: string) {
+    const { rowCount } = await this.pool.query(
+      `UPDATE member_invites SET used_at = now()
+       WHERE id = $1 AND used_at IS NULL AND revoked_at IS NULL
+         AND expires_at > now()`,
+      [inviteId],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
   async createPasswordReset(
     userId: string, tokenHash: string, expiresAt: Date,
   ) {
@@ -2827,6 +2947,9 @@ export class PgStore implements Store {
         `DELETE FROM member_invites
          WHERE used_at IS NOT NULL OR revoked_at IS NOT NULL
            OR expires_at <= $1`, [input.now]),
+      expiredGoogleTickets: await del(
+        `DELETE FROM google_login_tickets
+         WHERE used_at IS NOT NULL OR expires_at <= $1`, [input.now]),
     };
   }
 

@@ -1,0 +1,56 @@
+/* Entrada com Google / PIN (AuthPage): só o que o styles.css global
+   não cobre — divisor "ou", botão do Google e notas dos caminhos
+   alternativos. Cores sempre das variáveis do tema. */
+
+.auth-alt-actions {
+  display: grid;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 0.88rem;
+  font-weight: 650;
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
+}
+
+.auth-google-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.auth-google-button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.auth-google-logo {
+  flex: none;
+}
+
+.auth-google-note {
+  margin: -2px 0 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+
+.auth-pin-note {
+  margin: 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.88rem;
+}

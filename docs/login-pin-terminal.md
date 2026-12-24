@@ -2,15 +2,26 @@
 
 No balcão, ninguém quer digitar e-mail e senha a cada troca de
 turno. O login por PIN resolve: cada pessoa da equipe tem um PIN
-de 4 a 6 dígitos e entra direto, com o papel dela, num teclado
+de **8 dígitos** e entra direto, com o papel dela, num teclado
 numérico grande.
+
+> **Atenção (migration 0014):** o PIN passou de 4–6 para 8
+> dígitos e os **PINs antigos foram invalidados** — o espaço de
+> 4 dígitos era pequeno demais para um código que sozinho abre a
+> sessão da pessoa. Depois de atualizar, o dono/gerente precisa
+> **redefinir o PIN de cada pessoa** na tela Equipe (8 dígitos);
+> até lá, ninguém entra por PIN (e-mail e senha e login Google
+> seguem normais). Não há conversão automática: o PIN em claro
+> nunca foi guardado.
 
 ## Como usar
 
 1. **Dono ou gerente define o PIN** na tela **Equipe**: botão
-   "Definir PIN" (ou "Trocar PIN") ao lado da pessoa. O PIN é
-   único dentro do estabelecimento — é ele que identifica quem
-   está entrando. Gerente não mexe no PIN do dono.
+   "Definir PIN" (ou "Trocar PIN") ao lado da pessoa. O PIN tem
+   **8 dígitos** e é único dentro do estabelecimento — é ele que
+   identifica quem está entrando. Gerente não mexe no PIN do dono.
+   PIN com menos ou mais de 8 dígitos é recusado
+   (`PIN deve ter 8 dígitos`).
 2. **No terminal compartilhado**, abra o sistema, aba
    **"PIN da equipe"**. Na primeira vez, informe o código do
    estabelecimento (o slug, ex.: `bar-do-julio`); ele fica
@@ -52,4 +63,7 @@ numérico grande.
 
 Migration `0012_pin_login.sql`: colunas de PIN em `memberships`
 (hash, índice único parcial por tenant, contador/trava) e
-`pin_auto_lock_minutes` em `tenant_settings`.
+`pin_auto_lock_minutes` em `tenant_settings`. Migration
+`0014_google_login_pin8.sql`: PIN passa a 8 dígitos e invalida os
+PINs antigos (hash/lookup limpos, contadores zerados) — redefinir
+na tela Equipe.

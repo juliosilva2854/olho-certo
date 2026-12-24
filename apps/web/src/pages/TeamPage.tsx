@@ -554,8 +554,8 @@ function PinDialog({
 
   async function save(e: FormEvent) {
     e.preventDefault();
-    if (!/^\d{4,6}$/.test(pin)) {
-      setError("O PIN precisa ter de 4 a 6 dígitos, só números.");
+    if (!/^\d{8}$/.test(pin)) {
+      setError("O PIN precisa ter exatamente 8 dígitos, só números.");
       return;
     }
     if (pin !== confirm) {
@@ -593,18 +593,22 @@ function PinDialog({
           Com o PIN, {member.user.name} entra direto no terminal
           compartilhado com o papel de {ROLE_LABELS[member.role].toLowerCase()},
           sem e-mail e senha. A sessão é curta, bloqueia sozinha e não
-          abre financeiro, configurações nem equipe.
+          abre financeiro, configurações nem equipe. PINs antigos
+          foram desativados por segurança — defina um novo PIN de
+          8 dígitos.
         </p>
         <form onSubmit={save} className="form">
           <label className="field">
-            <span>Novo PIN (4 a 6 dígitos)</span>
+            <span>Novo PIN (8 dígitos)</span>
             <input
               inputMode="numeric"
               autoComplete="off"
               value={pin}
               onChange={(e) =>
-                setPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
-              placeholder="Ex.: 1234"
+                setPin(e.target.value.replace(/\D/g, "").slice(0, 8))}
+              placeholder="Ex.: 12345678"
+              minLength={8}
+              maxLength={8}
               required
             />
           </label>
@@ -615,7 +619,9 @@ function PinDialog({
               autoComplete="off"
               value={confirm}
               onChange={(e) =>
-                setConfirm(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                setConfirm(e.target.value.replace(/\D/g, "").slice(0, 8))}
+              minLength={8}
+              maxLength={8}
               required
             />
           </label>

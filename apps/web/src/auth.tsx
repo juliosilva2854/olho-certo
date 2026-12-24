@@ -37,6 +37,17 @@ interface AuthState {
   completeTotpLogin: (
     challengeToken: string, code: string,
   ) => Promise<void>;
+  /**
+   * Retorno do login com Google (/auth/google?ticket=...): troca o
+   * ticket pela sessão. Retorna o desafio do 2FA quando ativo;
+   * lança ApiError 409 "google_needs_tenant" quando a conta é nova
+   * e ainda falta o nome do estabelecimento (googleComplete).
+   */
+  googleExchange: (ticket: string) => Promise<string | null>;
+  /** Conta nova via Google: cria o estabelecimento e entra. */
+  googleComplete: (
+    ticket: string, tenantName: string,
+  ) => Promise<string | null>;
   /** Login rápido por PIN no terminal compartilhado. */
   pinLogin: (tenantSlug: string, pin: string) => Promise<void>;
   /** "pin" = sessão curta de terminal (sem áreas sensíveis). */
@@ -184,6 +195,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (restored.current) return;
     restored.current = true;
+    // Retorno do Google: quem manda é a troca do ticket; restaurar a
+    // sessão antiga aqui poderia limpar os tokens novos no meio.
+    if (/^\/auth\/google\/?$/.test(window.location.pathname)) {
+      setStatus("anonymous");
+      return;
+    }
     if (!getAccessToken() && !getRefreshToken()) {
       setStatus("anonymous");
       return;
@@ -196,6 +213,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       .catch(() => clearSession());
   }, [applySession, clearSession]);
 
+  // Resposta de login (senha ou Google): desafio do 2FA ou sessão
+  // fechada. O cadastro via Google pode trazer `tenant` singular.
+  const applyAuthResponse = useCallback(
+    (data: SessionResponse & {
+      totpRequired?: boolean; challengeToken?: string;
+    }): string | null => {
+      if (data.totpRequired && data.challengeToken)
+        return data.challengeToken;
+      setTokens(data.accessToken, data.refreshToken);
+      setAuthMethod("password");
+      const tenants = data.tenants ?? (data.tenant ? [data.tenant] : []);
+      applySession(data.user, tenants, data.tenant?.id);
+      return null;
+    },
+    [applySession],
+  );
+
   const login = useCallback(
     async (email: string, password: string) => {
       const data = await api<SessionResponse & {
@@ -205,14 +239,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         body: { email, password },
         auth: false,
       });
-      if (data.totpRequired && data.challengeToken)
-        return data.challengeToken;
-      setTokens(data.accessToken, data.refreshToken);
-      setAuthMethod("password");
-      applySession(data.user, data.tenants ?? []);
-      return null;
+      return applyAuthResponse(data);
     },
-    [applySession],
+    [applyAuthResponse],
+  );
+
+  const googleExchange = useCallback(
+    async (ticket: string) => {
+      const data = await api<SessionResponse & {
+        totpRequired?: boolean; challengeToken?: string;
+      }>("/auth/google/exchange", {
+        method: "POST",
+        body: { ticket },
+        auth: false,
+      });
+      return applyAuthResponse(data);
+    },
+    [applyAuthResponse],
+  );
+
+  const googleComplete = useCallback(
+    async (ticket: string, tenantName: string) => {
+      const data = await api<SessionResponse & {
+        totpRequired?: boolean; challengeToken?: string;
+      }>("/auth/google/complete", {
+        method: "POST",
+        body: { ticket, tenantName },
+        auth: false,
+      });
+      return applyAuthResponse(data);
+    },
+    [applyAuthResponse],
   );
 
   const completeTotpLogin = useCallback(
@@ -324,6 +381,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       activeTenant: tenants.find((t) => t.id === activeTenantId) ?? null,
       login,
       completeTotpLogin,
+      googleExchange,
+      googleComplete,
       pinLogin,
       authMethod,
       pinAutoLockMinutes,
@@ -346,6 +405,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       activeTenantId,
       login,
       completeTotpLogin,
+      googleExchange,
+      googleComplete,
       pinLogin,
       authMethod,
       pinAutoLockMinutes,

@@ -288,3 +288,28 @@ export function unwrapItem<T>(data: unknown, key: string): T {
   }
   return data as T;
 }
+
+// ---- Login com Google (OAuth) ----
+
+/** O servidor tem o login com Google configurado? (GET público) */
+export async function getGoogleAuthEnabled(): Promise<boolean> {
+  const data = await api<{ enabled?: boolean }>("/auth/google/config", {
+    auth: false,
+  });
+  return data.enabled === true;
+}
+
+/**
+ * URL que inicia o fluxo no servidor; a tela navega para ela e o
+ * servidor devolve o navegador para {returnOrigin}/auth/google com
+ * ?ticket=... (ou ?error=...). `invite` repassa o token do convite
+ * de equipe para o aceite acontecer no mesmo fluxo.
+ */
+export function googleAuthStartUrl(inviteToken?: string | null): string {
+  const params = new URLSearchParams({
+    app: "web",
+    returnOrigin: window.location.origin,
+  });
+  if (inviteToken) params.set("invite", inviteToken);
+  return `${API_URL}/auth/google/start?${params.toString()}`;
+}

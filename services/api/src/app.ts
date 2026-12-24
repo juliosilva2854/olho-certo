@@ -38,6 +38,13 @@ import {
 } from "./finance.js";
 import { LogEmailAdapter, type EmailAdapter } from "./email.js";
 import {
+  GoogleAuthError, GoogleIdTokenVerifier, buildGoogleAuthorizeUrl,
+  decryptGoogleState, encryptGoogleState, googleAuthEnabled,
+  newPkcePair, validateReturnOrigin,
+  type GoogleAuthConfig, type GoogleAuthDeps, type GoogleIdentity,
+  type GoogleStatePayload,
+} from "./google-auth.js";
+import {
   isNonPublicHost, isPrivateLanOrigin, primaryLanIp,
 } from "./network.js";
 import {
@@ -116,10 +123,23 @@ export interface AppConfig {
   deliveryWebhookSecret?: string;
   /**
    * Bootstrap do admin da plataforma (env PLATFORM_ADMIN_EMAILS):
-   * e-mails promovidos a platform_role='admin' no cadastro e no
-   * login. Case-insensitive. Sem endpoint público de promoção.
+   * e-mails promovidos a platform_role='admin' SOMENTE no login
+   * Google com e-mail verificado (migration 0014). Cadastro/login
+   * por senha não promove. Case-insensitive. Sem endpoint público
+   * de promoção; quem já é admin continua admin.
    */
   platformAdminEmails?: string[];
+  /**
+   * Login com Google (env GOOGLE_* no server). Ausente/incompleto
+   * = desligado: /auth/google/config devolve {enabled:false} e o
+   * start responde 503 google_not_configured.
+   */
+  googleAuth?: GoogleAuthConfig;
+  /**
+   * Dependências injetáveis do Google (testes): troca do code e
+   * busca do JWKS sem rede. Produção usa os endpoints reais.
+   */
+  googleAuthDeps?: GoogleAuthDeps;
   /** Adaptador de e-mail; padrão: log/dev (ver src/email.ts). */
   emailAdapter?: EmailAdapter;
   /** Base do web p/ link de recuperação (env APP_BASE_URL). */
@@ -1311,6 +1331,11 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   const platformAdminEmails = new Set(
     (config.platformAdminEmails ?? [])
       .map((e) => e.trim().toLowerCase()).filter(Boolean));
+  const googleConfig = googleAuthEnabled(config.googleAuth)
+    ? config.googleAuth : null;
+  const googleVerifier = googleConfig
+    ? new GoogleIdTokenVerifier(googleConfig, config.googleAuthDeps)
+    : null;
   const emailAdapter = config.emailAdapter ?? new LogEmailAdapter({
     production: (config.nodeEnv ?? process.env.NODE_ENV) === "production",
     appBaseUrl: config.appBaseUrl,
@@ -1832,17 +1857,54 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   }
 
   /**
-   * Bootstrap PLATFORM_ADMIN_EMAILS: promove no cadastro e no login.
-   * Só promove (tirar da lista não rebaixa); nenhum endpoint público.
+   * Bootstrap PLATFORM_ADMIN_EMAILS (0014): promove SOMENTE com
+   * e-mail comprovado no login Google (email_verified=true, já
+   * gravado em email_verified_at pelo vínculo). Cadastro/login por
+   * senha NÃO chama isto — qualquer um cadastrava o e-mail do
+   * admin com senha própria e virava admin. Só promove (tirar da
+   * lista não rebaixa quem já é admin); nenhum endpoint público.
+   * `verifiedEmail` é o e-mail comprovado pelo Google, que pode
+   * diferir do e-mail gravado na conta vinculada pelo sub.
    */
-  async function maybePromotePlatformAdmin(user: User): Promise<User> {
+  async function maybePromotePlatformAdmin(
+    user: User, verifiedEmail: string,
+  ): Promise<User> {
     if (user.platformRole === "admin" ||
-        !platformAdminEmails.has(user.email.toLowerCase()))
+        !platformAdminEmails.has(verifiedEmail.toLowerCase()))
       return user;
     const updated = await store.setPlatformRole(user.id, "admin");
     await store.audit(null, user.id, "platform.admin_promote",
-      { email: user.email });
+      { email: verifiedEmail, via: "google" });
     return updated ?? { ...user, platformRole: "admin" as const };
+  }
+
+  /**
+   * Sessão pós-autenticação, igual p/ senha e Google: com TOTP
+   * ativo NÃO emite token — devolve o desafio curto p/
+   * POST /auth/login/totp (vale p/ web e painel master). Sem
+   * TOTP, audita o login e devolve user + tenants + tokens.
+   */
+  async function sessionOrTotpChallenge(
+    user: User, auditAction: string,
+    metadata?: Record<string, unknown>,
+  ) {
+    const totp = await store.getUserTotp(user.id);
+    if (totp?.enabledAt) {
+      await store.audit(null, user.id, "auth.totp_challenge", metadata);
+      return {
+        totpRequired: true as const,
+        challengeToken: signTotpChallenge(user.id, config.jwtSecret),
+        expiresIn: 5 * 60,
+      };
+    }
+    await store.audit(null, user.id, auditAction, metadata);
+    const tenants = await store.listTenantsForUser(user.id);
+    return {
+      user: publicUser(user),
+      tenants: tenants.map(({ tenant, role }) =>
+        publicTenant(tenant, role)),
+      ...(await issueTokens(user.id)),
+    };
   }
 
   /** Escrita em catálogo/salão: só owner/manager (leitura é de qualquer membro). */
@@ -1923,7 +1985,9 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       passwordHash: await hashPassword(body.password),
     });
     const { tenant, membership } = created;
-    const user = await maybePromotePlatformAdmin(created.user);
+    // Sem promoção por senha (0014): PLATFORM_ADMIN_EMAILS só
+    // promove no login Google com e-mail verificado.
+    const user = created.user;
     await store.audit(tenant.id, user.id, "auth.register");
     const tokens = await issueTokens(user.id);
     return reply.status(201).send({
@@ -1958,27 +2022,9 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     // Login certo zera o contador deste IP+e-mail: o limite é p/
     // força bruta, não p/ quem entra e sai várias vezes no dia.
     rateBuckets.delete(`login:${req.ip}:${body.email}`);
-    const user = await maybePromotePlatformAdmin(found);
-    // 2FA ativo (admin da plataforma): senha certa NÃO emite token;
-    // devolve um desafio curto e o login só fecha em
-    // POST /auth/login/totp com o código. Vale p/ qualquer tela
-    // (painel master e web) — não há caminho sem o segundo fator.
-    const totp = await store.getUserTotp(user.id);
-    if (totp?.enabledAt) {
-      await store.audit(null, user.id, "auth.totp_challenge");
-      return {
-        totpRequired: true as const,
-        challengeToken: signTotpChallenge(user.id, config.jwtSecret),
-        expiresIn: 5 * 60,
-      };
-    }
-    await store.audit(null, user.id, "auth.login");
-    const tenants = await store.listTenantsForUser(user.id);
-    return {
-      user: publicUser(user),
-      tenants: tenants.map(({ tenant, role }) => publicTenant(tenant, role)),
-      ...(await issueTokens(user.id)),
-    };
+    // Sem promoção por senha (0014) e com o mesmo 2FA do Google:
+    // TOTP ativo devolve desafio, nunca token direto.
+    return sessionOrTotpChallenge(found, "auth.login");
   });
 
   const totpLoginSchema = z.object({
@@ -1991,7 +2037,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       body.challengeToken, config.jwtSecret);
     if (!challenge)
       throw unauthorized(
-        "Desafio expirado; faça login com e-mail e senha de novo");
+        "Desafio expirado; faça login novamente");
     // Força bruta no código: mesmo espírito do rate-limit de login,
     // com teto global por usuário (trocar de IP não zera a conta).
     checkRate(`totp:${req.ip}:${challenge.userId}`, 10, 15 * 60 * 1000);
@@ -2013,6 +2059,385 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       tenants: tenants.map(({ tenant, role }) => publicTenant(tenant, role)),
       ...(await issueTokens(user.id)),
     };
+  });
+
+  // ---- Login com Google (OAuth code + PKCE, migration 0014) ----
+  // Contrato com o front (web e admin):
+  //   GET  /auth/google/config   -> { enabled }
+  //   GET  /auth/google/start?app=web|admin&returnOrigin=<origem>
+  //        [&invite=<token>]     -> 302 accounts.google.com
+  //   GET  /auth/google/callback -> 302 {returnOrigin}/auth/google
+  //        ?ticket=<uso único, 2 min>[&needsTenant=1]
+  //        ou ?error=<código curto> (sem detalhe sensível)
+  //   POST /auth/google/exchange {ticket} -> sessão igual ao login
+  //        por senha, ou {totpRequired, challengeToken}, ou
+  //        409 google_needs_tenant p/ ticket de cadastro pendente
+  //   POST /auth/google/complete {ticket, tenantName} -> cria
+  //        conta (se nova) + estabelecimento e devolve a sessão
+  // Vínculo: google_sub primeiro; senão e-mail verificado igual ao
+  // de uma conta existente vincula o sub sem duplicar; sub
+  // divergente já vinculado = erro. Convite no start: e-mail
+  // verificado igual ao do convite aceita o convite (cria a conta
+  // se nova, sem pedir tenant); diferente = mismatch. app=admin só
+  // completa p/ admin da plataforma (após promoção verificada).
+  const GOOGLE_TICKET_TTL_MS = 2 * 60 * 1000;
+  const GOOGLE_STATE_TTL_SECONDS = 10 * 60;
+  const googleNotConfigured = () => new ApiError(
+    503, "google_not_configured",
+    "Login com Google não está configurado neste servidor");
+  const googleTicketInvalid = () => new ApiError(
+    401, "google_ticket_invalid",
+    "Ticket de login Google inválido ou expirado; entre de novo");
+
+  /** Senha inutilizável da conta só-Google (login por senha não entra). */
+  const googleOnlyPasswordHash = () =>
+    `google-only$${randomBytes(32).toString("hex")}`;
+
+  async function createGoogleTicket(
+    kind: "session" | "needs_tenant", userId: string | null,
+    identity: GoogleIdentity, app: "web" | "admin",
+  ): Promise<string> {
+    const token = newOpaqueToken(32);
+    await store.createGoogleLoginTicket({
+      tokenHash: hashOpaqueToken(token), kind, userId,
+      googleSub: identity.sub, email: identity.email,
+      name: identity.name, app,
+      expiresAt: new Date(nowFn().getTime() + GOOGLE_TICKET_TTL_MS),
+    });
+    return token;
+  }
+
+  /**
+   * Identidade Google comprovada -> ticket. Erros de fluxo sobem
+   * como GoogleAuthError (código curto p/ o redirect de erro);
+   * nenhum efeito colateral acontece antes das validações de
+   * convite/admin (recusa não consome convite nem vincula conta).
+   */
+  async function resolveGoogleIdentity(
+    state: GoogleStatePayload, identity: GoogleIdentity,
+  ): Promise<{ ticket: string; needsTenant: boolean }> {
+    const bySub = await store.findUserByGoogleSub(identity.sub);
+    const byEmail = await store.findUserByEmail(identity.email);
+    if (bySub && byEmail && bySub.id !== byEmail.id)
+      throw new GoogleAuthError("google_account_conflict",
+        "Esta conta Google e este e-mail já pertencem a contas " +
+        "diferentes; fale com o suporte");
+    let user = bySub ?? byEmail;
+    if (user?.googleSub && user.googleSub !== identity.sub)
+      throw new GoogleAuthError("google_account_conflict",
+        "Este e-mail já está vinculado a outra conta Google");
+
+    let inviteCtx: Awaited<
+      ReturnType<Store["findMemberInviteByTokenHash"]>> = null;
+    if (state.invite) {
+      const found = state.invite.length >= 10
+        ? await store.findMemberInviteByTokenHash(
+            hashOpaqueToken(state.invite))
+        : null;
+      if (!found || found.invite.usedAt || found.invite.revokedAt ||
+          found.invite.expiresAt.getTime() <= nowFn().getTime() ||
+          found.tenant.status === "suspended")
+        throw new GoogleAuthError("google_invite_invalid",
+          "Convite inválido ou expirado; peça um novo link");
+      if (found.invite.email.toLowerCase() !== identity.email)
+        throw new GoogleAuthError("google_invite_email_mismatch",
+          "Este convite é para outro e-mail; entre com a conta " +
+          "Google convidada");
+      inviteCtx = found;
+    }
+
+    const adminEligible = user?.platformRole === "admin" ||
+      platformAdminEmails.has(identity.email);
+    if (state.app === "admin" && !adminEligible)
+      throw new GoogleAuthError("google_not_admin",
+        "Esta conta não é administradora da plataforma");
+
+    const verifiedAt = nowFn();
+    const ensureUser = async (): Promise<User> => {
+      if (!user) {
+        user = await store.createGoogleUser({
+          email: identity.email, name: identity.name,
+          passwordHash: googleOnlyPasswordHash(),
+          googleSub: identity.sub, emailVerifiedAt: verifiedAt,
+        });
+        return user;
+      }
+      const wasLinked = Boolean(user.googleSub);
+      user = await store.linkGoogleAccount(
+        user.id, identity.sub, verifiedAt) ?? user;
+      if (!wasLinked)
+        await store.audit(null, user.id, "auth.google_link",
+          { email: identity.email });
+      return user;
+    };
+
+    if (inviteCtx) {
+      // Limite de usuários do plano, como no aceite por senha —
+      // antes de criar conta/consumir o convite.
+      if (!adminEligible) {
+        try {
+          await enforcePlanLimit(
+            (user ?? { platformRole: "none" }) as AuthedUser,
+            inviteCtx.tenant.id, "users");
+        } catch (err) {
+          if (err instanceof ApiError && err.code === "PLAN_LIMIT")
+            throw new GoogleAuthError("google_plan_limit",
+              "O estabelecimento atingiu o limite de usuários " +
+              "do plano; fale com quem te convidou");
+          throw err;
+        }
+      }
+      const member = await maybePromotePlatformAdmin(
+        await ensureUser(), identity.email);
+      if (await store.getMembership(inviteCtx.tenant.id, member.id)) {
+        // Já é membro: encerra o convite em vez de deixá-lo vivo.
+        await store.consumeMemberInvite(inviteCtx.invite.id);
+      } else {
+        const accepted = await store.acceptMemberInvite(
+          inviteCtx.invite.id, member.id);
+        if (!accepted)
+          throw new GoogleAuthError("google_invite_invalid",
+            "Convite inválido ou expirado; peça um novo link");
+        await store.audit(inviteCtx.tenant.id, member.id,
+          "member.invite_accept",
+          { inviteId: inviteCtx.invite.id,
+            role: inviteCtx.invite.role, via: "google" });
+      }
+      return {
+        ticket: await createGoogleTicket(
+          "session", member.id, identity, state.app),
+        needsTenant: false,
+      };
+    }
+
+    if (user) {
+      const linked = await maybePromotePlatformAdmin(
+        await ensureUser(), identity.email);
+      const tenants = await store.listTenantsForUser(linked.id);
+      if (state.app === "web" && tenants.length === 0)
+        return {
+          ticket: await createGoogleTicket(
+            "needs_tenant", linked.id, identity, state.app),
+          needsTenant: true,
+        };
+      return {
+        ticket: await createGoogleTicket(
+          "session", linked.id, identity, state.app),
+        needsTenant: false,
+      };
+    }
+
+    // Conta nova sem convite: no painel master (e-mail de admin
+    // verificado) a conta nasce e entra sem tenant; no web, o
+    // cadastro só fecha no complete com o nome do estabelecimento
+    // (nenhum usuário é criado antes disso).
+    if (state.app === "admin") {
+      const created = await maybePromotePlatformAdmin(
+        await ensureUser(), identity.email);
+      return {
+        ticket: await createGoogleTicket(
+          "session", created.id, identity, state.app),
+        needsTenant: false,
+      };
+    }
+    return {
+      ticket: await createGoogleTicket(
+        "needs_tenant", null, identity, state.app),
+      needsTenant: true,
+    };
+  }
+
+  app.get("/auth/google/config", async (req) => {
+    checkRate(`google-config:${req.ip}`, 300, 60 * 1000);
+    return { enabled: googleConfig !== null };
+  });
+
+  app.get("/auth/google/start", async (req, reply) => {
+    checkRate(`google-start:${req.ip}`, 60, 15 * 60 * 1000);
+    if (!googleConfig) throw googleNotConfigured();
+    const query = req.query as Record<string, unknown>;
+    const appParam = typeof query.app === "string" ? query.app : "web";
+    if (appParam !== "web" && appParam !== "admin")
+      throw new ApiError(400, "google_invalid_app",
+        "Parâmetro app deve ser web ou admin");
+    const returnOrigin = validateReturnOrigin(
+      typeof query.returnOrigin === "string"
+        ? query.returnOrigin : undefined,
+      { isProduction, corsOrigins,
+        allowedReturnOrigins: googleConfig.allowedReturnOrigins });
+    if (!returnOrigin)
+      throw new ApiError(400, "google_invalid_return_origin",
+        "Origem de retorno não autorizada para o login Google");
+    const invite = typeof query.invite === "string" && query.invite
+      ? query.invite : undefined;
+    if (invite && invite.length > 200)
+      throw new ApiError(400, "google_invalid_invite",
+        "Convite inválido");
+    const nonce = randomBytes(16).toString("base64url");
+    const pkce = newPkcePair();
+    const state = encryptGoogleState({
+      v: 1, nonce, codeVerifier: pkce.verifier, app: appParam,
+      returnOrigin, invite,
+      exp: Math.floor(nowFn().getTime() / 1000) +
+        GOOGLE_STATE_TTL_SECONDS,
+    }, config.jwtSecret);
+    return reply.status(302).header("location",
+      buildGoogleAuthorizeUrl(googleConfig, {
+        state, nonce, codeChallenge: pkce.challenge,
+      })).send();
+  });
+
+  app.get("/auth/google/callback", async (req, reply) => {
+    checkRate(`google-callback:${req.ip}`, 60, 15 * 60 * 1000);
+    const query = req.query as Record<string, unknown>;
+    const state = typeof query.state === "string" && query.state
+      ? decryptGoogleState(query.state, config.jwtSecret,
+          Math.floor(nowFn().getTime() / 1000))
+      : null;
+    // State adulterado/vencido: 400 JSON, NUNCA redirect aberto.
+    if (!state)
+      throw new ApiError(400, "google_state_invalid",
+        "Sessão de login Google inválida ou expirada; tente de novo");
+    // Revalida a origem do state contra a política atual (a lista
+    // pode ter mudado entre o start e o callback).
+    const returnOrigin = validateReturnOrigin(state.returnOrigin, {
+      isProduction, corsOrigins,
+      allowedReturnOrigins: googleConfig?.allowedReturnOrigins ??
+        config.googleAuth?.allowedReturnOrigins,
+    });
+    if (!returnOrigin)
+      throw new ApiError(400, "google_invalid_return_origin",
+        "Origem de retorno não autorizada para o login Google");
+    const redirectTo = (params: Record<string, string>) =>
+      reply.status(302).header("location",
+        `${returnOrigin}/auth/google?` +
+        new URLSearchParams(params).toString()).send();
+    if (!googleConfig || !googleVerifier)
+      return redirectTo({ error: "google_not_configured" });
+    if (typeof query.error === "string" && query.error)
+      return redirectTo({
+        error: query.error === "access_denied"
+          ? "google_cancelled" : "google_failed",
+      });
+    const code = typeof query.code === "string" ? query.code : "";
+    if (!code) return redirectTo({ error: "google_missing_code" });
+    try {
+      const identity = await googleVerifier.exchangeAndVerify({
+        code, codeVerifier: state.codeVerifier, nonce: state.nonce,
+        nowSeconds: Math.floor(nowFn().getTime() / 1000),
+      });
+      const { ticket, needsTenant } =
+        await resolveGoogleIdentity(state, identity);
+      return redirectTo({
+        ticket, ...(needsTenant ? { needsTenant: "1" } : {}),
+      });
+    } catch (err) {
+      if (err instanceof GoogleAuthError)
+        return redirectTo({ error: err.code });
+      // Corrida de vínculo/cadastro (unique no store): conflito de
+      // conta, sem detalhe sensível no redirect.
+      if (err instanceof ApiError && err.status === 409)
+        return redirectTo({ error: "google_account_conflict" });
+      throw err;
+    }
+  });
+
+  const googleTicketSchema = z.object({
+    ticket: z.string().min(10).max(200),
+  });
+  app.post("/auth/google/exchange", async (req) => {
+    checkRate(`google-exchange:${req.ip}`, 60, 15 * 60 * 1000);
+    const body = googleTicketSchema.parse(req.body);
+    const ticket = await store.peekGoogleLoginTicket(
+      hashOpaqueToken(body.ticket), nowFn());
+    if (!ticket) throw googleTicketInvalid();
+    // Cadastro pendente não consome o ticket: o front chama o
+    // complete com o mesmo ticket depois de pedir o nome da loja.
+    if (ticket.kind === "needs_tenant")
+      throw new ApiError(409, "google_needs_tenant",
+        "Falta criar o estabelecimento para concluir o cadastro");
+    if (!await store.consumeGoogleLoginTicket(ticket.id, nowFn()))
+      throw googleTicketInvalid();
+    const user = ticket.userId
+      ? await store.findUserById(ticket.userId) : null;
+    if (!user) throw googleTicketInvalid();
+    // Mesmo 2FA do login por senha (web e admin).
+    return sessionOrTotpChallenge(user, "auth.google_login",
+      { app: ticket.app });
+  });
+
+  const googleCompleteSchema = z.object({
+    ticket: z.string().min(10).max(200),
+    tenantName: nameSchema,
+    tenantSlug: slugSchema.optional(),
+  });
+  app.post("/auth/google/complete", async (req, reply) => {
+    checkRate(`google-complete:${req.ip}`, 60, 15 * 60 * 1000);
+    const body = googleCompleteSchema.parse(req.body);
+    const ticket = await store.peekGoogleLoginTicket(
+      hashOpaqueToken(body.ticket), nowFn());
+    if (!ticket) throw googleTicketInvalid();
+    if (ticket.kind !== "needs_tenant")
+      throw new ApiError(409, "google_ticket_not_pending",
+        "Este ticket não é de cadastro pendente");
+    // Validações ANTES de consumir o ticket (erro corrigível não
+    // queima o cadastro; o claim atômico vem logo antes de criar).
+    let user = ticket.userId
+      ? await store.findUserById(ticket.userId) : null;
+    if (ticket.userId && !user) throw googleTicketInvalid();
+    if (!user) {
+      // Conta pode ter nascido em paralelo (outro callback): adota
+      // se for a mesma identidade; divergência é conflito.
+      const bySub = await store.findUserByGoogleSub(ticket.googleSub);
+      const byEmail = await store.findUserByEmail(ticket.email);
+      if (bySub && byEmail && bySub.id !== byEmail.id)
+        throw new ApiError(409, "google_account_conflict",
+          "Esta conta Google e este e-mail já pertencem a contas " +
+          "diferentes; fale com o suporte");
+      user = bySub ?? byEmail;
+      if (user?.googleSub && user.googleSub !== ticket.googleSub)
+        throw new ApiError(409, "google_account_conflict",
+          "Este e-mail já está vinculado a outra conta Google");
+    }
+    const slug = body.tenantSlug ?? slugify(body.tenantName);
+    if (body.tenantSlug && await store.getTenantBySlug(slug))
+      throw conflict("Slug de estabelecimento já em uso");
+    const adminEligible = user?.platformRole === "admin" ||
+      platformAdminEmails.has(ticket.email);
+    if (user && !adminEligible) {
+      const [owned, limit] = await Promise.all([
+        store.countOwnedTenants(user.id),
+        store.maxTenantsPerOwnerForUser(user.id),
+      ]);
+      if (limit !== null && owned >= limit)
+        throw new ApiError(409, "PLAN_LIMIT",
+          `Limite do seu plano atingido: estabelecimentos ` +
+          `(${owned} de ${limit}). Faça upgrade de plano ou fale ` +
+          `com o suporte da plataforma para liberar.`,
+          { limit, current: owned, upgrade: true });
+    }
+    if (!await store.consumeGoogleLoginTicket(ticket.id, nowFn()))
+      throw googleTicketInvalid();
+    if (!user) {
+      user = await store.createGoogleUser({
+        email: ticket.email, name: ticket.name,
+        passwordHash: googleOnlyPasswordHash(),
+        googleSub: ticket.googleSub, emailVerifiedAt: nowFn(),
+      });
+    } else if (!user.googleSub) {
+      user = await store.linkGoogleAccount(
+        user.id, ticket.googleSub, nowFn()) ?? user;
+    }
+    user = await maybePromotePlatformAdmin(user, ticket.email);
+    const { tenant, membership } = await store.createTenantForUser(
+      user.id, body.tenantName, slug);
+    await store.audit(tenant.id, user.id, "auth.google_complete",
+      { app: ticket.app });
+    const session = await sessionOrTotpChallenge(
+      user, "auth.google_login", { app: ticket.app, completed: true });
+    return reply.status(201).send({
+      ...session, tenant: publicTenant(tenant, membership.role),
+    });
   });
 
   app.post("/auth/refresh", async (req) => {
@@ -2211,12 +2636,14 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   );
 
 // ---- Login rápido por PIN da equipe (terminal compartilhado) ----
-  // Dono/gerente define o PIN (4-6 dígitos, único no tenant); a pessoa
+  // Dono/gerente define o PIN (8 dígitos, único no tenant); a pessoa
   // entra só com o PIN no terminal, com o papel dela, numa sessão
   // curta presa ao estabelecimento e sem refresh. PIN não abre áreas
   // sensíveis nem o painel master (ver pinBlockedPath/requireUser).
-  const pinSchema = z.string().regex(/^\d{4,6}$/,
-    "PIN deve ter de 4 a 6 dígitos");
+  // 8 dígitos (0014): PINs antigos de 4-6 foram invalidados na
+  // migration e precisam ser redefinidos na tela Equipe.
+  const pinSchema = z.string().regex(/^\d{8}$/,
+    "PIN deve ter 8 dígitos");
   const setPinSchema = z.object({ pin: pinSchema }).strict();
   const PIN_MAX_FAILURES = 5;
   const PIN_LOCK_MINUTES = 15;
@@ -2293,7 +2720,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     checkRate(`pin:${req.ip}:${slug}`, 20, 15 * 60 * 1000);
     // Trava por FALHAS: o lookup é pelo PIN exato, então PIN errado
     // nunca chega à trava por pessoa — sem estes tetos, força bruta
-    // distribuída varre os 10 mil PINs de 4 dígitos. Teto por IP e
+    // distribuída varre o espaço de PINs. Teto por IP e
     // teto global do estabelecimento (trocar de IP não zera).
     const pinWindow = 15 * 60 * 1000;
     const pinLocked = () => new ApiError(429, "pin_locked",

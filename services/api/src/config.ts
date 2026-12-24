@@ -1,3 +1,7 @@
+import {
+  normalizeOrigin, type GoogleAuthConfig,
+} from "./google-auth.js";
+
 export interface ServerConfig {
   port: number;
   host: string;
@@ -49,6 +53,13 @@ export interface ServerConfig {
    * reverso próprio — senão o cliente forja o IP e fura rate-limit.
    */
   trustProxy?: boolean | number | string;
+  /**
+   * Login com Google (env GOOGLE_CLIENT_ID/SECRET/REDIRECT_URI +
+   * GOOGLE_ALLOWED_RETURN_ORIGINS opcional). Ausente = desligado
+   * (botão some no front; /auth/google/start responde 503).
+   * Configuração parcial = fail-fast na subida (ver loadConfig).
+   */
+  googleAuth?: GoogleAuthConfig;
 }
 
 /**
@@ -127,9 +138,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       return Number.isFinite(parsed) && parsed >= 0 ? parsed : 3600;
     })(),
     // Bootstrap do admin da plataforma: lista separada por vírgula,
-    // case-insensitive, aplicada no cadastro e no login (promove
-    // platform_role='admin'). Não há endpoint público p/ virar admin;
-    // tirar o e-mail da lista NÃO rebaixa quem já foi promovido.
+    // case-insensitive. A promoção a platform_role='admin' SÓ
+    // acontece no login Google com e-mail verificado (0014) —
+    // cadastro/login por senha não promove mais, senão qualquer um
+    // cadastrava o e-mail do admin com senha própria e virava
+    // admin. Não há endpoint público p/ virar admin; tirar o
+    // e-mail da lista NÃO rebaixa quem já foi promovido.
     platformAdminEmails: (env.PLATFORM_ADMIN_EMAILS ?? "")
       .split(",").map((e) => e.trim().toLowerCase()).filter(Boolean),
     // .env antigo trazia APP_BASE_URL=http://localhost:5173: fora de
@@ -156,6 +170,67 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       return Number.isFinite(parsed) && parsed >= 0 ? parsed : 60;
     })(),
     trustProxy: parseTrustProxy(env.TRUST_PROXY),
+    googleAuth: googleAuthFromEnv(env),
+  };
+}
+
+/**
+ * GOOGLE_* do ambiente. Os três campos principais são tudo-ou-nada:
+ * configuração parcial (ex.: só o client id) é erro de operação —
+ * fail-fast com mensagem clara em vez de subir com o login Google
+ * quebrado/desligado em silêncio, em qualquer ambiente. Sem nenhum
+ * dos três, o login Google fica desligado (undefined).
+ * GOOGLE_ALLOWED_RETURN_ORIGINS sozinha não liga nada.
+ */
+function googleAuthFromEnv(
+  env: NodeJS.ProcessEnv,
+): GoogleAuthConfig | undefined {
+  const clientId = (env.GOOGLE_CLIENT_ID ?? "").trim();
+  const clientSecret = (env.GOOGLE_CLIENT_SECRET ?? "").trim();
+  const redirectUri = (env.GOOGLE_REDIRECT_URI ?? "").trim();
+  const present = [
+    ["GOOGLE_CLIENT_ID", clientId],
+    ["GOOGLE_CLIENT_SECRET", clientSecret],
+    ["GOOGLE_REDIRECT_URI", redirectUri],
+  ].filter(([, value]) => value !== "");
+  if (present.length === 0) return undefined;
+  if (present.length < 3)
+    throw new Error(
+      "Login Google parcialmente configurado: defina " +
+      "GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET e " +
+      "GOOGLE_REDIRECT_URI juntos (ou nenhum dos três p/ " +
+      "desligar). Faltando: " +
+      ["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET",
+       "GOOGLE_REDIRECT_URI"]
+        .filter((name) => !present.some(([n]) => n === name))
+        .join(", "));
+  let redirect: URL;
+  try {
+    redirect = new URL(redirectUri);
+  } catch {
+    throw new Error(
+      `GOOGLE_REDIRECT_URI inválida: "${redirectUri}" ` +
+      "(use a URL completa do callback, ex.: " +
+      "http://localhost:3333/auth/google/callback)");
+  }
+  if (redirect.protocol !== "http:" && redirect.protocol !== "https:")
+    throw new Error(
+      "GOOGLE_REDIRECT_URI deve ser http(s): " +
+      `"${redirectUri}"`);
+  const allowedReturnOrigins = (env.GOOGLE_ALLOWED_RETURN_ORIGINS ?? "")
+    .split(",").map((o) => o.trim()).filter(Boolean)
+    .map((origin) => {
+      const normalized = normalizeOrigin(origin);
+      if (!normalized)
+        throw new Error(
+          `GOOGLE_ALLOWED_RETURN_ORIGINS inválida: "${origin}" ` +
+          "(use só a origem, ex.: https://app.seudominio.com.br)");
+      return normalized;
+    });
+  return {
+    clientId, clientSecret, redirectUri,
+    ...(allowedReturnOrigins.length > 0
+      ? { allowedReturnOrigins } : {}),
   };
 }
 

@@ -40,6 +40,11 @@ npm run build && npm start
 | GET | `/health` | healthcheck (inclui banco) |
 | POST | `/auth/register` | cria usuário + estabelecimento (owner) |
 | POST | `/auth/login` | login; retorna tokens + estabelecimentos/papéis |
+| GET | `/auth/google/config` | `{enabled}` do login Google |
+| GET | `/auth/google/start` | `?app=web\|admin&returnOrigin=<origem>[&invite=]` → 302 Google (PKCE) |
+| GET | `/auth/google/callback` | callback do Google → 302 front com ticket de uso único (2 min) ou `error=<código>` |
+| POST | `/auth/google/exchange` | `{ticket}` → sessão igual ao login, ou `{totpRequired, challengeToken}`, ou `409 google_needs_tenant` |
+| POST | `/auth/google/complete` | `{ticket, tenantName}` → cria conta (se nova) + estabelecimento → `201` sessão + `tenant` |
 | POST | `/auth/refresh` | rotaciona o refresh token |
 | POST | `/auth/logout` | revoga o refresh token |
 | GET | `/me` | usuário + estabelecimentos/papéis |
@@ -356,8 +361,11 @@ membro por link e recuperação de senha. Migration `0006`.
 
 **Admin da plataforma:** bootstrap só pela env
 `PLATFORM_ADMIN_EMAILS` (lista separada por vírgula,
-case-insensitive), aplicada no **cadastro e no login** — promove
-`platform_role='admin'`. Não há endpoint público para virar admin e
+case-insensitive), aplicada **somente no login Google com e-mail
+verificado** (migration `0014`) — promove `platform_role='admin'`.
+Cadastro/login por senha **não promove** (qualquer um cadastrava o
+e-mail do admin com senha própria). Não há endpoint público para
+virar admin e
 tirar o e-mail da lista **não rebaixa** quem já foi promovido
 (rebaixar é manual no banco). Quem não é admin (inclusive `owner` de
 tenant) recebe `404` em `/admin/*`; sem token, `401`.
@@ -929,7 +937,10 @@ migrations/        SQL versionado (0001 fundação, 0002 catálogo+salão,
                    0006 platform_role/status/plano/convites/reset,
                    0007 tenant_settings/user_preferences,
                    0008 câmeras/zonas/edge/ocupação/alertas,
-                   0009 delivery/estoque-CMV/financeiro)
+                   0009 delivery/estoque-CMV/financeiro,
+                   0010 planos/assinaturas/cobrança simulada,
+                   0011 cardápio interativo, 0012 PIN de terminal,
+                   0013 TOTP do admin, 0014 login Google + PIN 8)
 src/app.ts         rotas Fastify + autorização por papel + CORS
 src/store.ts       interface de persistência
 src/pg-store.ts    PostgreSQL (produção, DATABASE_URL)
@@ -940,6 +951,8 @@ src/integrations.ts adaptadores fase 4: BR Code Pix, TEF/fiscal
                    simulados, snapshot fiscal/DANFE, ESC/POS, HMAC
 src/analytics.ts   fase 5: períodos por fuso + agregação compartilhada
                    do dashboard/admin (MemoryStore e PgStore)
+src/google-auth.ts login Google: PKCE, state cifrado, validação
+                   do id_token RS256 via JWKS (deps injetáveis)
 src/email.ts       fase 5: EmailAdapter + implementação log/dev
                    (link de recuperação só fora de produção)
 src/delivery.ts    fase 6: máquina de estados do delivery, horário

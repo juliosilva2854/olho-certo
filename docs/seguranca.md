@@ -46,14 +46,13 @@ build limpos em API, web e admin. Nenhum segredo real encontrado no Git.
   master e no web, sem bypass), tokens em `sessionStorage` e bloqueio por
   inatividade de 30 min.
 
-## Alto pendente (decisão de produto)
+## Alto corrigido depois da auditoria
 
-- **E-mail não verificado**: quem registrar primeiro um e-mail de
-  `PLATFORM_ADMIN_EMAILS` vira admin da plataforma; convite para e-mail sem
-  conta pode ser reivindicado por quem tiver o link e registrar o e-mail.
-  Correção real: verificação de e-mail ou bootstrap único do admin.
-  Mitigação parcial: TOTP depois do enrollment. **Recomendação: ativar o
-  TOTP já e tratar a verificação de e-mail antes do primeiro cliente.**
+- **E-mail não verificado** (fechado com o login Google): a promoção por
+  `PLATFORM_ADMIN_EMAILS` agora exige e-mail verificado pelo Google
+  (`email_verified`); cadastro/login por senha não promove mais. Ver
+  [login-google.md](login-google.md). Resta, como decisão de produto, a
+  verificação de e-mail para contas só-senha e convites.
 
 ## Médios corrigidos (resumo)
 

@@ -8,7 +8,8 @@ porta **5174** em dev), não uma aba dentro dele: login próprio,
 sessão própria e bundle próprio — o app do cliente (`apps/web`,
 5173) não contém código, menu nem chamadas `/admin/*` do painel.
 Acesso só para `users.platform_role = 'admin'` (bootstrap por
-`PLATFORM_ADMIN_EMAILS` no `.env` da API); conta que não é admin é
+`PLATFORM_ADMIN_EMAILS` no `.env` da API, promovido só via login
+Google com e-mail verificado — ver docs/login-google.md); conta que não é admin é
 recusada já no login do painel, sem ver tela nenhuma, e qualquer
 outro usuário autenticado — inclusive dono de estabelecimento —
 recebe **404** em todas as rotas `/admin/*` da API.

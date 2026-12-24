@@ -19,8 +19,39 @@ export interface User {
   id: string;
   email: string;
   name: string;
+  /**
+   * Hash scrypt da senha. Conta criada pelo Google nasce com um
+   * marcador inutilizável (sem senha válida) até a pessoa definir
+   * uma pelo fluxo de recuperação — login por senha não entra.
+   */
   passwordHash: string;
   platformRole: PlatformRole;
+  /** "sub" da conta Google vinculada (migration 0014), se houver. */
+  googleSub?: string | null;
+  /** Quando o e-mail foi comprovado (login Google verificado). */
+  emailVerifiedAt?: Date | null;
+  createdAt: Date;
+}
+
+/**
+ * Ticket de uso único do login Google (migration 0014): ponte entre
+ * o callback (redirect p/ o front) e exchange/complete. Só o hash
+ * é guardado; expira em 2 minutos. 'needs_tenant' carrega a
+ * identidade comprovada p/ criar conta/estabelecimento no complete.
+ */
+export type GoogleTicketKind = "session" | "needs_tenant";
+export interface GoogleLoginTicket {
+  id: string;
+  tokenHash: string;
+  kind: GoogleTicketKind;
+  /** null = usuário ainda não criado (complete cria). */
+  userId: string | null;
+  googleSub: string;
+  email: string;
+  name: string;
+  app: "web" | "admin";
+  expiresAt: Date;
+  usedAt: Date | null;
   createdAt: Date;
 }
 export interface Tenant {
@@ -640,6 +671,7 @@ export interface RetentionPruneResult {
   expiredRefreshTokens: number;
   expiredPasswordResets: number;
   expiredInvites: number;
+  expiredGoogleTickets: number;
 }
 
 /** Token de recuperação de senha; guardado só como hash, uso único. */
@@ -1596,6 +1628,40 @@ export interface Store {
   }): Promise<{ user: User; tenant: Tenant; membership: Membership }>;
   findUserByEmail(email: string): Promise<User | null>;
   findUserById(id: string): Promise<User | null>;
+  /** Usuário vinculado a esta conta Google (sub), se houver. */
+  findUserByGoogleSub(googleSub: string): Promise<User | null>;
+  /**
+   * Cria usuário só-Google (sem tenant, sem senha utilizável —
+   * passwordHash é o marcador gerado pela rota). 409 se e-mail ou
+   * sub já existirem (corrida entre dois callbacks).
+   */
+  createGoogleUser(input: {
+    email: string; name: string; passwordHash: string;
+    googleSub: string; emailVerifiedAt: Date;
+  }): Promise<User>;
+  /**
+   * Vincula a conta Google ao usuário e grava o e-mail como
+   * verificado. null = usuário inexistente; 409 se o sub já é de
+   * outro usuário ou este usuário já tem outro sub vinculado.
+   */
+  linkGoogleAccount(
+    userId: string, googleSub: string, emailVerifiedAt: Date,
+  ): Promise<User | null>;
+  /** Grava o ticket do callback (só hash; uso único, 2 min). */
+  createGoogleLoginTicket(input: {
+    tokenHash: string; kind: GoogleTicketKind; userId: string | null;
+    googleSub: string; email: string; name: string;
+    app: "web" | "admin"; expiresAt: Date;
+  }): Promise<GoogleLoginTicket>;
+  /** Ticket válido (não usado, não expirado em `now`) ou null. */
+  peekGoogleLoginTicket(
+    tokenHash: string, now: Date,
+  ): Promise<GoogleLoginTicket | null>;
+  /**
+   * Claim atômico do ticket: true só p/ quem consome primeiro
+   * (ainda válido em `now`). Reuso/expirado = false.
+   */
+  consumeGoogleLoginTicket(id: string, now: Date): Promise<boolean>;
   listTenantsForUser(
     userId: string,
   ): Promise<Array<{ tenant: Tenant; role: Role }>>;
@@ -1969,6 +2035,12 @@ export interface Store {
   acceptMemberInvite(
     inviteId: string, userId: string,
   ): Promise<{ invite: MemberInvite; membership: Membership } | null>;
+  /**
+   * Marca o convite pendente como usado sem criar membership
+   * (login Google de quem já é membro: o convite se encerra em vez
+   * de ficar reutilizável). false = não estava mais pendente.
+   */
+  consumeMemberInvite(inviteId: string): Promise<boolean>;
 
   /**
    * Cria token de reset e invalida os anteriores não usados do

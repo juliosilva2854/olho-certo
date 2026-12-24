@@ -312,3 +312,27 @@ export function unwrapItem<T>(data: unknown, key: string): T {
   }
   return data as T;
 }
+
+// ---- Login com Google (OAuth) ----
+
+/** O servidor tem o login com Google configurado? (GET público) */
+export async function getGoogleAuthEnabled(): Promise<boolean> {
+  const data = await api<{ enabled?: boolean }>("/auth/google/config", {
+    auth: false,
+  });
+  return data.enabled === true;
+}
+
+/**
+ * URL que inicia o fluxo no servidor; a tela navega para ela e o
+ * servidor devolve o navegador para {returnOrigin}/auth/google com
+ * ?ticket=... (ou ?error=...). app=admin: só conta administradora
+ * da plataforma passa (senão volta ?error=google_not_admin).
+ */
+export function googleAuthStartUrl(): string {
+  const params = new URLSearchParams({
+    app: "admin",
+    returnOrigin: window.location.origin,
+  });
+  return `${API_URL}/auth/google/start?${params.toString()}`;
+}

@@ -314,12 +314,18 @@ test("dashboard: cashier só hoje, waiter/kitchen 403, manager tudo, isolamento 
   assert.deepEqual(mine.cash, { open: false });
 });
 
-test("admin: bootstrap por e-mail, 404 p/ não-admin, overview/tenants/PATCH, suspender e reativar", async () => {
+test("admin: senha não promove (0014), 404 p/ não-admin, overview/tenants/PATCH, suspender e reativar", async () => {
   const { store, app } = setup({
     platformAdminEmails: ["Admin@Exemplo.com"],
   });
   const admin = await register(app, "Plataforma", "admin@exemplo.com");
-  assert.equal(admin.user.platformRole, "admin");
+  // Cadastro por senha com e-mail da lista NÃO vira admin: a
+  // promoção exige login Google com e-mail verificado (0014).
+  assert.equal(admin.user.platformRole, "none");
+  assert.equal((await get(app, "/admin/overview",
+    admin.auth)).statusCode, 404);
+  // Simula o admin já promovido pelo Google p/ seguir o fluxo.
+  await store.setPlatformRole(admin.user.id, "admin");
   const owner = await register(app, "Bar do Julio");
   assert.equal(owner.user.platformRole, "none");
   const other = await register(app, "Restaurante da Ana");
@@ -450,7 +456,7 @@ test("admin: bootstrap por e-mail, 404 p/ não-admin, overview/tenants/PATCH, su
     `/tenants/${owner.tenant.id}/members`, owner.auth)).statusCode, 200);
 });
 
-test("admin: promoção também no login (conta criada antes da lista)", async () => {
+test("admin: login por senha não promove conta da lista (0014)", async () => {
   const store = new MemoryStore();
   const appSemAdmin = buildApp(store, {
     jwtSecret: "segredo-de-teste-com-32-caracteres!!",
@@ -464,11 +470,17 @@ test("admin: promoção também no login (conta criada antes da lista)", async (
     jwtSecret: "segredo-de-teste-com-32-caracteres!!",
     platformAdminEmails: ["CHEF@exemplo.com"],
   });
+  // Mesmo com o e-mail na lista, login por senha não promove:
+  // só o login Google com e-mail verificado promove (0014).
   const login = await post(appComAdmin, "/auth/login", undefined, {
     email: "chef@exemplo.com", password: "senha-forte-123",
   });
-  assert.equal(login.json().user.platformRole, "admin");
+  assert.equal(login.json().user.platformRole, "none");
   const auth = { authorization: `Bearer ${login.json().accessToken}` };
+  assert.equal((await get(appComAdmin, "/admin/overview",
+    auth)).statusCode, 404);
+  // Quem já é admin continua admin (tirar da lista não rebaixa).
+  await store.setPlatformRole(user.user.id, "admin");
   assert.equal((await get(appComAdmin, "/admin/overview",
     auth)).statusCode, 200);
 });

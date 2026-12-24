@@ -73,3 +73,126 @@
   color: #8c2b1f;
   font-size: 0.92rem;
 }
+
+/* ---------- Responsividade do console master ----------
+   Mesmas faixas do app do cliente (docs/responsividade.md). O shell
+   do master não tem sidebar: topbar que quebra + coluna central. */
+
+.admin-boot,
+.admin-login,
+.admin-shell {
+  min-height: 100svh;
+}
+
+.admin-login {
+  padding: clamp(14px, 4vw, 28px);
+  padding-top: max(clamp(14px, 4vw, 28px), env(safe-area-inset-top));
+  padding-bottom: max(clamp(14px, 4vw, 28px), env(safe-area-inset-bottom));
+}
+
+.admin-login-card {
+  max-width: 100%;
+  padding: clamp(20px, 5vw, 28px);
+}
+
+.admin-login-card h1 {
+  font-size: clamp(1.28rem, 1.15rem + 0.8vw, 1.5rem);
+  overflow-wrap: anywhere;
+}
+
+.admin-topbar {
+  padding-top: max(12px, env(safe-area-inset-top));
+  padding-inline: max(clamp(14px, 4vw, 36px), env(safe-area-inset-left))
+    max(clamp(14px, 4vw, 36px), env(safe-area-inset-right));
+  row-gap: 8px;
+}
+
+.admin-brand,
+.admin-user {
+  min-width: 0;
+}
+
+.admin-user {
+  margin-left: auto;
+}
+
+.admin-main {
+  padding-inline: max(clamp(14px, 3vw, 32px), env(safe-area-inset-left))
+    max(clamp(14px, 3vw, 32px), env(safe-area-inset-right));
+  padding-bottom: calc(clamp(20px, 4vw, 40px) + env(safe-area-inset-bottom));
+}
+
+.admin-main > * {
+  min-width: 0;
+}
+
+@media (max-width: 599.98px) {
+  .admin-topbar {
+    align-items: flex-start;
+  }
+
+  .admin-brand .brand-text span {
+    display: none;
+  }
+
+  .admin-user {
+    width: 100%;
+    margin-left: 0;
+    justify-content: space-between;
+  }
+
+  .admin-filters .field {
+    min-width: min(150px, 100%);
+    flex: 1 1 140px;
+  }
+
+  .platform-growth {
+    gap: 4px;
+  }
+
+  .platform-growth-label {
+    font-size: 0.66rem;
+  }
+}
+
+@media (max-width: 374.98px) {
+  .admin-login-card {
+    padding: 18px 16px;
+  }
+
+  .admin-main {
+    padding-inline: max(12px, env(safe-area-inset-left))
+      max(12px, env(safe-area-inset-right));
+  }
+}
+
+@media (min-width: 1600px) {
+  .admin-main {
+    width: min(1440px, 100%);
+  }
+
+  .admin-standalone {
+    max-width: 1440px;
+  }
+}
+
+@media (min-width: 2560px) {
+  .admin-main {
+    width: min(1760px, 100%);
+  }
+
+  .admin-standalone {
+    max-width: 1760px;
+  }
+
+  .admin-topbar {
+    padding-block: 18px;
+  }
+}
+
+@media (pointer: coarse) {
+  .admin-topbar .button,
+  .admin-user .button {
+    min-height: 44px;
+  }
+}

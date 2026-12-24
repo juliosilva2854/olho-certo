@@ -992,7 +992,7 @@ fieldset {
   font-weight: 700;
   font-size: 0.9rem;
   cursor: pointer;
-  transition: all 0.18s ease;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, opacity 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
 }
 
 .chip:hover {
@@ -1067,7 +1067,7 @@ fieldset {
   font-weight: 750;
   color: var(--muted);
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, opacity 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
   white-space: nowrap;
 }
 
@@ -1095,7 +1095,7 @@ fieldset {
   font-weight: 750;
   color: var(--muted);
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, opacity 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
   white-space: nowrap;
 }
 
@@ -1142,7 +1142,6 @@ fieldset {
   padding: 20px 16px;
   background: var(--surface);
   border-right: 1px solid var(--border);
-  transition: width 0.28s var(--ease), padding 0.28s var(--ease);
   z-index: 30;
 }
 
@@ -1185,7 +1184,7 @@ fieldset {
   background: var(--surface-2);
   color: var(--muted);
   cursor: pointer;
-  transition: all 0.18s ease;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, opacity 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
 }
 
 .sidebar-toggle:hover {
@@ -1366,7 +1365,7 @@ fieldset {
   color: var(--faint);
   font-weight: 650;
   cursor: pointer;
-  transition: all 0.18s ease;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, opacity 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
   width: 100%;
 }
 
@@ -1460,7 +1459,7 @@ fieldset {
   position: absolute;
   z-index: 60;
   min-width: 264px;
-  max-width: min(320px, calc(100vw - 24px));
+  max-width: min(320px, calc(100dvw - 24px));
   padding: 8px;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -1599,7 +1598,7 @@ fieldset {
   font-weight: 750;
   font-size: 0.84rem;
   cursor: pointer;
-  transition: all 0.18s ease;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, opacity 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
 }
 
 .menu-theme-row button:hover {
@@ -1667,7 +1666,7 @@ fieldset {
   display: flex;
   justify-content: center;
   align-items: flex-start;
-  padding: 12vh 16px 16px;
+  padding: 12svh 16px 16px;
   animation: fade-in 0.18s ease;
 }
 
@@ -1729,7 +1728,7 @@ fieldset {
 }
 
 .palette-list {
-  max-height: min(52vh, 440px);
+  max-height: min(52svh, 440px);
   overflow-y: auto;
   padding: 8px;
   margin: 0;
@@ -1934,7 +1933,7 @@ fieldset {
 
 .summary-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
   gap: 14px;
 }
 
@@ -1997,7 +1996,7 @@ fieldset {
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr));
   gap: 14px;
 }
 
@@ -2302,7 +2301,7 @@ fieldset {
 /* Cozinha/bar no dashboard */
 .station-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
   gap: 12px;
 }
 
@@ -2380,7 +2379,6 @@ fieldset {
   height: 100%;
   border-radius: 999px;
   background: var(--accent);
-  transition: width 0.6s var(--ease);
 }
 
 .onboarding-steps {
@@ -2388,7 +2386,7 @@ fieldset {
   margin: 0;
   padding: 0;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
   gap: 10px;
 }
 
@@ -2481,7 +2479,7 @@ fieldset {
 
 .accent-swatches {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 104px), 1fr));
   gap: 10px;
 }
 
@@ -2498,7 +2496,7 @@ fieldset {
   font-weight: 750;
   font-size: 0.88rem;
   color: var(--text);
-  transition: all 0.18s ease;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, opacity 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
   text-align: left;
 }
 
@@ -2876,10 +2874,10 @@ fieldset {
 
 @keyframes skeleton-shine {
   from {
-    background-position: 120% 0;
+    opacity: 0.55;
   }
   to {
-    background-position: -120% 0;
+    opacity: 1;
   }
 }
 
@@ -2920,7 +2918,7 @@ fieldset {
 
 .skeleton-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(205px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 205px), 1fr));
   gap: 14px;
 }
 
@@ -2985,7 +2983,7 @@ fieldset {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-width: min(400px, calc(100vw - 36px));
+  max-width: min(400px, calc(100dvw - 36px));
 }
 
 .toast {
@@ -3206,10 +3204,12 @@ fieldset {
 @keyframes live-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 var(--success-soft);
+    transform: scale(1);
+    opacity: 1;
   }
   50% {
-    box-shadow: 0 0 0 6px transparent;
+    transform: scale(1.45);
+    opacity: 0.65;
   }
 }
 
@@ -3236,7 +3236,7 @@ fieldset {
   align-items: center;
   justify-content: center;
   box-shadow: var(--shadow-sm);
-  transition: all 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, opacity 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
 }
 
 .qty-button:hover:not(:disabled) {
@@ -3277,7 +3277,7 @@ fieldset {
 
 .salon-map {
   position: relative;
-  height: clamp(380px, 58vh, 560px);
+  height: clamp(380px, 58svh, 560px);
   border-radius: var(--radius-lg);
   border: 1.5px solid var(--border);
   background:
@@ -3290,7 +3290,7 @@ fieldset {
 }
 
 .salon-map-pdv {
-  height: clamp(420px, 62vh, 600px);
+  height: clamp(420px, 62svh, 600px);
 }
 
 .map-empty {
@@ -3443,10 +3443,10 @@ fieldset {
 @keyframes bill-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 var(--status-bill-soft), var(--shadow-sm);
+    scale: 1;
   }
   50% {
-    box-shadow: 0 0 0 9px transparent, var(--shadow);
+    scale: 1.025;
   }
 }
 
@@ -3508,7 +3508,7 @@ fieldset {
 
 .pdv-table-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 205px), 1fr));
   gap: 12px;
 }
 
@@ -3900,7 +3900,7 @@ fieldset {
   cursor: pointer;
   text-align: left;
   font: inherit;
-  transition: all 0.16s ease;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease, opacity 0.16s ease, box-shadow 0.16s ease, transform 0.16s ease;
 }
 
 .product-option:hover {
@@ -4146,7 +4146,7 @@ fieldset {
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
-  max-height: 52vh;
+  max-height: 52svh;
   overflow-y: auto;
 }
 
@@ -4234,7 +4234,7 @@ fieldset {
 
 .suspended-page {
   align-items: center;
-  padding-top: 7vh;
+  padding-top: 7svh;
 }
 
 .suspended-card {
@@ -4406,7 +4406,7 @@ fieldset {
   font-weight: 780;
   color: var(--muted);
   cursor: pointer;
-  transition: all 0.2s ease;
+  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, opacity 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
 }
 
 .auth-tab.active {
@@ -4464,7 +4464,7 @@ fieldset {
   min-height: 100dvh;
   max-width: 780px;
   margin: 0 auto;
-  padding: clamp(26px, 6vh, 64px) 22px;
+  padding: clamp(26px, 6svh, 64px) 22px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -4477,7 +4477,7 @@ fieldset {
 
 .chooser-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(250px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 250px), 1fr));
   gap: 13px;
   width: 100%;
 }
@@ -4496,7 +4496,7 @@ fieldset {
   text-align: left;
   font: inherit;
   box-shadow: var(--shadow-sm);
-  transition: all 0.19s var(--ease);
+  transition: background-color 0.19s var(--ease), border-color 0.19s var(--ease), color 0.19s var(--ease), opacity 0.19s var(--ease), box-shadow 0.19s var(--ease), transform 0.19s var(--ease);
   animation: page-in 0.4s var(--ease) both;
 }
 
@@ -4627,7 +4627,7 @@ fieldset {
   font-weight: 750;
   font-size: 0.9rem;
   text-decoration: none;
-  transition: all 0.18s ease;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, opacity 0.18s ease, box-shadow 0.18s ease, transform 0.18s ease;
 }
 
 .public-category-nav a:hover {
@@ -4874,7 +4874,7 @@ fieldset {
   }
 }
 
-@media (max-width: 900px) {
+@media (max-width: 899.98px) {
   :root {
     --pad-page: 18px;
     --pad-card: 18px;
@@ -4912,7 +4912,7 @@ fieldset {
   }
 
   .mobile-topbar .menu-popover {
-    min-width: min(300px, calc(100vw - 32px));
+    min-width: min(300px, calc(100dvw - 32px));
   }
 
   .mobile-user {
@@ -4964,7 +4964,7 @@ fieldset {
     font-size: 0.72rem;
     font-weight: 780;
     cursor: pointer;
-    transition: all 0.2s ease;
+    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, opacity 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
     position: relative;
   }
 
@@ -5085,7 +5085,7 @@ fieldset {
   }
 
   .palette-backdrop {
-    padding-top: 7vh;
+    padding-top: 7svh;
   }
 
   .salon-map {
@@ -5420,7 +5420,7 @@ fieldset {
 /* Ocupação */
 .occupancy-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 168px), 1fr));
   gap: 12px;
 }
 
@@ -5884,10 +5884,10 @@ fieldset {
 @keyframes alert-pulse {
   0%,
   100% {
-    box-shadow: 0 0 0 0 var(--danger-soft), var(--shadow-sm);
+    scale: 1;
   }
   50% {
-    box-shadow: 0 0 0 10px transparent, var(--shadow);
+    scale: 1.025;
   }
 }
 
@@ -6056,7 +6056,7 @@ fieldset {
    estreito e empilhadas no mobile (como o KDS). */
 .delivery-board {
   display: grid;
-  grid-template-columns: repeat(6, minmax(248px, 1fr));
+  grid-template-columns: repeat(6, minmax(min(100%, 248px), 1fr));
   gap: 14px;
   align-items: start;
   overflow-x: auto;
@@ -6627,7 +6627,7 @@ fieldset {
 }
 
 /* Responsivo das telas novas */
-@media (max-width: 900px) {
+@media (max-width: 899.98px) {
   .delivery-board {
     grid-template-columns: 1fr;
     overflow-x: visible;
@@ -7109,7 +7109,7 @@ fieldset {
 }
 .qr-print-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
   gap: 16px;
 }
 .qr-print-card {
@@ -7255,7 +7255,7 @@ fieldset {
 }
 
 /* Tabelas viram cards no celular (sem scroll horizontal) */
-@media (max-width: 760px) {
+@media (max-width: 899.98px) {
   .table-wrap { overflow-x: visible; border: 0; border-radius: 0; }
   .data-table { min-width: 0; background: transparent; }
   .data-table thead {
@@ -7309,7 +7309,7 @@ fieldset {
 }
 
 /* Alvos de toque >= 44px e inputs >= 16px (sem zoom automático no iOS) */
-@media (max-width: 900px), (pointer: coarse) {
+@media (max-width: 899.98px), (pointer: coarse) {
   .icon-button,
   .menu-theme-row button,
   .toast-close {
@@ -7344,7 +7344,7 @@ fieldset {
   .public-menu { scroll-padding-bottom: 140px; }
 }
 
-@media (max-width: 900px) {
+@media (max-width: 899.98px) {
   .modal .modal-actions {
     bottom: calc(-20px - env(safe-area-inset-bottom));
     margin: 0 -18px calc(-20px - env(safe-area-inset-bottom));
@@ -7409,4 +7409,1772 @@ fieldset {
 
 .pin-key:disabled {
   opacity: 0.55;
+}
+
+/* =====================================================================
+   Responsividade e fluidez (revisão completa — ver docs/responsividade.md)
+
+   Faixas cobertas (largura CSS):
+     320–374   celular pequeno        900–1199  tablet paisagem/notebook pequeno
+     375–599   celular                1200–1599 notebook
+     600–899   tablet retrato         1600–2559 monitor
+                                      2560+     ultrawide/TV (escala maior)
+   O shell troca em 899.98px: até aí barra inferior + topbar; de 900px
+   em diante sidebar. Esta camada vem por último de propósito: ela
+   refina as regras anteriores sem apagar a identidade (temas claro/
+   escuro e os 8 acentos não são tocados — só layout, tamanho e ritmo).
+   ===================================================================== */
+
+/* ---------- Base fluida (todas as larguras) ---------- */
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  /* Reserva a calha da barra de rolagem: abrir modal (que trava a
+     rolagem do body) não desloca o layout. */
+  scrollbar-gutter: stable;
+  scroll-padding-top: 16px;
+  scroll-padding-bottom: 24px;
+}
+
+html,
+body {
+  /* clip (não hidden): corta o vazamento horizontal sem quebrar
+     position: sticky da sidebar/topbar/nav de categorias. */
+  overflow-x: hidden;
+  overflow-x: clip;
+  max-width: 100%;
+}
+
+body {
+  min-height: 100svh;
+  overscroll-behavior-x: none;
+}
+
+/* Espaço fluido: cresce com a tela sem saltos entre breakpoints. */
+:root {
+  --pad-page: clamp(16px, 12px + 1.2vw, 28px);
+  --pad-card: clamp(16px, 12px + 0.9vw, 22px);
+  --gap: clamp(12px, 10px + 0.7vw, 18px);
+}
+
+[data-density="compact"] {
+  --pad-page: clamp(12px, 9px + 0.9vw, 20px);
+  --pad-card: clamp(13px, 10px + 0.7vw, 16px);
+  --gap: clamp(10px, 8px + 0.5vw, 12px);
+}
+
+/* Mídia nunca estoura o contêiner; proporção reservada = sem shift. */
+img,
+video,
+canvas,
+svg {
+  max-width: 100%;
+}
+
+img,
+video {
+  height: auto;
+}
+
+.tenant-avatar-img,
+.public-product-photo,
+.qr-image,
+.qr-print-card img,
+.public-pix img {
+  aspect-ratio: 1;
+  object-fit: cover;
+}
+
+.qr-image,
+.qr-print-card img,
+.public-pix img {
+  object-fit: contain;
+}
+
+.qr-print-card img {
+  width: min(190px, 100%);
+}
+
+h1,
+h2,
+h3,
+h4 {
+  text-wrap: balance;
+  overflow-wrap: break-word;
+}
+
+p,
+li,
+dd,
+dt {
+  text-wrap: pretty;
+}
+
+/* Tipografia fluida mantendo a hierarquia (rem = escala na TV). */
+.page-header h1 {
+  font-size: clamp(1.45rem, 1.25rem + 1.6vw, 2rem);
+}
+
+.card h2 {
+  font-size: clamp(1.06rem, 1rem + 0.45vw, 1.2rem);
+}
+
+.kpi-value {
+  font-size: clamp(1.4rem, 1.2rem + 1.1vw, 1.85rem);
+}
+
+.modal-header h2 {
+  font-size: clamp(1.15rem, 1.05rem + 0.6vw, 1.35rem);
+}
+
+.brand-text strong {
+  font-size: clamp(1.12rem, 1.05rem + 0.5vw, 1.32rem);
+}
+
+.brand-compact .brand-text strong {
+  font-size: 1.08rem;
+}
+
+/* Filhos de flex/grid podem encolher abaixo do conteúdo (fim do
+   vazamento por nome/preço/e-mail comprido). */
+.page > *,
+.card > *,
+.shell-main > *,
+.page-header > *,
+.card-head-row > *,
+.filters > *,
+.inline-form > *,
+.item-row > *,
+.order-item > *,
+.kds-card > *,
+.delivery-card > *,
+.public-product > *,
+.rank-row > *,
+.dashboard-columns > *,
+.settings-grid > *,
+.integrations-grid > *,
+.kds-columns > *,
+.delivery-board > *,
+.order-layout > *,
+.simulator-grid > *,
+.platform-columns > *,
+.platform-plans > *,
+.platform-usage-grid > * {
+  min-width: 0;
+}
+
+.button,
+.chip,
+.tab,
+.badge,
+.nav-label,
+.mobile-nav-item {
+  max-width: 100%;
+}
+
+.button {
+  overflow-wrap: break-word;
+  text-align: center;
+}
+
+.pdv-table-card,
+.kds-card,
+.delivery-card,
+.public-product {
+  position: relative;
+}
+
+.segmented button {
+  min-width: 0;
+}
+
+.nav-label,
+.brand-text strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.badge {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Toque: sem atraso de double-tap, sem flash cinza. */
+button,
+a,
+input,
+select,
+textarea,
+label,
+[role="button"] {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.button,
+.chip,
+.tab,
+.nav-item,
+.mobile-nav-item,
+.segmented button,
+.public-category-nav a {
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+/* Foco visível forte (teclado e controle remoto de TV). */
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 5px var(--accent-ring);
+}
+
+.field input:focus-visible,
+.field select:focus-visible,
+.field textarea:focus-visible {
+  outline: none;
+}
+
+/* Campo focado nunca fica atrás de barra fixa/teclado. */
+input,
+select,
+textarea {
+  scroll-margin-bottom: 132px;
+  scroll-margin-top: 84px;
+}
+
+.field input,
+.field select,
+.field textarea,
+.inline-input {
+  min-width: 0;
+}
+
+.field select {
+  text-overflow: ellipsis;
+}
+
+/* Filtros e formulários em linha quebram com elegância. */
+.filters .field,
+.inline-form .field {
+  flex: 1 1 160px;
+  min-width: min(160px, 100%);
+}
+
+.filters .field-grow {
+  flex: 2 1 220px;
+  min-width: min(220px, 100%);
+}
+
+.field-inline {
+  min-width: min(140px, 100%);
+}
+
+.edge-token-input {
+  min-width: min(220px, 100%);
+}
+
+.rule-severity select {
+  min-width: min(150px, 100%);
+  max-width: 100%;
+}
+
+.payment-history-main {
+  min-width: min(150px, 100%);
+}
+
+.public-call-actions .button,
+.public-session-actions .button {
+  min-width: min(150px, 100%);
+}
+
+.neighborhood-fee-value,
+.recipe-qty {
+  max-width: 100%;
+}
+
+.menu-popover {
+  min-width: min(264px, calc(100dvw - 24px));
+}
+
+/* Rolagem própria contida (não arrasta a página junto). */
+.table-wrap,
+.tabs,
+.segmented,
+.public-category-nav,
+.delivery-board,
+.palette-list,
+.product-picker,
+.sidebar-nav,
+.modal,
+.mobile-sheet {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.table-wrap {
+  max-width: 100%;
+  scrollbar-width: thin;
+}
+
+.segmented {
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.segmented::-webkit-scrollbar {
+  display: none;
+}
+
+.tabs,
+.public-category-nav {
+  scroll-snap-type: x proximity;
+}
+
+.tab,
+.public-category-nav a {
+  scroll-snap-align: start;
+  flex: none;
+}
+
+/* Alturas estáveis: svh não muda quando a barra do navegador móvel
+   recolhe; dvh fica onde o teclado precisa encolher (modal/folha). */
+.shell,
+.splash,
+.auth-page,
+.public-auth-page,
+.chooser-page,
+.public-menu {
+  min-height: 100svh;
+}
+
+.modal-drawer {
+  height: 100svh;
+  height: 100dvh;
+  max-height: 100dvh;
+}
+
+.palette-backdrop {
+  padding-top: clamp(16px, 10svh, 110px);
+}
+
+.palette-list {
+  max-height: min(52dvh, 440px);
+}
+
+.salon-map {
+  height: clamp(340px, 56svh, 560px);
+}
+
+.salon-map-pdv {
+  height: clamp(380px, 60svh, 620px);
+}
+
+.mono-preview {
+  max-height: 52dvh;
+}
+
+/* Mapa do salão: mesa na borda não é cortada pela metade. */
+.map-table {
+  max-width: 40%;
+}
+
+.shape-counter {
+  max-width: 52%;
+}
+
+.map-table-label,
+.map-table-seats,
+.map-table-total {
+  overflow-wrap: anywhere;
+}
+
+/* Gráficos: colunas encolhem até caber (30 dias em 320px). */
+.chart {
+  gap: clamp(8px, 2vw, 12px);
+}
+
+.chart-column,
+.chart-label {
+  min-width: 0;
+}
+
+.chart-bars,
+.chart-labels {
+  gap: clamp(2px, 0.8vw, 5px);
+}
+
+.chart-label {
+  overflow: hidden;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+
+.platform-growth {
+  height: clamp(140px, 24svh, 200px);
+}
+
+/* Listas longas: navegador pula renderização fora da tela.
+   contain-intrinsic-size com "auto" lembra a altura real depois da
+   primeira pintura (sem salto de rolagem). */
+.item-list > .item-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+}
+
+.public-products > .public-product {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 104px;
+}
+
+.order-items > .order-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
+}
+
+.kds-card,
+.delivery-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 168px;
+}
+
+.rank-list > .rank-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 58px;
+}
+
+/* ---------- Container queries (componente responde ao próprio espaço) ----------
+   Só em contêineres sem descendente fixed (containment viraria a
+   referência de posicionamento dele). */
+
+.kds-columns {
+  container-type: inline-size;
+  container-name: kds;
+}
+
+@container kds (max-width: 780px) {
+  .kds-column {
+    padding: 10px;
+    gap: 9px;
+  }
+
+  .kds-card {
+    padding: 12px;
+  }
+
+  .kds-item-name {
+    font-size: 1.02rem;
+  }
+
+  .kds-advance {
+    padding-inline: 8px;
+    font-size: 0.94rem;
+  }
+}
+
+.delivery-board {
+  container-type: inline-size;
+  container-name: delivery;
+}
+
+@container delivery (max-width: 560px) {
+  .delivery-card {
+    padding: 12px;
+  }
+
+  .delivery-main-action {
+    padding-inline: 10px;
+  }
+}
+
+.pdv-table-grid {
+  container-type: inline-size;
+  container-name: pdv-mesas;
+}
+
+@container pdv-mesas (max-width: 540px) {
+  .pdv-table-card {
+    padding: 12px;
+    min-height: 104px;
+  }
+
+  .pdv-table-total {
+    font-size: 1.18rem;
+  }
+}
+
+.public-body {
+  container-type: inline-size;
+  container-name: cardapio;
+}
+
+@container cardapio (max-width: 400px) {
+  .public-product {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .public-product-photo {
+    width: 60px;
+    height: 60px;
+  }
+}
+
+/* ---------- Até 899px: shell mobile (barra inferior) ---------- */
+
+@media (max-width: 899.98px) {
+  :root {
+    --pad-page: clamp(14px, 4vw, 20px);
+    --pad-card: clamp(15px, 4vw, 18px);
+    --gap: 14px;
+  }
+
+  [data-density="compact"] {
+    --pad-page: clamp(12px, 3.4vw, 16px);
+    --pad-card: 14px;
+    --gap: 11px;
+  }
+
+  .shell-content {
+    padding-inline: max(var(--pad-page), env(safe-area-inset-left))
+      max(var(--pad-page), env(safe-area-inset-right));
+    padding-bottom: calc(106px + env(safe-area-inset-bottom));
+  }
+
+  .mobile-topbar {
+    padding-top: max(10px, env(safe-area-inset-top));
+    padding-inline: max(14px, env(safe-area-inset-left))
+      max(14px, env(safe-area-inset-right));
+  }
+
+  .mobile-topbar .brand-text span {
+    display: none;
+  }
+
+  .mobile-user-button {
+    min-width: 44px;
+    min-height: 44px;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .mobile-nav {
+    left: max(12px, env(safe-area-inset-left));
+    right: max(12px, env(safe-area-inset-right));
+    bottom: calc(10px + env(safe-area-inset-bottom));
+  }
+
+  .mobile-nav-item {
+    min-width: 0;
+    padding-inline: 2px;
+    font-size: 0.7rem;
+    line-height: 1.15;
+    overflow-wrap: anywhere;
+  }
+
+  .mobile-sheet {
+    max-height: 88dvh;
+    padding-inline: max(18px, env(safe-area-inset-left))
+      max(18px, env(safe-area-inset-right));
+  }
+
+  /* Grades mais densas: 2 KPIs/mesas por linha já no celular. */
+  .kpi-grid,
+  .summary-grid,
+  .skeleton-cards {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 156px), 1fr));
+    gap: 10px;
+  }
+
+  .pdv-table-grid {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+    gap: 10px;
+  }
+
+  .station-grid,
+  .onboarding-steps {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 160px), 1fr));
+  }
+
+  .occupancy-grid {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 148px), 1fr));
+  }
+
+  .chooser-grid {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+  }
+
+  .accent-swatches {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 96px), 1fr));
+  }
+
+  .platform-columns {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  }
+
+  .admin-kpis,
+  .platform-usage-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 156px), 1fr));
+    gap: 10px;
+  }
+
+  /* Tabelas já viram cards (regra anterior, agora até 899px);
+     o rótulo não pode empurrar o valor para fora. */
+  .data-table td {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .data-table td::before {
+    max-width: 46%;
+    overflow-wrap: anywhere;
+  }
+
+  /* Modal vira folha inferior (regra anterior); respeita o notch
+     lateral e o teclado (dvh + ação sticky já existentes). */
+  .modal {
+    padding-inline: max(18px, env(safe-area-inset-left))
+      max(18px, env(safe-area-inset-right));
+  }
+
+  .modal .modal-actions {
+    margin-inline: calc(-1 * max(18px, env(safe-area-inset-left)))
+      calc(-1 * max(18px, env(safe-area-inset-right)));
+    padding-inline: max(18px, env(safe-area-inset-left))
+      max(18px, env(safe-area-inset-right));
+  }
+
+  .modal-actions .button {
+    flex: 1 1 140px;
+  }
+
+  .toast-stack {
+    left: max(14px, env(safe-area-inset-left));
+    right: max(14px, env(safe-area-inset-right));
+  }
+
+  /* Cardápio/delivery públicos: respiro lateral com notch. */
+  .public-hero,
+  .public-body,
+  .public-category-nav {
+    padding-inline: max(18px, env(safe-area-inset-left))
+      max(18px, env(safe-area-inset-right));
+  }
+
+  .public-footer {
+    padding-inline: max(18px, env(safe-area-inset-left))
+      max(18px, env(safe-area-inset-right));
+  }
+
+  .public-menu {
+    padding-bottom: calc(124px + env(safe-area-inset-bottom));
+  }
+
+  .auth-hero {
+    padding-inline: max(22px, env(safe-area-inset-left))
+      max(22px, env(safe-area-inset-right));
+  }
+
+  .auth-hero .brand {
+    left: max(22px, env(safe-area-inset-left));
+  }
+
+  .auth-card {
+    padding-inline: max(20px, env(safe-area-inset-left))
+      max(20px, env(safe-area-inset-right));
+    padding-bottom: calc(36px + env(safe-area-inset-bottom));
+  }
+
+  .public-auth-page,
+  .chooser-page {
+    padding-inline: max(18px, env(safe-area-inset-left))
+      max(18px, env(safe-area-inset-right));
+    padding-bottom: calc(26px + env(safe-area-inset-bottom));
+  }
+
+  .public-auth-card {
+    padding: clamp(20px, 5vw, 30px);
+  }
+
+  /* Fluidez em aparelho fraco: blur de barra fixa sobre conteúdo
+     rolando é o maior custo; fundo quase opaco mantém o visual. */
+  .mobile-topbar,
+  .mobile-nav,
+  .public-category-nav,
+  .public-footer {
+    backdrop-filter: blur(6px);
+    -webkit-backdrop-filter: blur(6px);
+  }
+
+  .modal-backdrop,
+  .palette-backdrop,
+  .mobile-sheet-backdrop {
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  /* Só transform/opacity animam no mobile (cor/sombra trocam na hora). */
+  *,
+  *::before,
+  *::after {
+    transition-property: transform, opacity !important;
+  }
+}
+
+/* ---------- 600–899px: tablet retrato ---------- */
+
+@media (min-width: 600px) and (max-width: 899.98px) {
+  /* Formulários voltam a 2 colunas (a regra antiga empilhava até 900). */
+  .form-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .form-row-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .detail-list,
+  .detail-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .product-picker {
+    grid-template-columns: 1fr 1fr;
+    max-height: min(46dvh, 380px);
+  }
+
+  /* KDS: as 3 praças lado a lado, como no monitor da cozinha. */
+  .kds-columns {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .kds-column {
+    min-height: 200px;
+  }
+
+  /* Delivery: 2 colunas do kanban por linha. */
+  .delivery-board {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    overflow-x: visible;
+  }
+
+  .delivery-column {
+    min-height: 0;
+  }
+
+  /* Tabela-card em 2 colunas: metade da rolagem. */
+  .data-table tbody {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: start;
+  }
+
+  .item-actions {
+    width: auto;
+    margin-left: auto;
+  }
+
+  .item-actions .button {
+    flex: none;
+  }
+
+  .salon-map {
+    height: clamp(400px, 52svh, 560px);
+  }
+
+  .auth-hero {
+    padding-top: 96px;
+  }
+
+  .menu-mode-choices {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .public-mode-choices {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .modal-backdrop {
+    align-items: center;
+    padding: 18px;
+  }
+
+  .modal {
+    width: min(640px, 100%);
+    max-height: calc(100dvh - 36px);
+    border-radius: var(--radius-xl);
+    padding: 24px;
+    animation: modal-in 0.3s var(--ease-spring);
+  }
+
+  .modal-wide {
+    width: min(760px, 100%);
+  }
+
+  .modal-xl {
+    width: min(880px, 100%);
+  }
+
+  .modal .modal-actions {
+    bottom: -24px;
+    margin: 0 -24px -24px;
+    padding: 12px 24px 24px;
+  }
+
+  .modal-backdrop-drawer {
+    justify-content: flex-end;
+    padding: 0;
+  }
+
+  .modal-drawer {
+    width: min(440px, 92dvw);
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: var(--radius-xl) 0 0 var(--radius-xl);
+    animation: drawer-in 0.32s var(--ease);
+  }
+
+  .toast-stack {
+    left: auto;
+    width: min(400px, calc(100dvw - 36px));
+  }
+}
+
+@media (orientation: portrait) and (min-width: 600px) and (max-width: 899.98px) {
+  /* Retrato alto: mapa não rouba a tela inteira da lista de mesas. */
+  .salon-map-pdv {
+    height: clamp(380px, 46svh, 540px);
+  }
+
+  .kds-column {
+    min-height: 260px;
+  }
+}
+
+/* ---------- Até 599px: celular ---------- */
+
+@media (max-width: 599.98px) {
+  .page-header {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .page-actions {
+    width: 100%;
+  }
+
+  .page-actions .button {
+    flex: 1 1 auto;
+  }
+
+  .dashboard-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .dashboard-toolbar .segmented {
+    width: 100%;
+  }
+
+  .dashboard-toolbar .segmented button {
+    flex: 1;
+    padding-inline: 6px;
+  }
+
+  .tabs {
+    width: 100%;
+  }
+
+  .tab {
+    padding-inline: 14px;
+  }
+
+  .filters .field {
+    flex-basis: 132px;
+  }
+
+  .filters .field-grow {
+    flex-basis: 100%;
+  }
+
+  .inline-form .button {
+    flex: 1 1 auto;
+  }
+
+  .kds-columns {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .delivery-board {
+    grid-template-columns: minmax(0, 1fr);
+    overflow-x: visible;
+  }
+
+  .chart-axis {
+    font-size: 0.68rem;
+    max-width: 48px;
+    overflow: hidden;
+  }
+
+  .chart-bars {
+    height: 160px;
+  }
+
+  .rank-head {
+    gap: 8px;
+  }
+
+  .order-meta-total {
+    margin-left: 0;
+    font-size: 1.3rem;
+  }
+
+  .add-item-row {
+    flex-wrap: wrap;
+  }
+
+  .payment-line {
+    flex-wrap: wrap;
+  }
+
+  .payment-line select {
+    flex: 1 1 100%;
+  }
+
+  .payment-line input {
+    flex: 1 1 120px;
+  }
+
+  .electronic-amount-row .field {
+    flex: 1 1 140px;
+  }
+
+  .alert-row {
+    flex-wrap: wrap;
+  }
+
+  .alert-actions {
+    width: 100%;
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .alert-actions .button {
+    flex: 1 1 130px;
+  }
+
+  .rule-controls {
+    width: 100%;
+  }
+
+  .zone-toolbar .button {
+    margin-top: 0;
+  }
+
+  .public-call-actions .button,
+  .public-session-actions .button {
+    flex-basis: 132px;
+  }
+
+  .public-footer-total strong {
+    font-size: 1.18rem;
+    white-space: nowrap;
+  }
+
+  .public-send {
+    padding-inline: 14px;
+  }
+
+  .pin-keypad {
+    max-width: min(320px, 100%);
+    gap: 8px;
+  }
+
+  .pin-key {
+    min-height: 60px;
+  }
+
+  .chooser-page {
+    padding-top: clamp(20px, 4svh, 40px);
+  }
+
+  .suspended-card {
+    padding: 22px;
+  }
+
+  .state-box {
+    padding: 28px 16px;
+  }
+
+  .pagination {
+    justify-content: center;
+    text-align: center;
+  }
+}
+
+/* Delivery em celular grande/paisagem estreita: 2 colunas cabem. */
+@media (min-width: 480px) and (max-width: 599.98px) {
+  .delivery-board {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* ---------- 320–374px: celular pequeno ---------- */
+
+@media (max-width: 374.98px) {
+  :root {
+    --pad-page: 12px;
+    --pad-card: 14px;
+    --gap: 12px;
+  }
+
+  [data-density="compact"] {
+    --pad-page: 10px;
+    --pad-card: 12px;
+  }
+
+  .shell-content {
+    padding-inline: max(12px, env(safe-area-inset-left))
+      max(12px, env(safe-area-inset-right));
+  }
+
+  .card {
+    border-radius: var(--radius-lg);
+  }
+
+  .button {
+    padding-inline: 14px;
+  }
+
+  .button-small {
+    padding-inline: 10px;
+  }
+
+  .kpi-card,
+  .summary-card,
+  .skeleton-card {
+    padding: 13px;
+  }
+
+  .kpi-value {
+    font-size: 1.28rem;
+  }
+
+  .pdv-table-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+  }
+
+  .pdv-table-card {
+    padding: 11px;
+    min-height: 96px;
+  }
+
+  .pdv-stats > span {
+    padding: 7px 12px;
+    font-size: 0.9rem;
+  }
+
+  .item-row {
+    gap: 10px;
+    padding: 12px;
+  }
+
+  .salon-map,
+  .salon-map-pdv {
+    height: clamp(320px, 52svh, 440px);
+  }
+
+  .map-table {
+    min-width: 64px;
+    min-height: 54px;
+    padding: 5px;
+  }
+
+  .shape-round {
+    width: 66px;
+    height: 66px;
+    min-width: 66px;
+  }
+
+  .shape-rectangle {
+    min-width: 84px;
+  }
+
+  .shape-counter {
+    min-width: 92px;
+  }
+
+  .map-legend {
+    gap: 6px 12px;
+    font-size: 0.8rem;
+  }
+
+  .auth-hero {
+    padding-top: 88px;
+  }
+
+  .auth-hero h1 {
+    font-size: 1.72rem;
+  }
+
+  .auth-hero-points li {
+    font-size: 0.82rem;
+  }
+
+  .public-hero h1 {
+    font-size: 1.72rem;
+  }
+
+  .public-product .qty-stepper {
+    flex-direction: column-reverse;
+    gap: 2px;
+  }
+
+  .public-product-hint {
+    max-width: 72px;
+  }
+
+  .order-item {
+    flex-wrap: wrap;
+    padding: 10px 12px;
+  }
+
+  .totals-list {
+    padding: 13px;
+  }
+
+  .modal {
+    padding-top: 16px;
+  }
+
+  .pin-key {
+    min-height: 56px;
+    font-size: 1.32rem;
+  }
+
+  .pin-dots {
+    gap: 9px;
+  }
+
+  .chart-axis {
+    font-size: 0.64rem;
+    max-width: 40px;
+  }
+
+  .mobile-nav {
+    left: max(8px, env(safe-area-inset-left));
+    right: max(8px, env(safe-area-inset-right));
+    padding: 6px;
+    border-radius: 22px;
+  }
+
+  .mobile-nav-item {
+    min-height: 52px;
+    font-size: 0.66rem;
+  }
+
+  .toast {
+    padding: 12px;
+  }
+
+  .zone-label {
+    font-size: 0.72rem;
+    padding-inline: 8px;
+    max-width: 92%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+/* ---------- 900–1199px: tablet paisagem / notebook pequeno ---------- */
+
+@media (min-width: 900px) and (max-width: 1199.98px) {
+  :root {
+    --pad-page: 20px;
+    --pad-card: 18px;
+  }
+
+  [data-density="compact"] {
+    --pad-page: 16px;
+    --pad-card: 14px;
+  }
+
+  /* Sidebar mais estreita devolve espaço ao conteúdo (PDV/KDS). */
+  .sidebar:not(.sidebar-collapsed) {
+    width: 224px;
+    padding-inline: max(12px, env(safe-area-inset-left)) 12px;
+  }
+
+  .nav-item {
+    padding-inline: 11px;
+    gap: 10px;
+  }
+
+  .nav-item-active::before {
+    left: -12px;
+  }
+
+  .shell-content {
+    padding-inline: max(var(--pad-page), env(safe-area-inset-right));
+  }
+
+  /* Comanda em 2 colunas já no tablet paisagem (modal largo). */
+  .order-layout {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+    gap: 20px;
+  }
+
+  .product-picker {
+    max-height: min(42dvh, 340px);
+  }
+
+  .delivery-board {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    overflow-x: visible;
+  }
+
+  .kds-columns {
+    gap: 11px;
+  }
+
+  .auth-hero {
+    padding: clamp(28px, 4.5vw, 52px);
+  }
+
+  .auth-hero h1 {
+    font-size: clamp(1.9rem, 3.6vw, 2.6rem);
+  }
+}
+
+@media (min-width: 1100px) {
+  /* Dashboard/configurações em 2 colunas assim que cabem de verdade. */
+  .dashboard-columns,
+  .settings-grid,
+  .integrations-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+}
+
+/* ---------- 1200–1599px: notebook ---------- */
+
+@media (min-width: 1200px) {
+  .sidebar:not(.sidebar-collapsed) {
+    width: clamp(240px, 19vw, 272px);
+  }
+
+  .delivery-board {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    overflow-x: visible;
+  }
+}
+
+@media (min-width: 1400px) {
+  .delivery-board {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+/* ---------- 1600–2559px: monitor ---------- */
+
+@media (min-width: 1600px) {
+  :root {
+    --pad-page: 32px;
+    --pad-card: 24px;
+    --gap: 20px;
+  }
+
+  [data-density="compact"] {
+    --pad-page: 24px;
+    --pad-card: 18px;
+    --gap: 14px;
+  }
+
+  .sidebar:not(.sidebar-collapsed) {
+    width: 288px;
+  }
+
+  /* Conteúdo aproveita o monitor sem linha de leitura infinita. */
+  .shell-content {
+    max-width: 1240px;
+  }
+
+  .shell-content-wide {
+    max-width: 1520px;
+  }
+
+  .kpi-value {
+    font-size: 1.95rem;
+  }
+
+  .chart-bars {
+    height: 220px;
+  }
+
+  .salon-map {
+    height: clamp(460px, 58svh, 640px);
+  }
+
+  .salon-map-pdv {
+    height: clamp(500px, 62svh, 700px);
+  }
+
+  .delivery-board {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  .public-hero,
+  .public-body,
+  .public-category-nav,
+  .public-footer {
+    max-width: 760px;
+  }
+}
+
+@media (min-width: 1920px) {
+  /* Full HD para cima: as 6 colunas do delivery lado a lado. */
+  .delivery-board {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
+
+  .kds-item-name {
+    font-size: 1.22rem;
+  }
+
+  .kds-advance {
+    min-height: 56px;
+  }
+}
+
+/* ---------- 2560px+: ultrawide / TV ----------
+   Escala pela largura CSS (não por min-resolution: um notebook retina
+   de 1920px CSS já vem escalado pelo sistema; quem está longe é a TV).
+   rem maior amplia tipografia e respiros juntos; KDS e dashboard
+   ganham reforço extra para leitura a distância. */
+
+@media (min-width: 2560px) {
+  html {
+    font-size: 20px;
+  }
+
+  body {
+    font-size: calc(var(--font-size) * 1.25);
+  }
+
+  :root {
+    --pad-page: 40px;
+    --pad-card: 28px;
+    --gap: 24px;
+    --control-h: 56px;
+    --control-h-sm: 48px;
+  }
+
+  [data-density="compact"] {
+    --pad-page: 30px;
+    --pad-card: 20px;
+    --gap: 16px;
+    --control-h: 48px;
+    --control-h-sm: 44px;
+  }
+
+  .sidebar:not(.sidebar-collapsed) {
+    width: 320px;
+  }
+
+  .sidebar-collapsed {
+    width: 96px;
+  }
+
+  .nav-item {
+    min-height: 58px;
+    font-size: 1.05rem;
+  }
+
+  .shell-content {
+    max-width: 1480px;
+  }
+
+  .shell-content-wide {
+    max-width: 2080px;
+  }
+
+  .page-header h1 {
+    font-size: 2.5rem;
+  }
+
+  .kpi-value {
+    font-size: 2.3rem;
+  }
+
+  .chart-bars {
+    height: 280px;
+  }
+
+  .kds-column {
+    padding: 20px;
+    gap: 16px;
+  }
+
+  .kds-column-title {
+    font-size: 1.3rem;
+  }
+
+  .kds-card {
+    padding: 20px;
+    gap: 12px;
+  }
+
+  .kds-item-name {
+    font-size: 1.42rem;
+  }
+
+  .kds-elapsed {
+    font-size: 1.05rem;
+    padding: 5px 14px;
+  }
+
+  .kds-advance {
+    min-height: 72px;
+    font-size: 1.18rem;
+  }
+
+  .delivery-main-action {
+    min-height: 64px;
+    font-size: 1.1rem;
+  }
+
+  .pdv-table-card {
+    min-height: 148px;
+    padding: 20px;
+  }
+
+  .pdv-table-total {
+    font-size: 1.7rem;
+  }
+
+  .salon-map,
+  .salon-map-pdv {
+    height: min(72svh, 780px);
+  }
+
+  .map-table {
+    min-width: 104px;
+    min-height: 80px;
+  }
+
+  .shape-round {
+    width: 112px;
+    height: 112px;
+    min-width: 112px;
+  }
+
+  .modal {
+    width: min(680px, 100%);
+  }
+
+  .modal-wide {
+    width: min(920px, 100%);
+  }
+
+  .modal-xl {
+    width: min(1320px, 100%);
+  }
+
+  .pin-keypad {
+    max-width: 420px;
+  }
+
+  .pin-key {
+    min-height: 88px;
+    font-size: 1.8rem;
+  }
+
+  .public-hero,
+  .public-body,
+  .public-category-nav,
+  .public-footer {
+    max-width: 880px;
+  }
+
+  /* Foco bem visível de longe (controle remoto/teclado). */
+  :focus-visible {
+    outline-width: 5px;
+    outline-offset: 4px;
+    box-shadow: 0 0 0 8px var(--accent-ring);
+  }
+}
+
+@media (min-width: 3400px) {
+  html {
+    font-size: 22px;
+  }
+
+  body {
+    font-size: calc(var(--font-size) * 1.375);
+  }
+
+  .shell-content-wide {
+    max-width: 2320px;
+  }
+}
+
+/* ---------- Paisagem com pouca altura (celular deitado, TV box) ---------- */
+
+@media (orientation: landscape) and (max-height: 500px) {
+  .mobile-nav-item {
+    min-height: 46px;
+    flex-direction: row;
+    gap: 7px;
+    font-size: 0.78rem;
+  }
+
+  .shell-content {
+    padding-bottom: calc(78px + env(safe-area-inset-bottom));
+  }
+
+  .mobile-topbar {
+    padding-block: max(6px, env(safe-area-inset-top)) 6px;
+  }
+
+  .auth-hero {
+    padding-top: 76px;
+    gap: 10px;
+  }
+
+  .auth-hero h1 {
+    font-size: 1.8rem;
+  }
+
+  .auth-hero-points {
+    flex-direction: row;
+    flex-wrap: wrap;
+  }
+
+  .modal {
+    max-height: 96dvh;
+  }
+
+  .mobile-sheet {
+    max-height: 94dvh;
+  }
+
+  .salon-map,
+  .salon-map-pdv {
+    height: clamp(260px, 68svh, 440px);
+  }
+
+  .pin-key {
+    min-height: 50px;
+    font-size: 1.25rem;
+  }
+
+  .pin-terminal {
+    gap: 10px;
+  }
+
+  .public-footer {
+    padding-block: 9px calc(9px + env(safe-area-inset-bottom));
+  }
+
+  .public-send {
+    min-height: 48px;
+  }
+
+  .palette-backdrop {
+    padding-top: 12px;
+  }
+
+  .palette-list {
+    max-height: 62dvh;
+  }
+}
+
+/* ---------- Toque (pointer: coarse): alvos >= 44px sempre ---------- */
+
+@media (pointer: coarse) {
+  :root,
+  [data-density="compact"] {
+    --control-h: 48px;
+    --control-h-sm: 44px;
+  }
+
+  .button,
+  .button-small,
+  .chip,
+  .chip-small,
+  .tab,
+  .segmented button,
+  .link-button,
+  .chip-action,
+  .icon-button,
+  .sidebar-toggle,
+  .menu-theme-row button,
+  .toast-close,
+  .mobile-user-button,
+  .zone-label,
+  .public-person,
+  .checkbox-field,
+  .switch-field {
+    min-height: 44px;
+  }
+
+  .icon-button,
+  .sidebar-toggle,
+  .toast-close,
+  .chip-action {
+    min-width: 44px;
+  }
+
+  .link-button,
+  .chip-action {
+    padding-inline: 10px;
+  }
+
+  .qty-button {
+    width: 48px;
+    height: 48px;
+  }
+
+  .nav-item,
+  .menu-item,
+  .tenant-card,
+  .user-button {
+    min-height: 52px;
+  }
+
+  /* Sem zoom automático do iOS ao focar (fonte >= 16px). */
+  input,
+  select,
+  textarea,
+  .public-cart-lines input,
+  .palette-search input {
+    font-size: max(16px, 1em);
+  }
+
+  html {
+    scroll-padding-bottom: 128px;
+  }
+}
+
+/* Sem hover de verdade: nada de estado "grudado" após o toque. */
+@media (hover: none) {
+  .button:hover:not(:disabled),
+  .shortcut-card:hover,
+  .kpi-card-button:hover,
+  .chooser-card:hover,
+  .pdv-table-card:hover:not(:disabled),
+  .product-option:hover,
+  .accent-swatch:hover:not(:disabled),
+  .tenant-card:hover {
+    transform: none;
+  }
+
+  .nav-item:hover {
+    transform: none;
+  }
+
+  .map-table:hover {
+    scale: 1;
+  }
+
+  .icon-button:hover {
+    transform: none;
+  }
+
+  .qty-button:hover:not(:disabled) {
+    transform: none;
+  }
+}
+
+/* ---------- Movimento reduzido (reforço final) ---------- */
+
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+
+  .skeleton-block,
+  .splash .logo-mark,
+  .state-illustration,
+  .live-pill-on .live-dot,
+  .tracking-step-current .tracking-dot {
+    animation: none;
+  }
+
+  .map-table.status-bill_requested,
+  .pdv-table-card.status-bill_requested,
+  .map-table-alert,
+  .pdv-table-card-alert-critical,
+  .kds-card-late,
+  .delivery-card-late {
+    animation: none;
+    scale: 1;
+  }
+}
+
+/* ---------- Cores forçadas (alto contraste do Windows) ---------- */
+
+@media (forced-colors: active) {
+  .card,
+  .kpi-card,
+  .summary-card,
+  .item-row,
+  .kds-card,
+  .delivery-card,
+  .public-product,
+  .modal,
+  .mobile-nav,
+  .sidebar {
+    border: 1px solid CanvasText;
+    box-shadow: none;
+  }
+
+  .button,
+  .chip,
+  .tab,
+  .segmented button,
+  .field input,
+  .field select,
+  .field textarea {
+    border: 1px solid ButtonText;
+  }
+
+  :focus-visible {
+    outline: 3px solid Highlight;
+    box-shadow: none;
+  }
+
+  /* Status continua legível pelo rótulo; a cor semântica é mantida. */
+  .status-dot,
+  .map-table,
+  .pdv-table-card {
+    forced-color-adjust: none;
+  }
+}
+
+/* ---------- Impressão ---------- */
+
+@media print {
+  .mobile-nav,
+  .mobile-topbar,
+  .toast-stack,
+  .public-footer,
+  .public-category-nav {
+    display: none !important;
+  }
+
+  .shell-content {
+    max-width: none;
+    padding: 0;
+  }
+
+  .item-list > .item-row,
+  .kds-card,
+  .delivery-card {
+    content-visibility: visible;
+  }
 }

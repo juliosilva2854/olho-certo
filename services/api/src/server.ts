@@ -44,6 +44,7 @@ const app = buildApp(store, {
   resolvedAlertRetentionDays: config.resolvedAlertRetentionDays,
   auditRetentionDays: config.auditRetentionDays,
   trustProxy: config.trustProxy,
+  googleAuth: config.googleAuth,
   logger: true,
 });
 await app.listen({ port: config.port, host: config.host });

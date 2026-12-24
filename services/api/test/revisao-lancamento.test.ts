@@ -12,8 +12,13 @@ import { MemoryStore } from "../src/memory-store.js";
 type App = ReturnType<typeof buildApp>;
 type Auth = Record<string, string>;
 
+// Admin dos testes: cadastro por senha NÃO promove mais (0014 —
+// só login Google verificado). O helper promove direto no store
+// p/ simular o admin que já entrou com Google antes.
+let currentStore: MemoryStore;
 function setup(extra: object = {}) {
   const store = new MemoryStore();
+  currentStore = store;
   const app = buildApp(store, {
     jwtSecret: "segredo-de-teste-com-32-caracteres!!",
     platformAdminEmails: ["admin@exemplo.com"],
@@ -35,6 +40,10 @@ async function register(app: App, tenantName = "Bar do Julio", email?: string) {
   });
   assert.equal(res.statusCode, 201, res.body);
   const body = res.json();
+  if (finalEmail === "admin@exemplo.com") {
+    await currentStore.setPlatformRole(body.user.id, "admin");
+    body.user.platformRole = "admin";
+  }
   return {
     ...body, email: finalEmail,
     auth: { authorization: `Bearer ${body.accessToken}` } as Auth,

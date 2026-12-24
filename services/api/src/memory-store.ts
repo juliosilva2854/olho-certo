@@ -26,7 +26,8 @@ import type {
   CashMovement, CashMovementKind, CashSession, DashboardRange,
   CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
   FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
-  IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberInvite,
+  GoogleLoginTicket, IntegrationInput, IntegrationType, ItemStatus,
+  KdsItemView, MemberInvite,
   MemberView, Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
   PasswordReset, PlatformRole, RecoveryCode, RetentionPruneResult,
   UserTotp,
@@ -83,6 +84,7 @@ export class MemoryStore implements Store {
   fiscalDocuments: FiscalDocument[] = [];
   printJobs: PrintJob[] = [];
   memberInvites: MemberInvite[] = [];
+  googleTickets: GoogleLoginTicket[] = [];
   passwordResets: PasswordReset[] = [];
   userTotps = new Map<string, UserTotp>();
   recoveryCodes: RecoveryCode[] = [];
@@ -152,6 +154,7 @@ export class MemoryStore implements Store {
     const user: User = {
       id: randomUUID(), email: input.email, name: input.name,
       passwordHash: input.passwordHash, platformRole: "none",
+      googleSub: null, emailVerifiedAt: null,
       createdAt: now,
     };
     const tenant: Tenant = {
@@ -173,6 +176,75 @@ export class MemoryStore implements Store {
     return [...this.users.values()].find((u) => u.email === email) ?? null;
   }
   async findUserById(id: string) { return this.users.get(id) ?? null; }
+
+  async findUserByGoogleSub(googleSub: string) {
+    return [...this.users.values()]
+      .find((u) => u.googleSub === googleSub) ?? null;
+  }
+
+  async createGoogleUser(input: {
+    email: string; name: string; passwordHash: string;
+    googleSub: string; emailVerifiedAt: Date;
+  }) {
+    if ([...this.users.values()].some((u) =>
+        u.email === input.email || u.googleSub === input.googleSub))
+      throw conflict("Conta já existe para este e-mail ou Google");
+    const user: User = {
+      id: randomUUID(), email: input.email, name: input.name,
+      passwordHash: input.passwordHash, platformRole: "none",
+      googleSub: input.googleSub,
+      emailVerifiedAt: input.emailVerifiedAt,
+      createdAt: new Date(),
+    };
+    this.users.set(user.id, user);
+    return { ...user };
+  }
+
+  async linkGoogleAccount(
+    userId: string, googleSub: string, emailVerifiedAt: Date,
+  ) {
+    const user = this.users.get(userId);
+    if (!user) return null;
+    if (user.googleSub && user.googleSub !== googleSub)
+      throw conflict(
+        "Esta conta já está vinculada a outra conta Google");
+    const other = [...this.users.values()].find(
+      (u) => u.id !== userId && u.googleSub === googleSub);
+    if (other)
+      throw conflict(
+        "Esta conta Google já está vinculada a outro usuário");
+    user.googleSub = googleSub;
+    user.emailVerifiedAt = emailVerifiedAt;
+    return { ...user };
+  }
+
+  async createGoogleLoginTicket(input: {
+    tokenHash: string; kind: GoogleLoginTicket["kind"];
+    userId: string | null; googleSub: string; email: string;
+    name: string; app: "web" | "admin"; expiresAt: Date;
+  }) {
+    const ticket: GoogleLoginTicket = {
+      id: randomUUID(), ...input, usedAt: null, createdAt: new Date(),
+    };
+    this.googleTickets.push(ticket);
+    return { ...ticket };
+  }
+
+  async peekGoogleLoginTicket(tokenHash: string, now: Date) {
+    const ticket = this.googleTickets.find(
+      (t) => t.tokenHash === tokenHash && !t.usedAt &&
+        t.expiresAt.getTime() > now.getTime());
+    return ticket ? { ...ticket } : null;
+  }
+
+  async consumeGoogleLoginTicket(id: string, now: Date) {
+    const ticket = this.googleTickets.find((t) => t.id === id);
+    if (!ticket || ticket.usedAt ||
+        ticket.expiresAt.getTime() <= now.getTime())
+      return false;
+    ticket.usedAt = now;
+    return true;
+  }
 
   async listTenantsForUser(userId: string) {
     return this.memberships
@@ -1756,6 +1828,13 @@ export class MemoryStore implements Store {
     return { invite: { ...invite }, membership: { ...membership } };
   }
 
+  async consumeMemberInvite(inviteId: string) {
+    const invite = this.memberInvites.find((i) => i.id === inviteId);
+    if (!invite || !this.invitePending(invite)) return false;
+    invite.usedAt = new Date();
+    return true;
+  }
+
   async createPasswordReset(
     userId: string, tokenHash: string, expiresAt: Date,
   ) {
@@ -1898,6 +1977,9 @@ export class MemoryStore implements Store {
     const invites = prune(this.memberInvites,
       (i) => !i.usedAt && !i.revokedAt && i.expiresAt > input.now);
     this.memberInvites = invites.kept;
+    const googleTickets = prune(this.googleTickets,
+      (t) => !t.usedAt && t.expiresAt > input.now);
+    this.googleTickets = googleTickets.kept;
     return {
       occupancyEvents: occupancy.removed,
       resolvedAlerts: alerts.removed,
@@ -1906,6 +1988,7 @@ export class MemoryStore implements Store {
       expiredRefreshTokens,
       expiredPasswordResets: resets.removed,
       expiredInvites: invites.removed,
+      expiredGoogleTickets: googleTickets.removed,
     };
   }
 

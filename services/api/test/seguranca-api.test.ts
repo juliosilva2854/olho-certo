@@ -23,8 +23,13 @@ import {
 type App = ReturnType<typeof buildApp>;
 type Auth = Record<string, string>;
 
+// Admin dos testes: cadastro por senha NÃO promove mais (0014 —
+// só login Google verificado). O helper promove direto no store
+// p/ simular o admin que já entrou com Google antes.
+let currentStore: MemoryStore;
 function setup(extra: object = {}) {
   const store = new MemoryStore();
+  currentStore = store;
   const app = buildApp(store, {
     jwtSecret: "segredo-de-teste-com-32-caracteres!!",
     platformAdminEmails: ["admin@exemplo.com"],
@@ -46,6 +51,10 @@ async function register(app: App, tenantName = "Bar Seguro", email?: string) {
   });
   assert.equal(res.statusCode, 201, res.body);
   const body = res.json();
+  if (finalEmail === "admin@exemplo.com") {
+    await currentStore.setPlatformRole(body.user.id, "admin");
+    body.user.platformRole = "admin";
+  }
   return {
     ...body, email: finalEmail,
     auth: { authorization: `Bearer ${body.accessToken}` } as Auth,
@@ -75,7 +84,7 @@ test("PIN: força bruta trava por IP e pelo estabelecimento (IP rotativo não fu
   const set = await app.inject({
     method: "PUT",
     url: `/tenants/${owner.tenant.id}/members/${waiter.user.id}/pin`,
-    headers: owner.auth, payload: { pin: "4821" },
+    headers: owner.auth, payload: { pin: "48214821" },
   });
   assert.equal(set.statusCode, 200, set.body);
   const slug = owner.tenant.slug;
@@ -86,17 +95,17 @@ test("PIN: força bruta trava por IP e pelo estabelecimento (IP rotativo não fu
 
   // 10 falhas do mesmo IP: nem o PIN certo entra mais (429).
   for (let i = 0; i < 10; i++)
-    assert.equal((await attempt("0000", "10.0.0.1")).statusCode, 401);
-  assert.equal((await attempt("4821", "10.0.0.1")).statusCode, 429);
+    assert.equal((await attempt("00000000", "10.0.0.1")).statusCode, 401);
+  assert.equal((await attempt("48214821", "10.0.0.1")).statusCode, 429);
   // Outro IP ainda entra (teto do estabelecimento não atingido).
-  assert.equal((await attempt("4821", "10.0.0.2")).statusCode, 200);
+  assert.equal((await attempt("48214821", "10.0.0.2")).statusCode, 200);
 
   // Falhas distribuídas somam no teto do estabelecimento (20):
   // 10 já foram; mais 10 de IPs variados travam p/ todo mundo.
   for (let i = 0; i < 10; i++)
     assert.equal(
-      (await attempt("0000", `10.0.1.${i}`)).statusCode, 401);
-  assert.equal((await attempt("4821", "10.0.9.9")).statusCode, 429);
+      (await attempt("00000000", `10.0.1.${i}`)).statusCode, 401);
+  assert.equal((await attempt("48214821", "10.0.9.9")).statusCode, 429);
   await app.close();
 });
 
@@ -188,10 +197,10 @@ test("sessão PIN não cria tenant, não aceita convite e só lista o próprio t
   await app.inject({
     method: "PUT",
     url: `/tenants/${owner.tenant.id}/members/${waiter.user.id}/pin`,
-    headers: owner.auth, payload: { pin: "4821" },
+    headers: owner.auth, payload: { pin: "48214821" },
   });
   const pinLogin = await post(app, "/auth/pin-login", undefined,
-    { tenantSlug: owner.tenant.slug, pin: "4821" });
+    { tenantSlug: owner.tenant.slug, pin: "48214821" });
   assert.equal(pinLogin.statusCode, 200, pinLogin.body);
   const pinAuth = {
     authorization: `Bearer ${pinLogin.json().accessToken}`,

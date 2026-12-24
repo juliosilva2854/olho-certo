@@ -11,6 +11,9 @@ import { warmPublicBaseUrl } from "./public-url";
 // inteiro, e a equipe não baixa o cardápio público no login.
 const InvitePage = lazy(() =>
   import("./pages/PublicAuthPages").then((m) => ({ default: m.InvitePage })));
+const GoogleCallbackPage = lazy(() =>
+  import("./pages/AuthPage").then(
+    (m) => ({ default: m.GoogleCallbackPage })));
 const ResetPasswordPage = lazy(() =>
   import("./pages/PublicAuthPages").then(
     (m) => ({ default: m.ResetPasswordPage })));
@@ -37,6 +40,7 @@ if (!root) throw new Error("Elemento #root não encontrado");
 // - /delivery/:token/orders/:trackingToken — acompanhamento do pedido.
 // - /acompanhar/:codigo — link antigo, sem os tokens: explica e orienta.
 // - /convite/:token — convite de equipe (login/cadastro embutido).
+// - /auth/google — retorno do login com Google (?ticket/?error).
 // - /redefinir-senha/:token — link do "esqueci minha senha". A API monta
 //   o link do e-mail como /reset-password?token=..., então esse formato
 //   também é aceito (mesma página) para o link enviado funcionar.
@@ -50,6 +54,7 @@ const publicDeliveryTrackingMatch = pathname.match(
 const publicDeliveryMatch = pathname.match(/^\/delivery\/([^/]+)\/?$/);
 const publicTrackingMatch = pathname.match(/^\/acompanhar\/([^/]+)\/?$/);
 const inviteMatch = pathname.match(/^\/convite\/([^/]+)\/?$/);
+const googleCallbackMatch = pathname.match(/^\/auth\/google\/?$/);
 const resetMatch =
   pathname.match(/^\/(?:redefinir-senha|reset-password)\/([^/]+)\/?$/) ??
   (pathname === "/reset-password" || pathname === "/redefinir-senha"
@@ -59,7 +64,8 @@ const resetMatch =
 const isKnownRoute =
   pathname === "/" ||
   publicMenuMatch || publicDeliveryTrackingMatch || publicDeliveryMatch ||
-  publicTrackingMatch || inviteMatch || resetMatch?.[1];
+  publicTrackingMatch || inviteMatch || googleCallbackMatch ||
+  resetMatch?.[1];
 
 function NotFoundPage() {
   return (
@@ -103,7 +109,9 @@ createRoot(root).render(
       ) : (
         <AuthProvider>
           <AppearanceProvider>
-            {inviteMatch?.[1] ? (
+            {googleCallbackMatch ? (
+              <GoogleCallbackPage />
+            ) : inviteMatch?.[1] ? (
               <InvitePage token={decodeURIComponent(inviteMatch[1])} />
             ) : resetMatch?.[1] ? (
               <ResetPasswordPage token={decodeURIComponent(resetMatch[1])} />
