@@ -314,15 +314,18 @@ export function computeAccounts(
   };
 }
 
-const csvField = (value: string | number): string => {
+export const csvField = (value: string | number): string => {
   let text = String(value);
   // Injeção de fórmula (CSV injection): nome de cliente/categoria
   // começando com = + - @ (ou tab/CR antes) viraria fórmula ao abrir
   // no Excel/Sheets. Prefixo "'" neutraliza sem mudar o texto visível.
-  if (/^[\t\r ]*[=+\-@]/.test(text)) text = `'${text}`;
+  // Número puro (ex.: -7000, -70,00) não é fórmula: sem o apóstrofo
+  // a planilha lê como número e a soma do contador fecha.
+  if (/^[\t\r ]*[=+\-@]/.test(text) &&
+      !/^-?\d+([.,]\d+)?$/.test(text)) text = `'${text}`;
   return /[";\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 };
-const reais = (cents: number) =>
+export const reais = (cents: number) =>
   (cents / 100).toFixed(2).replace(".", ",");
 
 /**

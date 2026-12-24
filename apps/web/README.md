@@ -38,6 +38,7 @@ npm run dev         # desenvolvimento com HMR (porta 5173)
 npm run typecheck   # tsc --noEmit
 npm run build       # typecheck + build de produção em dist/
 npm run preview     # serve o dist/ na porta 5173
+npm test            # fila offline + service worker (node:test)
 ```
 
 ## O que tem (fase 2)
@@ -339,6 +340,9 @@ src/resources.ts    chamadas tipadas (catálogo/salão/equipe/comandas/KDS/
                     caixa/QR/cardápio público/ticket SSE/dashboard/
                     admin/convites/senha/settings/preferences/câmeras/
                     zonas/regras/alertas/ocupação/edge/simulador)
+src/offline/        fila offline (queue-core puro + IndexedDB + motor
+                    de sincronização + indicador/painel), public/sw.js
+                    e manifest do PWA
 src/delivery-context.tsx  pedidos de delivery no shell: badge do menu
                     e toast de pedido novo (delivery.updated)
 src/alerts-context.tsx  alertas em aberto no shell: badge do menu,
@@ -373,9 +377,14 @@ src/styles.css      identidade visual completa (CSS próprio)
   `/reset-password?token=...`; ao hospedar, o servidor precisa devolver
   o `index.html` para esses caminhos (fallback de SPA), senão QR,
   convite e link de senha abrem 404.
-- Ainda não é PWA/offline-first — a fila local desenhada na arquitetura
-  entra numa fase seguinte. Sem rede, o tempo real cai para polling e as
-  telas mostram o erro da API.
+- **PWA/offline-first** — manifest instalável + service worker (só
+  shell; nunca API/token), cache de leitura por tenant e fila local
+  em IndexedDB p/ abrir comanda mesa/balcão, lançar item, pedir conta
+  e fechar em dinheiro/manual sem conexão, com indicador/painel de
+  sincronização e conflito visível p/ revisão. Instalação e reabrir
+  offline exigem contexto seguro (HTTPS/localhost); em http na rede
+  local a fila funciona com a aba aberta. Detalhes e limites em
+  [`../../docs/offline-pwa.md`](../../docs/offline-pwa.md).
 - A URL de snapshot do editor de zonas é só para desenhar por cima na
   sessão: não é salva nem enviada à API, e precisa estar acessível do
   navegador de quem desenha. Sem snapshot, o salão desenhado serve de

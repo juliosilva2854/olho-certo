@@ -6,7 +6,49 @@ Takeat, Sischef, Colibri/TOTVS) e com um diferencial: **visão computacional no
 salão** para detectar mesa vaga, cliente esperando, mesa pedindo atenção e
 outros eventos, cruzando câmera + estado do pedido no PDV.
 
-> Status: **Cardápio interativo configurável** (coletivo × individual
+> Status: **Relatórios do dono + pacote do contador** (motivo
+> obrigatório em cancelamento de item/comanda/delivery e desconto
+> manual acima de limite configurável — padrão 10% do subtotal —,
+> gravado com autor/papel; tela Gestão → Relatórios só dono/gerente
+> com período configurável e comparativo: curva ABC, pico hora × dia
+> da semana, desempenho por garçom/atendente, cancelamentos/descontos
+> com motivo, tempo de mesa e giro, margem por produto preço × CMV
+> da ficha e vendas por canal; CSV por relatório sem injeção de
+> fórmula; pacote mensal do contador em ZIP com 8 CSVs + README
+> avisando que o fiscal é **simulado, sem valor fiscal**, download
+> auditado; migration 0019; ver `docs/relatorios-contador.md`) sobre
+> **Fidelidade e cupons** (pontos por real com ganho
+> automático ao fechar comanda identificada por telefone — PDV, QR e
+> delivery —, resgate como desconto, expiração por lote FIFO, cupons
+> com validade/limites/canal/primeira compra/aniversário validados
+> no servidor, snapshot na comanda, saldo público só com telefone +
+> código de acesso anti-enumeração, clientes sumidos com cupom de
+> retorno único + mensagem pronta; offline não valida cupom/pontos;
+> migration 0018; ver `docs/fidelidade-cupons.md`) sobre
+> **Reservas e fila de espera** (link público/QR da porta
+> p/ reservar com disponibilidade real por janela de capacidade e
+> entrar na fila virtual; agenda da equipe com
+> confirmar/recusar/sentar abrindo comanda/no-show com tolerância,
+> fila presencial+virtual com posição/estimativa/chamar próximo,
+> sugestão da câmera quando a mesa vaga — confirmação humana
+> sempre; confirmação/lembrete/chamada **simulados** registrados;
+> migration 0017; ver `docs/reservas-fila.md`) sobre
+> **Adicionais, opções e combos** (grupos de
+> modificadores por produto/categoria com obrigatório/min/máx e
+> opção precificada, combo com preço fechado + componentes fixos e
+> slots de escolha, pizza meio a meio maior/média configurável por
+> casa/sabor com observação por metade; validação e preço sempre
+> no servidor, snapshot no item, KDS/impressão com escolhas, baixa
+> de estoque de componentes/metades/ficha da opção; vale no PDV,
+> QR coletivo/individual, delivery próprio e offline;
+> migration 0016; ver `docs/adicionais-combos.md`) sobre o
+> **Offline-first (PWA)** (app do cliente instalável,
+> service worker + cache de leitura por tenant, fila local em
+> IndexedDB p/ abrir comanda mesa/balcão, lançar item, pedir conta
+> e fechar em dinheiro/manual sem conexão, sincronização em ordem
+> com deduplicação por `client_operation_id` e conflito visível p/
+> revisão; migration 0015; ver `docs/offline-pwa.md`) sobre o
+> **Cardápio interativo configurável** (coletivo × individual
 > × ambos, comanda por pessoa, Pix simulado pelo celular, folha de
 > QRs p/ imprimir; migration 0011; ver
 > `docs/cardapio-interativo.md`) sobre o **Painel Plataforma
@@ -37,13 +79,15 @@ outros eventos, cruzando câmera + estado do pedido no PDV.
 > (sandbox)**: nenhum provedor real conectado, nenhuma nota com valor
 > fiscal). Dashboard interativo do estabelecimento, admin do SaaS
 > (planos/status, suspender/reativar), convite de membro por link e
-> recuperação de senha. 111 testes de API + 27 do camera-edge passando.
+> recuperação de senha. 196 testes de API + 16 do web (fila offline/SW/opções) + 27 do camera-edge passando.
 Nome de trabalho:
 > **Olho Certo** ("Seu salão, no olho certo."). Arquitetura e roadmap:
 > [`docs/arquitetura.md`](docs/arquitetura.md); adaptadores:
 > [`docs/integracoes.md`](docs/integracoes.md); delivery/estoque/
 > financeiro: [`docs/delivery-estoque-financeiro.md`](docs/delivery-estoque-financeiro.md);
 > gestão: [`docs/admin-e-dashboard.md`](docs/admin-e-dashboard.md);
+> fidelidade/cupons: [`docs/fidelidade-cupons.md`](docs/fidelidade-cupons.md);
+> relatórios/contador: [`docs/relatorios-contador.md`](docs/relatorios-contador.md);
 painel do vendedor: [`docs/plataforma-vendedor.md`](docs/plataforma-vendedor.md).
 
 ## Princípios
@@ -139,7 +183,7 @@ separada, `apps/admin` — não é uma aba do sistema do cliente).
 # terminal 1 — API (Node 24 + Fastify + PostgreSQL 16)
 cd services/api
 npm ci                                    # instala exatamente o package-lock
-npm test                                  # 111 testes, store em memória
+npm test                                  # 196 testes, store em memória
 cp .env.example .env                      # ajuste DATABASE_URL e gere um JWT_SECRET forte (openssl rand -hex 32)
 set -a; . ./.env; set +a                  # carrega o .env (só o SEU .env: ele é executado pelo shell)
 npm run migrate && npm run dev            # http://localhost:3333/health
@@ -196,6 +240,25 @@ Para parar tudo (API, web, painel master e banco):
 na máquina: [Node.js 24 LTS](https://nodejs.org),
 [Docker Desktop](https://www.docker.com/products/docker-desktop) aberto
 e, para atualizar pelo iniciador, [Git](https://git-scm.com/download/win).
+
+**Se o banco não subir:** o iniciador confere se o Docker Desktop está
+respondendo (daemon parado → ele orienta abrir e espera você confirmar
+para tentar de novo), detecta **outra cópia do projeto ocupando a porta
+5432** (ex.: pasta de um ZIP antigo com o banco ainda ligado), mostra
+nome/pasta desse container e **pergunta antes** de parar ele — parar
+não apaga dados nem volume, e ele pode ser religado depois com
+`docker start <nome>` ou pelo iniciador daquela pasta. Programa fora do
+Docker na 5432 (ex.: PostgreSQL instalado direto no Windows) também é
+identificado, com orientação, sem encerrar nada sozinho. A prontidão do
+banco é medida por conexão TCP real em `127.0.0.1:5432` (protocolo do
+Postgres) e pelo healthcheck do container — não só pelo
+`docker compose exec pg_isready`, que já falhou no PowerShell 5.1 com o
+Postgres pronto; o erro dessa sonda é mostrado uma vez, como
+diagnóstico, e não trava a subida. Se o container morrer ou ficar
+reiniciando, o iniciador falha cedo em vez de esperar 90 s; em qualquer
+falha do banco ele mostra automaticamente `docker compose ps` e as
+últimas 40 linhas de `docker compose logs db`, com o que fazer, antes
+de pausar.
 
 ## Segurança (rede local × produção)
 

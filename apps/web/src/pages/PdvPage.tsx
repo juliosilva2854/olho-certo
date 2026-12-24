@@ -16,6 +16,8 @@ import {
   useToast,
 } from "../components";
 import { Icon } from "../icons";
+import { useOffline } from "../offline/offline-context";
+import { isOffline } from "../offline/sync";
 import {
   elapsedSecondsSince, formatElapsed, formatPrice, plural,
 } from "../lib";
@@ -48,6 +50,8 @@ type CounterOrderType = Exclude<OrderType, "table">;
 export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
   const { activeTenant } = useAuth();
   const toast = useToast();
+  const offlineState = useOffline();
+  const offline = isOffline(offlineState);
   const { alertsByTable } = useSalonAlerts();
   const now = useNow(5000);
   const tenantId = activeTenant?.id;
@@ -93,6 +97,16 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  useEffect(() => {
+    const onSynced = () => {
+      void load();
+      setRefreshKey((k) => k + 1);
+    };
+    window.addEventListener("olho-certo:offline-synced", onSynced);
+    return () =>
+      window.removeEventListener("olho-certo:offline-synced", onSynced);
   }, [load]);
 
   const connected = useTenantEvents(tenantId, {
@@ -201,6 +215,9 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
     setBusyTableId(table.id);
     try {
       const order = await createOrder(tenantId, { type: "table", tableId: table.id });
+      if (order.id.startsWith("local:"))
+        toast("info",
+          `${table.label} aberta offline — sincroniza quando a conexão voltar.`);
       setOpenOrderId(order.id);
       void load();
     } catch (err) {
@@ -287,6 +304,19 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
         </div>
       </header>
 
+      {offline && (
+        <p className="alert alert-warning" role="status">
+          Sem conexão com o servidor: mesas e balcão funcionam offline
+          e sincronizam depois
+          {offlineState.pending.length > 0
+            ? ` (${offlineState.pending.length} ` +
+              `${offlineState.pending.length === 1 ? "operação" : "operações"} na fila)`
+            : ""}
+          . Retirada, delivery, Pix/cartão, fiscal e câmeras precisam
+          de conexão.
+        </p>
+      )}
+
       {error && !tables ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !areas || !tables || !orders ? (
@@ -309,6 +339,10 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                 key={type}
                 type="button"
                 className="button button-secondary"
+                disabled={offline && type !== "counter"}
+                title={offline && type !== "counter"
+                  ? "Retirada/delivery não abrem offline"
+                  : undefined}
                 onClick={() => setCreatingType(type)}
               >
                 <Icon name="plus" size={17} /> Comanda {ORDER_TYPE_LABELS[type].toLowerCase()}
@@ -471,6 +505,8 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                               há{" "}
                               {formatElapsed(elapsedSecondsSince(order.openedAt, now))}
                               {order.customerName ? ` · ${order.customerName}` : ""}
+                              {(order as { pendingSync?: boolean }).pendingSync
+                                ? " · aguardando sincronização" : ""}
                             </span>
                           </>
                         ) : (
@@ -508,6 +544,10 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                         <button
                           type="button"
                           className="button button-small button-primary"
+                          disabled={offline}
+                          title={offline
+                            ? "Fechar a mesa inteira precisa de conexão; feche comanda a comanda em dinheiro/manual"
+                            : undefined}
                           onClick={() => setClosingTable(table)}
                         >
                           Fechar mesa inteira
@@ -588,6 +628,8 @@ export function PdvPage({ onNavigate }: { onNavigate: (page: Page) => void }) {
                         {order.itemCount} {order.itemCount === 1 ? "item" : "itens"} · há{" "}
                         {formatElapsed(elapsedSecondsSince(order.openedAt, now))}
                         {order.billRequestedAt ? " · conta pedida" : ""}
+                        {(order as { pendingSync?: boolean }).pendingSync
+                          ? " · aguardando sincronização" : ""}
                       </span>
                     </div>
                     <span className="price">{formatPrice(order.totalCents)}</span>

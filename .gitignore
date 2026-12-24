@@ -20,3 +20,6 @@ services/camera-edge/config.json
 *.key
 *.p12
 *.pfx
+# Ícones PNG do PWA: gerados por apps/web/scripts/gerar-icones.mjs
+# (predev/prebuild e iniciador) a partir do desenho do logo.
+apps/web/public/icons/*.png

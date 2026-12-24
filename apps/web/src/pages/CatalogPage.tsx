@@ -25,14 +25,19 @@ import {
   updateProduct,
 } from "../resources";
 import {
+  PIZZA_PRICING_LABELS,
+  PRODUCT_KIND_LABELS,
   STATION_LABELS,
   canWrite,
   type Category,
+  type PizzaPricingMode,
   type Product,
+  type ProductKind,
   type Station,
 } from "../types";
+import { ComboFormModal, ModifierGroupsPanel } from "./CatalogOptions";
 
-type Tab = "categories" | "products";
+type Tab = "categories" | "products" | "options";
 
 export function CatalogPage() {
   const { activeTenant } = useAuth();
@@ -53,6 +58,7 @@ export function CatalogPage() {
   const [productForm, setProductForm] = useState<Product | "new" | null>(null);
   const [deletingCategory, setDeletingCategory] = useState<Category | null>(null);
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
+  const [comboProduct, setComboProduct] = useState<Product | null>(null);
 
   const load = useCallback(async () => {
     if (!tenantId) return;
@@ -182,12 +188,29 @@ export function CatalogPage() {
         >
           Categorias{categories ? ` (${categories.length})` : ""}
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === "options"}
+          className={tab === "options" ? "tab active" : "tab"}
+          onClick={() => setTab("options")}
+        >
+          Adicionais e combos
+        </button>
       </div>
 
       {error ? (
         <ErrorState message={error} onRetry={() => void load()} />
       ) : !categories || !products ? (
         <SkeletonList rows={5} label="Carregando o catálogo…" />
+      ) : tab === "options" ? (
+        <ModifierGroupsPanel
+          tenantId={tenantId}
+          writable={writable}
+          products={products}
+          categories={categories}
+          onChanged={() => void load()}
+        />
       ) : tab === "categories" ? (
         categories.length === 0 ? (
           <EmptyState
@@ -312,6 +335,11 @@ export function CatalogPage() {
                     <strong>{product.name}</strong>
                     <span className="item-meta">
                       {categoryName(product.categoryId)} · {STATION_LABELS[product.station]}
+                      {(product.kind ?? "standard") !== "standard"
+                        ? ` · ${PRODUCT_KIND_LABELS[product.kind ?? "standard"]}` : ""}
+                      {(product.modifierGroups?.length ?? 0) > 0
+                        ? ` · ${product.modifierGroups?.length} grupo(s) de adicionais`
+                        : ""}
                       {product.description ? ` · ${product.description}` : ""}
                       {product.ncm ? ` · NCM ${product.ncm}` : ""}
                     </span>
@@ -322,6 +350,11 @@ export function CatalogPage() {
                   </span>
                   {writable && (
                     <div className="item-actions">
+                      {product.kind === "combo" && (
+                        <button type="button" className="button button-small button-ghost" onClick={() => setComboProduct(product)}>
+                          Componentes do combo
+                        </button>
+                      )}
                       <button type="button" className="button button-small button-ghost" onClick={() => setProductForm(product)}>
                         <Icon name="edit" size={15} /> Editar
                       </button>
@@ -363,6 +396,16 @@ export function CatalogPage() {
             setProductForm(null);
             void load();
           }}
+        />
+      )}
+
+      {comboProduct && products && (
+        <ComboFormModal
+          tenantId={tenantId}
+          product={comboProduct}
+          products={products}
+          onClose={() => setComboProduct(null)}
+          onChanged={() => void load()}
         />
       )}
 
@@ -553,6 +596,9 @@ function ProductForm({
   const [description, setDescription] = useState(product?.description ?? "");
   const [price, setPrice] = useState(product ? centsToInput(product.priceCents) : "");
   const [station, setStation] = useState<Station>(product?.station ?? "kitchen");
+  const [kind, setKind] = useState<ProductKind>(product?.kind ?? "standard");
+  const [pizzaPricing, setPizzaPricing] = useState<string>(
+    product?.pizzaPricingMode ?? "inherit");
   const [imageUrl, setImageUrl] = useState(product?.imageUrl ?? "");
   const [active, setActive] = useState(product?.active ?? true);
   const [fiscal, setFiscal] = useState({
@@ -580,6 +626,9 @@ function ProductForm({
         description: description.trim() ? description.trim() : null,
         priceCents,
         station,
+        kind,
+        pizzaPricingMode: kind === "pizza" && pizzaPricing !== "inherit"
+          ? (pizzaPricing as PizzaPricingMode) : null,
         active,
         imageUrl: imageUrl.trim() ? imageUrl.trim() : null,
         ncm: fiscal.ncm.trim() || null,
@@ -657,6 +706,35 @@ function ProductForm({
             />
           )}
         </label>
+        <div className="form-row">
+          <label className="field">
+            <span>Tipo do produto</span>
+            <select value={kind} onChange={(e) => setKind(e.target.value as ProductKind)}>
+              {(Object.keys(PRODUCT_KIND_LABELS) as ProductKind[]).map((k) => (
+                <option key={k} value={k}>{PRODUCT_KIND_LABELS[k]}</option>
+              ))}
+            </select>
+            <small>
+              {kind === "combo"
+                ? "Preço fechado; monte os componentes/escolhas no botão “Componentes do combo” da lista."
+                : kind === "pizza"
+                  ? "Sabor de pizza: o cliente pode pedir inteira ou meio a meio com outro sabor."
+                  : "Produto comum do cardápio."}
+            </small>
+          </label>
+          {kind === "pizza" && (
+            <label className="field">
+              <span>Meio a meio: preço</span>
+              <select value={pizzaPricing} onChange={(e) => setPizzaPricing(e.target.value)}>
+                <option value="inherit">Regra da casa (Configurações)</option>
+                {(Object.keys(PIZZA_PRICING_LABELS) as PizzaPricingMode[]).map((m) => (
+                  <option key={m} value={m}>{PIZZA_PRICING_LABELS[m]}</option>
+                ))}
+              </select>
+              <small>Vale quando este sabor é a base do meio a meio.</small>
+            </label>
+          )}
+        </div>
         <label className="field">
           <span>Praça de preparo</span>
           <select value={station} onChange={(e) => setStation(e.target.value as Station)}>

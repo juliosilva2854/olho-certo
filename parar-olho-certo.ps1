@@ -4,6 +4,8 @@
 # PIDs salvos em logs\api.pid, logs\web.pid e logs\admin.pid; se o
 # arquivo sumiu, procura quem esta nas portas 3333/5173/5174 e so encerra se for processo deste
 # projeto) e para o banco no Docker (os dados ficam no volume).
+# Se outro container continuar na porta 5432 (copia antiga do
+# projeto), avisa no fim, sem parar nada de outra pasta sozinho.
 # Textos sem acento de proposito (PowerShell 5.1 sem BOM le como ANSI).
 
 $ErrorActionPreference = "Continue"
@@ -109,6 +111,30 @@ if (-not (Test-Path (Join-Path $root "docker-compose.yml"))) {
     } else {
         Write-Host "Banco parado. Os dados ficam guardados no volume do Docker." -ForegroundColor Green
     }
+}
+
+# Outra copia do projeto pode continuar com a porta 5432 mesmo
+# depois de parar esta pasta. So avisa (quem pergunta antes de
+# parar container antigo e o iniciador); nada e encerrado aqui.
+if ($null -ne (Get-Command docker -ErrorAction SilentlyContinue)) {
+    try {
+        $linhasDocker = & docker ps --format "{{.Names}}|{{.Ports}}" 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            foreach ($linhaDocker in @($linhasDocker)) {
+                $partesDocker = "$linhaDocker" -split '\|', 2
+                if ($partesDocker.Count -ge 2 -and
+                    $partesDocker[1] -match '(^|[^0-9])5432->') {
+                    $nomeContainer = $partesDocker[0].Trim()
+                    Write-Host ""
+                    Write-Host "Aviso: o container '$nomeContainer' continua usando a porta 5432." -ForegroundColor Yellow
+                    Write-Host "Se ele for de uma copia antiga do projeto (outra pasta), o"
+                    Write-Host "iniciador desta copia detecta e pergunta antes de parar ele."
+                    Write-Host "Manualmente seria: docker stop $nomeContainer"
+                    Write-Host "(parar nao apaga dados nem volume)."
+                }
+            }
+        }
+    } catch { }
 }
 
 Write-Host ""

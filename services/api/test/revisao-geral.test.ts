@@ -97,7 +97,7 @@ test("excluir mesa com comanda no histórico é 409 (não 500 no Postgres)", asy
   // Mesmo depois de cancelar a comanda, o histórico segura a mesa.
   await app.inject({
     method: "POST", url: `${T}/orders/${order.id}/cancel`,
-    headers, payload: {},
+    headers, payload: { reasonCode: "cliente_desistiu" },
   });
   assert.equal((await app.inject({
     method: "DELETE", url: `${T}/tables/${table.id}`, headers,
@@ -241,7 +241,7 @@ test("percentuais são arredondados p/ 2 casas (numeric(5,2))", async () => {
   const closed = await app.inject({
     method: "POST", url: `${T}/orders/${order.id}/close`, headers,
     payload: {
-      discountPercent: 33.333,
+      discountPercent: 33.333, discountReasonCode: "cortesia",
       payments: [{ method: "cash", amountCents: 10000 }],
     },
   });

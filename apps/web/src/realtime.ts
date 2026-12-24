@@ -34,6 +34,9 @@ export const TENANT_EVENT_TYPES = [
   // (Não há evento financeiro na API: a tela recarrega no polling.)
   "delivery.updated",
   "stock.updated",
+  // Reservas e fila de espera (0017).
+  "reservation.updated",
+  "waitlist.updated",
 ] as const;
 
 export type TenantEventType = (typeof TENANT_EVENT_TYPES)[number];

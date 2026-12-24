@@ -42,6 +42,7 @@ import {
 import { alertMessage, useTenantEvents } from "../realtime";
 import {
   ackAlert,
+  callNextWaitlist,
   createCamera,
   createCameraZone,
   createEdgeDevice,
@@ -535,6 +536,21 @@ function AlertsSection({
                   <span className="item-meta">
                     {alert.message || ALERT_TYPE_DESCRIPTIONS[alert.type]}
                   </span>
+                  {alert.waitlistSuggestion && (
+                    <span className="item-meta waitlist-suggestion">
+                      <Icon name="users" size={14} /> Fila de espera:{" "}
+                      {alert.waitlistSuggestion.waitingCount}{" "}
+                      {alert.waitlistSuggestion.waitingCount === 1
+                        ? "grupo aguardando" : "grupos aguardando"} ·
+                      próximo:{" "}
+                      <strong>
+                        {alert.waitlistSuggestion.customerName}
+                      </strong>{" "}
+                      ({alert.waitlistSuggestion.partySize}{" "}
+                      {alert.waitlistSuggestion.partySize === 1
+                        ? "pessoa" : "pessoas"})
+                    </span>
+                  )}
                   <span className="item-meta">
                     <Icon name="clock" size={14} /> há{" "}
                     {formatElapsed(elapsedSecondsSince(alert.createdAt, now))}{" "}
@@ -587,6 +603,26 @@ function AlertsSection({
                         ))}
                       </span>
                     </>
+                  )}
+                  {alert.waitlistSuggestion && (
+                    <button
+                      type="button"
+                      className="button button-small button-primary"
+                      disabled={busy}
+                      aria-label={`Chamar próximo da fila para ${where(alert)}`}
+                      onClick={() =>
+                        void act(
+                          alert,
+                          async () => {
+                            await callNextWaitlist(
+                              tenantId, alert.tableId ?? undefined);
+                          },
+                          `${alert.waitlistSuggestion?.customerName ?? "Próximo"} foi chamado da fila.`,
+                        )
+                      }
+                    >
+                      <Icon name="bell" size={15} /> Chamar próximo da fila
+                    </button>
                   )}
                   <button
                     type="button"

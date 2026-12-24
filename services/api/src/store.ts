@@ -149,6 +149,17 @@ export interface CategoryInput {
 }
 export type CategoryPatch = Partial<CategoryInput>;
 
+/** Tipo do produto (0016): comum, combo (preço fechado) ou pizza. */
+export type ProductKind = "standard" | "combo" | "pizza";
+export const PRODUCT_KINDS: ProductKind[] = ["standard", "combo", "pizza"];
+/**
+ * Preço da pizza meio a meio (0016): 'highest' = maior sabor;
+ * 'average' = média dos dois (arredonda p/ cima no centavo).
+ * Vale a regra do produto; sem ela, a do estabelecimento.
+ */
+export type PizzaPricingMode = "highest" | "average";
+export const PIZZA_PRICING_MODES: PizzaPricingMode[] = ["highest", "average"];
+
 export interface Product {
   id: string;
   tenantId: string;
@@ -164,6 +175,10 @@ export interface Product {
   ncm: string | null;
   cfop: string | null;
   csosn: string | null;
+  /** standard | combo | pizza (0016). */
+  kind: ProductKind;
+  /** Regra meio a meio do produto; null = herda o estabelecimento. */
+  pizzaPricingMode: PizzaPricingMode | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -178,8 +193,149 @@ export interface ProductInput {
   ncm: string | null;
   cfop: string | null;
   csosn: string | null;
+  kind: ProductKind;
+  pizzaPricingMode: PizzaPricingMode | null;
 }
 export type ProductPatch = Partial<ProductInput>;
+
+// ---- Adicionais/opções/combos/pizza (migration 0016) ----
+// Grupo de modificadores vale p/ produtos e/ou categorias (união,
+// sem duplicar). required/min/max são validados no servidor no
+// lançamento; o preço da opção vem do catálogo, nunca do cliente.
+export interface ModifierOption {
+  id: string;
+  tenantId: string;
+  groupId: string;
+  name: string;
+  /** Adicional por unidade do item (centavos; 0 = incluso). */
+  priceCents: number;
+  sortOrder: number;
+  active: boolean;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface ModifierOptionInput {
+  name: string;
+  priceCents: number;
+  sortOrder: number;
+  active: boolean;
+}
+export type ModifierOptionPatch = Partial<ModifierOptionInput>;
+
+export interface ModifierGroup {
+  id: string;
+  tenantId: string;
+  name: string;
+  required: boolean;
+  /** Mínimo de escolhas (soma das quantidades); required => >= 1. */
+  minSelect: number;
+  /** Máximo de escolhas; null = sem limite. */
+  maxSelect: number | null;
+  sortOrder: number;
+  active: boolean;
+  productIds: string[];
+  categoryIds: string[];
+  options: ModifierOption[];
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface ModifierGroupInput {
+  name: string;
+  required: boolean;
+  minSelect: number;
+  maxSelect: number | null;
+  sortOrder: number;
+  active: boolean;
+  productIds: string[];
+  categoryIds: string[];
+}
+export type ModifierGroupPatch = Partial<ModifierGroupInput>;
+
+/** Componente fixo do combo (entra sempre, pelo preço fechado). */
+export interface ComboComponent {
+  id: string;
+  tenantId: string;
+  comboProductId: string;
+  componentProductId: string;
+  componentName: string;
+  quantity: number;
+  sortOrder: number;
+}
+/** Opção de um slot de escolha do combo (ex.: "Escolha a bebida"). */
+export interface ComboSlotOption {
+  id: string;
+  tenantId: string;
+  slotId: string;
+  componentProductId: string;
+  componentName: string;
+  quantity: number;
+  /** Acréscimo opcional sobre o preço fechado (0 = incluso). */
+  extraPriceCents: number;
+  sortOrder: number;
+}
+export interface ComboSlot {
+  id: string;
+  tenantId: string;
+  comboProductId: string;
+  name: string;
+  required: boolean;
+  minSelect: number;
+  maxSelect: number | null;
+  sortOrder: number;
+  options: ComboSlotOption[];
+}
+export interface ComboDefinition {
+  productId: string;
+  components: ComboComponent[];
+  slots: ComboSlot[];
+}
+export interface ComboDefinitionInput {
+  components: Array<{ componentProductId: string; quantity: number }>;
+  slots: Array<{
+    name: string;
+    required: boolean;
+    minSelect: number;
+    maxSelect: number | null;
+    options: Array<{
+      componentProductId: string;
+      quantity: number;
+      extraPriceCents: number;
+    }>;
+  }>;
+}
+
+/** Snapshot da opção escolhida no item (nome/preço do lançamento). */
+export interface OrderItemModifier {
+  id: string;
+  optionId: string | null;
+  groupId: string | null;
+  groupName: string;
+  optionName: string;
+  priceCents: number;
+  quantity: number;
+}
+export type OrderItemComponentKind = "combo" | "pizza_half";
+/**
+ * Snapshot de componente do combo / metade da pizza no item.
+ * unitPriceCents é o preço de catálogo do componente/sabor no
+ * lançamento (informativo no combo — cobra-se o preço fechado +
+ * extraPriceCents; na pizza, base do cálculo maior/média).
+ */
+export interface OrderItemComponent {
+  id: string;
+  kind: OrderItemComponentKind;
+  slotId: string | null;
+  slotName: string | null;
+  productId: string | null;
+  productName: string;
+  quantity: number;
+  unitPriceCents: number;
+  extraPriceCents: number;
+  note: string;
+}
+export type OrderItemModifierInput = Omit<OrderItemModifier, "id">;
+export type OrderItemComponentInput = Omit<OrderItemComponent, "id">;
+
 export interface ProductFilters {
   categoryId?: string;
   active?: boolean;
@@ -271,6 +427,17 @@ export interface Order {
   /** Nome da pessoa dona da comanda individual (snapshot). */
   participantName: string | null;
   customerName: string | null;
+  /** Telefone identificado p/ fidelidade (0018); só dígitos. */
+  customerPhone: string | null;
+  loyaltyAccountId: string | null;
+  /** Snapshot do cupom aplicado (código pode mudar depois). */
+  couponId: string | null;
+  couponCode: string | null;
+  couponDiscountCents: number;
+  loyaltyPointsRedeemed: number;
+  loyaltyDiscountCents: number;
+  /** Pontos ganhos ao fechar esta comanda (snapshot). */
+  loyaltyPointsEarned: number;
   waiterId: string | null;
   cashSessionId: string | null;
   billRequestedAt: Date | null;
@@ -297,11 +464,18 @@ export interface OrderItem {
   orderId: string;
   productId: string | null;
   productName: string;
+  /** Preço final por unidade: base + adicionais/extras (0016). */
   unitPriceCents: number;
+  /** Preço base por unidade (produto/combo/pizza, sem adicionais). */
+  basePriceCents: number;
   quantity: number;
   note: string;
   station: Station;
   status: ItemStatus;
+  /** Adicionais escolhidos (snapshot); [] = item comum. */
+  modifiers: OrderItemModifier[];
+  /** Componentes do combo / metades da pizza (snapshot). */
+  components: OrderItemComponent[];
   source: ItemSource;
   /** Quem pediu pelo QR (snapshot do nome; null = equipe/sem nome). */
   authorName: string | null;
@@ -345,6 +519,70 @@ export interface PaymentInput {
   authCode?: string | null;
 }
 
+/**
+ * Offline-first (0015): operação da fila local do PDV. O cliente gera
+ * o clientOperationId (UUID) ao lançar offline; o servidor reivindica
+ * o id antes de executar e guarda o desfecho — reenvio devolve o
+ * resultado original sem duplicar venda/item/pagamento. Ver
+ * docs/offline-pwa.md.
+ */
+/** Fechamento calculado pela rota; benefits é validado/gravado
+ * pelo store na mesma transação (0018). */
+export interface CloseOrderInput {
+  discountCents: number;
+  discountPercent: number | null;
+  serviceFeePercent: number;
+  serviceFeeCents: number;
+  subtotalCents: number;
+  totalCents: number;
+  splitCount: number;
+  changeCents: number;
+  payments: PaymentInput[];
+  /**
+   * Identificação/cupom/resgate informados no fechamento. O
+   * discountCents/totalCents já incluem o desconto do benefício
+   * cotado; o store revalida e, se a cotação não confere mais
+   * (limite/saldo mudou), aborta o fechamento com 409.
+   * benefitBaseCents: base da compra mínima/percentual (itens sem
+   * taxa de entrega); ausente = subtotalCents.
+   */
+  benefits?: OrderBenefitsInput | null;
+  benefitBaseCents?: number;
+  /** Desconto do benefício já incluído em discountCents/total. */
+  expectedBenefitDiscountCents?: number;
+  /**
+   * Desconto MANUAL (sem cupom/pontos) p/ gravar o ajuste (0019)
+   * na mesma transação do fechamento. amountCents é só a parte
+   * manual; ausente/0 = nenhum ajuste.
+   */
+  manualDiscount?: (AdjustmentInput & { amountCents: number }) | null;
+}
+
+export type ClientOperationKind =
+  | "order.create" | "order.add_item"
+  | "order.request_bill" | "order.close";
+export const CLIENT_OPERATION_KINDS: ClientOperationKind[] = [
+  "order.create", "order.add_item", "order.request_bill", "order.close",
+];
+export type ClientOperationStatus = "processing" | "applied" | "rejected";
+export interface ClientOperation {
+  id: string;
+  tenantId: string;
+  /** Quem sincronizou (o autor offline vai na auditoria). */
+  userId: string | null;
+  clientOperationId: string;
+  kind: ClientOperationKind;
+  /** SHA-256 do payload canônico: reuso do id com outro conteúdo. */
+  payloadHash: string;
+  status: ClientOperationStatus;
+  /** Objeto público devolvido ao cliente (sem segredo/token). */
+  result: Record<string, unknown> | null;
+  error: { code: string; message: string; details?: unknown } | null;
+  clientCreatedAt: Date | null;
+  createdAt: Date;
+  completedAt: Date | null;
+}
+
 /** Comanda + agregados dos itens não cancelados (resumo/detalhe). */
 export interface OrderView {
   order: Order;
@@ -357,6 +595,12 @@ export interface OrderView {
 export interface OrderDetailView extends OrderView {
   items: OrderItem[];
   payments: Payment[];
+  /**
+   * Resumo de fidelidade TRANSIENTE: só vem na resposta que fechou/
+   * aplicou o benefício (traz o código de acesso quando a conta foi
+   * criada pela equipe). Leitura comum não traz.
+   */
+  loyalty?: LoyaltyOrderSummary | null;
 }
 
 export interface OrderItemInput {
@@ -371,6 +615,10 @@ export interface OrderItemInput {
   /** Autor pelo QR (0011); ausente/null = equipe ou QR legado. */
   authorName?: string | null;
   authorParticipantId?: string | null;
+  /** Base sem adicionais; ausente = unitPriceCents. */
+  basePriceCents?: number;
+  modifiers?: OrderItemModifierInput[];
+  components?: OrderItemComponentInput[];
   /** Snapshot fiscal já resolvido pela rota (produto ?? categoria). */
   ncm: string | null;
   cfop: string | null;
@@ -1037,6 +1285,18 @@ export interface TenantSettings {
   menuMode: MenuMode;
   /** Bloqueio da sessão de PIN por inatividade, min (0012; 0=nunca). */
   pinAutoLockMinutes: number;
+  /** Regra padrão da pizza meio a meio da casa (0016). */
+  pizzaPricingMode: PizzaPricingMode;
+  /**
+   * Desconto manual ACIMA deste % do subtotal exige motivo (0019).
+   * 100 = nunca exige pelo percentual. Default 10.
+   */
+  discountReasonThresholdPercent: number;
+  /**
+   * Desconto manual acima deste valor (centavos) também exige
+   * motivo, mesmo abaixo do percentual; null = sem limite em R$.
+   */
+  discountReasonThresholdCents: number | null;
   updatedAt: Date;
 }
 /** Patch parcial: undefined não mexe; null limpa (onde aceito). */
@@ -1065,7 +1325,9 @@ export const tenantSettingsDefaults = (
   accentColor: "verde", defaultTheme: "auto", density: "comfortable",
   serviceFeePercent: 10, qrMessage: null, showServiceFee: true,
   suggestedTipPercent: null, menuMode: "collective",
-  pinAutoLockMinutes: 5,
+  pinAutoLockMinutes: 5, pizzaPricingMode: "highest",
+  discountReasonThresholdPercent: 10,
+  discountReasonThresholdCents: null,
 });
 export const userPreferencesDefaults = (
   userId: string,
@@ -1426,6 +1688,8 @@ export interface DeliveryOrderView {
   order: OrderDetailView;
   customer: Customer | null;
   courier: Courier | null;
+  /** Resumo transiente do benefício aplicado na criação (0018). */
+  loyalty?: LoyaltyOrderSummary | null;
 }
 
 export interface CreateDeliveryOrderInput {
@@ -1445,6 +1709,13 @@ export interface CreateDeliveryOrderInput {
   /** Itens já resolvidos (snapshot); taxa de entrega entra como item. */
   items: OrderItemInput[];
   at: Date;
+  /**
+   * Cupom/pontos do delivery próprio (0018), validados e gravados
+   * na criação; benefitBaseCents = subtotal dos itens SEM a taxa de
+   * entrega (compra mínima e percentual incidem sobre os itens).
+   */
+  benefits?: OrderBenefitsInput | null;
+  benefitBaseCents?: number;
 }
 
 // Estoque/CMV. Custo em MILÉSIMOS de centavo por unidade
@@ -1488,6 +1759,20 @@ export interface RecipeItemView extends RecipeItem {
   unit: IngredientUnit;
   costMillicentsPerUnit: number;
   /** quantity * custo do insumo, em milésimos de centavo. */
+  costMillicents: number;
+}
+
+/** Ficha técnica de uma opção/adicional (0016): insumo por escolha. */
+export interface OptionRecipeItem {
+  tenantId: string;
+  optionId: string;
+  ingredientId: string;
+  quantity: number;
+}
+export interface OptionRecipeItemView extends OptionRecipeItem {
+  ingredientName: string;
+  unit: IngredientUnit;
+  costMillicentsPerUnit: number;
   costMillicents: number;
 }
 
@@ -1570,6 +1855,396 @@ export interface ClosedOrderSale {
   } | null;
 }
 
+// ---- Reservas e fila de espera (migration 0017, item 3) ----
+//
+// Configuração própria por tenant (reservation_settings, linha
+// opcional — defaults em src/reservations.ts) p/ a cozinha não ter
+// acesso nem de leitura: as rotas de reservas/fila são ORDER_STAFF
+// (owner/manager/cashier/waiter) e configurar é owner/manager.
+// Link público (reserva + fila da porta) por token opaco, só hash
+// guardado; acompanhamento do cliente por tracking token próprio
+// (hash), código curto é só referência, não credencial. Avisos ao
+// cliente são do adaptador SIMULADO (guest_notifications):
+// registrados, nunca enviados de verdade nesta fase.
+
+export interface ReservationSettings {
+  tenantId: string;
+  reservationsEnabled: boolean;
+  waitlistEnabled: boolean;
+  /** true: reserva pública nasce confirmada; false: pendente. */
+  autoConfirm: boolean;
+  /** Pessoas aceitas por janela (janela = durationMinutes). */
+  capacityPeople: number;
+  /** Passo da grade de horários do link público (min). */
+  slotMinutes: number;
+  /** "HH:MM" no timezone; closesAt > opensAt (sem madrugada). */
+  opensAt: string;
+  closesAt: string;
+  timezone: string;
+  minAdvanceMinutes: number;
+  maxAdvanceDays: number;
+  durationMinutes: number;
+  toleranceMinutes: number;
+  maxPartySize: number;
+  reminderMinutesBefore: number;
+  waitlistAvgTurnMinutes: number;
+  /** Hash do token público (interno; nunca exposto na API). */
+  publicTokenHash?: string | null;
+  updatedAt: Date;
+}
+export type ReservationSettingsPatch = Partial<
+  Omit<ReservationSettings, "tenantId" | "updatedAt" | "publicTokenHash">
+>;
+
+export type ReservationStatus =
+  | "pendente" | "confirmada" | "sentada" | "no_show" | "cancelada";
+export const RESERVATION_STATUSES: ReservationStatus[] = [
+  "pendente", "confirmada", "sentada", "no_show", "cancelada",
+];
+/** Status que seguram lugar na capacidade da janela. */
+export const ACTIVE_RESERVATION_STATUSES: ReservationStatus[] = [
+  "pendente", "confirmada",
+];
+export type GuestSource = "public" | "staff";
+
+export interface Reservation {
+  id: string;
+  tenantId: string;
+  reservedAt: Date;
+  partySize: number;
+  customerName: string;
+  /** Só dígitos (normalizePhone). */
+  phone: string;
+  status: ReservationStatus;
+  tableId: string | null;
+  orderId: string | null;
+  /** Código curto de referência (ex.: R-7K2P9Q). */
+  code: string;
+  /** Hash do token de acompanhamento (interno; nunca exposto). */
+  trackingTokenHash?: string | null;
+  notes: string;
+  source: GuestSource;
+  createdBy: string | null;
+  confirmedAt: Date | null;
+  seatedAt: Date | null;
+  cancelledAt: Date | null;
+  noShowAt: Date | null;
+  cancelReason: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface ReservationInput {
+  reservedAt: Date;
+  partySize: number;
+  customerName: string;
+  phone: string;
+  status: ReservationStatus;
+  tableId: string | null;
+  code: string;
+  trackingTokenHash: string | null;
+  notes: string;
+  source: GuestSource;
+  createdBy: string | null;
+  confirmedAt: Date | null;
+}
+/** Patch da rota (transições validadas antes); undefined não mexe. */
+export interface ReservationPatch {
+  reservedAt?: Date;
+  partySize?: number;
+  customerName?: string;
+  phone?: string;
+  status?: ReservationStatus;
+  tableId?: string | null;
+  notes?: string;
+  confirmedAt?: Date | null;
+  cancelledAt?: Date | null;
+  noShowAt?: Date | null;
+  cancelReason?: string | null;
+}
+export interface ReservationFilters {
+  /** Instantes UTC [from, to) sobre reserved_at. */
+  from?: Date;
+  to?: Date;
+  statuses?: ReservationStatus[];
+}
+
+export type WaitlistStatus =
+  | "aguardando" | "chamado" | "sentado" | "cancelado";
+export const WAITLIST_STATUSES: WaitlistStatus[] = [
+  "aguardando", "chamado", "sentado", "cancelado",
+];
+export const ACTIVE_WAITLIST_STATUSES: WaitlistStatus[] = [
+  "aguardando", "chamado",
+];
+
+export interface WaitlistEntry {
+  id: string;
+  tenantId: string;
+  customerName: string;
+  /** Só dígitos; null quando a equipe anota sem telefone. */
+  phone: string | null;
+  partySize: number;
+  status: WaitlistStatus;
+  source: GuestSource;
+  code: string;
+  trackingTokenHash?: string | null;
+  tableId: string | null;
+  orderId: string | null;
+  notes: string;
+  createdBy: string | null;
+  calledAt: Date | null;
+  seatedAt: Date | null;
+  cancelledAt: Date | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+export interface WaitlistEntryInput {
+  customerName: string;
+  phone: string | null;
+  partySize: number;
+  source: GuestSource;
+  code: string;
+  trackingTokenHash: string | null;
+  notes: string;
+  createdBy: string | null;
+}
+export interface WaitlistEntryPatch {
+  customerName?: string;
+  phone?: string | null;
+  partySize?: number;
+  status?: WaitlistStatus;
+  notes?: string;
+  calledAt?: Date | null;
+  cancelledAt?: Date | null;
+}
+
+export type GuestNotificationKind = "confirmation" | "reminder" | "called";
+export type GuestNotificationStatus =
+  | "scheduled" | "recorded" | "cancelled";
+export interface GuestNotification {
+  id: string;
+  tenantId: string;
+  reservationId: string | null;
+  waitlistEntryId: string | null;
+  kind: GuestNotificationKind;
+  /** Adaptador simulado: registrado, nunca enviado de verdade. */
+  channel: "simulated";
+  status: GuestNotificationStatus;
+  phone: string | null;
+  message: string;
+  scheduledAt: Date | null;
+  recordedAt: Date | null;
+  createdAt: Date;
+}
+export interface GuestNotificationInput {
+  reservationId: string | null;
+  waitlistEntryId: string | null;
+  kind: GuestNotificationKind;
+  status: GuestNotificationStatus;
+  phone: string | null;
+  message: string;
+  scheduledAt: Date | null;
+  recordedAt: Date | null;
+}
+
+// ---- Fidelidade e cupons (migration 0018, item 4) ----
+
+/** Canal onde o benefício é aplicado. */
+export type BenefitChannel = "salao" | "qr" | "delivery";
+export const BENEFIT_CHANNELS: BenefitChannel[] = [
+  "salao", "qr", "delivery",
+];
+
+export interface LoyaltySettings {
+  tenantId: string;
+  /** Liga/desliga os PONTOS; cupons valem independente disto. */
+  enabled: boolean;
+  pointsPerReal: number;
+  pointValueCents: number;
+  minRedeemPoints: number;
+  /** Dias até o lote expirar; null = nunca. */
+  pointsExpiryDays: number | null;
+  allowCombineCouponPoints: boolean;
+  /** Hash do token do link público de saldo (interno). */
+  publicTokenHash?: string | null;
+  updatedAt: Date;
+}
+export type LoyaltySettingsPatch = Partial<
+  Omit<LoyaltySettings, "tenantId" | "updatedAt" | "publicTokenHash">
+>;
+
+export interface LoyaltyAccount {
+  id: string;
+  tenantId: string;
+  /** Só dígitos; único por tenant. */
+  phone: string;
+  name: string | null;
+  /** "YYYY-MM-DD" ou null. */
+  birthday: string | null;
+  pointsBalance: number;
+  totalSpentCents: number;
+  purchasesCount: number;
+  lastPurchaseAt: Date | null;
+  /** Hash do código de acesso (interno; nunca exposto). */
+  accessCodeHash?: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+export type LoyaltyMovementType =
+  | "ganho" | "resgate" | "expiracao" | "ajuste";
+export const LOYALTY_MOVEMENT_TYPES: LoyaltyMovementType[] = [
+  "ganho", "resgate", "expiracao", "ajuste",
+];
+
+export interface LoyaltyMovement {
+  id: string;
+  tenantId: string;
+  accountId: string;
+  orderId: string | null;
+  type: LoyaltyMovementType;
+  /** Com sinal; nunca zero. */
+  points: number;
+  balanceAfter: number;
+  /** Lote positivo: restante ainda não resgatado/expirado. */
+  remainingPoints: number;
+  expiresAt: Date | null;
+  reason: string | null;
+  createdBy: string | null;
+  createdAt: Date;
+}
+
+export type CouponDiscountType = "percent" | "fixed";
+export type CouponBirthdayWindow = "day" | "month";
+
+export interface Coupon {
+  id: string;
+  tenantId: string;
+  /** Normalizado em maiúsculas; único sem diferenciar caixa. */
+  code: string;
+  description: string;
+  discountType: CouponDiscountType;
+  /** percent: 0-100; fixed: centavos. */
+  discountValue: number;
+  minOrderCents: number;
+  startsAt: Date | null;
+  endsAt: Date | null;
+  totalLimit: number | null;
+  perCustomerLimit: number | null;
+  firstPurchaseOnly: boolean;
+  birthdayOnly: boolean;
+  birthdayWindow: CouponBirthdayWindow;
+  channels: BenefitChannel[];
+  /** Cupom de retorno: só este telefone usa. */
+  restrictedPhone: string | null;
+  active: boolean;
+  createdBy: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+  /** Usos ativos (derivado na leitura; 0 quando não calculado). */
+  redemptionCount: number;
+}
+export interface CouponInput {
+  code: string;
+  description: string;
+  discountType: CouponDiscountType;
+  discountValue: number;
+  minOrderCents: number;
+  startsAt: Date | null;
+  endsAt: Date | null;
+  totalLimit: number | null;
+  perCustomerLimit: number | null;
+  firstPurchaseOnly: boolean;
+  birthdayOnly: boolean;
+  birthdayWindow: CouponBirthdayWindow;
+  channels: BenefitChannel[];
+  restrictedPhone: string | null;
+  active: boolean;
+  createdBy: string | null;
+}
+export type CouponPatch = Partial<Omit<CouponInput, "createdBy">>;
+
+export interface CouponRedemption {
+  id: string;
+  tenantId: string;
+  couponId: string;
+  orderId: string;
+  loyaltyAccountId: string | null;
+  phone: string | null;
+  channel: BenefitChannel;
+  discountCents: number;
+  status: "active" | "reversed";
+  createdBy: string | null;
+  createdAt: Date;
+  reversedAt: Date | null;
+}
+
+/**
+ * Benefício pedido numa comanda: identificação (telefone) e/ou
+ * cupom e/ou resgate de pontos. A validação completa (regras do
+ * cupom, saldo, mínimo, expiração, combinação) é do store, na
+ * mesma transação que grava — a rota só monta o pedido.
+ */
+export interface OrderBenefitsInput {
+  phone: string | null;
+  name: string | null;
+  /** "YYYY-MM-DD" ou null (aniversário opcional). */
+  birthday: string | null;
+  couponCode: string | null;
+  redeemPoints: number;
+  channel: BenefitChannel;
+  /** Quem aplicou (equipe); null = cliente no canal público. */
+  actorId: string | null;
+  at: Date;
+}
+
+/** Cotação validada do benefício (preview e aplicação). */
+export interface BenefitQuote {
+  coupon: {
+    id: string; code: string; description: string;
+    discountCents: number;
+  } | null;
+  redeemPoints: number;
+  loyaltyDiscountCents: number;
+  /** cupom + pontos (sem desconto manual da equipe). */
+  totalDiscountCents: number;
+  account: {
+    id: string; phone: string; name: string | null;
+    pointsBalance: number; birthday: string | null;
+  } | null;
+}
+
+/** Resumo devolvido ao aplicar/fechar (transiente na resposta). */
+export interface LoyaltyOrderSummary {
+  accountId: string | null;
+  phone: string | null;
+  couponCode: string | null;
+  couponDiscountCents: number;
+  redeemPoints: number;
+  loyaltyDiscountCents: number;
+  pointsEarned: number;
+  pointsBalance: number | null;
+  /**
+   * Código de acesso em claro, SÓ quando a conta foi criada pela
+   * equipe neste ato (p/ entregar ao cliente presente) ou gerado
+   * pela gestão. Canal público nunca recebe.
+   */
+  accessCode: string | null;
+}
+
+export const DUPLICATE_COUPON_MSG =
+  "Já existe um cupom com este código neste estabelecimento";
+export const DUPLICATE_LOYALTY_ACCOUNT_MSG =
+  "Já existe um cliente de fidelidade com este telefone";
+
+export const RESERVATION_CAPACITY_MSG =
+  "Horário sem capacidade para esse tamanho de grupo; " +
+  "escolha outro horário";
+export const RESERVATION_DUPLICATE_MSG =
+  "Já existe uma reserva ativa para este telefone neste horário";
+export const WAITLIST_DUPLICATE_MSG =
+  "Este telefone já está na fila de espera";
+
 export const DUPLICATE_CHANNEL_MSG =
   "Já existe um canal de delivery deste tipo neste estabelecimento";
 export const DUPLICATE_INGREDIENT_MSG =
@@ -1610,6 +2285,99 @@ export const TABLE_HAS_ORDERS_MSG =
 export const MAX_CENTS = 2_147_483_647;
 /** Teto do numeric(14,3) de quantidades de estoque. */
 export const MAX_STOCK_QUANTITY = 99_999_999_999;
+
+// ---- Relatórios do dono + pacote do contador (migration 0019) ----
+
+/**
+ * Motivo de cancelamento/desconto: lista fechada + texto livre.
+ * 'outro' exige texto (validado na rota). Texto livre sozinho (campo
+ * legado `reason`) também vale e grava reasonCode null.
+ */
+export type AdjustmentReasonCode =
+  | "erro_lancamento" | "cliente_desistiu" | "produto_indisponivel"
+  | "qualidade" | "demora" | "cortesia" | "fidelizacao"
+  | "erro_preco" | "outro";
+export const ADJUSTMENT_REASON_CODES: AdjustmentReasonCode[] = [
+  "erro_lancamento", "cliente_desistiu", "produto_indisponivel",
+  "qualidade", "demora", "cortesia", "fidelizacao", "erro_preco",
+  "outro",
+];
+export const ADJUSTMENT_REASON_LABELS: Record<AdjustmentReasonCode, string> = {
+  erro_lancamento: "Erro de lançamento",
+  cliente_desistiu: "Cliente desistiu",
+  produto_indisponivel: "Produto indisponível",
+  qualidade: "Problema de qualidade",
+  demora: "Demora",
+  cortesia: "Cortesia",
+  fidelizacao: "Fidelização / cliente fiel",
+  erro_preco: "Erro de preço",
+  outro: "Outro",
+};
+
+export type OrderAdjustmentKind =
+  | "item_cancel" | "order_cancel" | "manual_discount";
+
+/**
+ * Registro de cancelamento (item/comanda) ou desconto manual com
+ * autor e papel do momento (snapshot: papel pode mudar depois).
+ * Desconto manual grava SEMPRE que > 0 (motivo pode ser null abaixo
+ * do limite configurado) p/ o relatório por atendente fechar.
+ */
+export interface OrderAdjustment {
+  id: string;
+  tenantId: string;
+  orderId: string;
+  itemId: string | null;
+  kind: OrderAdjustmentKind;
+  reasonCode: AdjustmentReasonCode | null;
+  reasonText: string | null;
+  /** Valor cancelado/descontado, centavos. */
+  amountCents: number;
+  authorUserId: string | null;
+  authorRole: Role | null;
+  createdAt: Date;
+}
+
+/** Motivo + autor informados pela rota ao store. */
+export interface AdjustmentInput {
+  reasonCode: AdjustmentReasonCode | null;
+  reasonText: string | null;
+  authorUserId: string | null;
+  authorRole: Role | null;
+}
+
+/**
+ * Linhas cruas p/ relatórios/contador num intervalo [from, to):
+ * comandas fechadas/canceladas no intervalo, itens delas + itens
+ * cancelados no intervalo, pagamentos das fechadas, ajustes do
+ * intervalo e cadastros de apoio. A conta mora em src/reports.ts
+ * (pura, compartilhada pelos dois stores, como analytics/finance).
+ */
+export interface ReportRawData {
+  orders: Array<{
+    order: Order;
+    tableLabel: string | null;
+    delivery: ClosedOrderSale["delivery"];
+  }>;
+  items: OrderItem[];
+  payments: Payment[];
+  adjustments: OrderAdjustment[];
+  members: Array<{ userId: string; name: string; role: Role }>;
+  activeTables: number;
+  products: Array<{
+    id: string; name: string; priceCents: number; active: boolean;
+    /** Custo da ficha por unidade (milésimos de centavo); null = sem ficha. */
+    recipeCostMillicents: number | null;
+  }>;
+  /** Custo da ficha de cada adicional/opção (milésimos de centavo). */
+  optionRecipeCostMillicents: Record<string, number>;
+  fiscalDocuments: FiscalDocument[];
+  financialEntries: FinancialEntry[];
+  stockMovements: StockMovement[];
+  ingredients: Ingredient[];
+  couponRedemptions: Array<CouponRedemption & { couponCode: string | null }>;
+  loyaltyMovements: LoyaltyMovement[];
+}
 
 /**
  * Camada de persistência. Produção: PgStore (DATABASE_URL).
@@ -1739,6 +2507,40 @@ export interface Store {
   ): Promise<Product | null>;
   deleteProduct(tenantId: string, id: string): Promise<boolean>;
 
+  // Adicionais/opções/combos (0016). Escrita owner/manager na rota;
+  // aqui tudo tenant-scoped (id de outro tenant = null/false).
+  listModifierGroups(tenantId: string): Promise<ModifierGroup[]>;
+  getModifierGroup(
+    tenantId: string, id: string,
+  ): Promise<ModifierGroup | null>;
+  createModifierGroup(
+    tenantId: string, input: ModifierGroupInput,
+  ): Promise<ModifierGroup>;
+  updateModifierGroup(
+    tenantId: string, id: string, patch: ModifierGroupPatch,
+  ): Promise<ModifierGroup | null>;
+  deleteModifierGroup(tenantId: string, id: string): Promise<boolean>;
+  /** null = grupo inexistente neste tenant. */
+  createModifierOption(
+    tenantId: string, groupId: string, input: ModifierOptionInput,
+  ): Promise<ModifierOption | null>;
+  updateModifierOption(
+    tenantId: string, id: string, patch: ModifierOptionPatch,
+  ): Promise<ModifierOption | null>;
+  deleteModifierOption(tenantId: string, id: string): Promise<boolean>;
+  /** Definições de combo de todos os produtos combo do tenant. */
+  listComboDefinitions(tenantId: string): Promise<ComboDefinition[]>;
+  getComboDefinition(
+    tenantId: string, productId: string,
+  ): Promise<ComboDefinition | null>;
+  /**
+   * Substitui componentes fixos + slots do combo (atômico).
+   * null = produto inexistente; 404 se componente de outro tenant.
+   */
+  replaceComboDefinition(
+    tenantId: string, productId: string, input: ComboDefinitionInput,
+  ): Promise<ComboDefinition | null>;
+
   listAreas(tenantId: string): Promise<Area[]>;
   getArea(tenantId: string, id: string): Promise<Area | null>;
   createArea(tenantId: string, input: AreaInput): Promise<Area>;
@@ -1786,6 +2588,7 @@ export interface Store {
   /** null = comanda/item inexistente; 409 se item não estiver pending. */
   cancelOrderItem(
     tenantId: string, orderId: string, itemId: string,
+    adjustment?: AdjustmentInput | null,
   ): Promise<OrderItem | null>;
   /** 409 se destino tiver comanda aberta (details {orderId}). */
   transferOrder(
@@ -1800,21 +2603,54 @@ export interface Store {
    * pagamentos, vincula à sessão de caixa aberta (se houver) e libera
    * a mesa. 409 se não estiver aberta ou houver item não entregue.
    */
-  closeOrder(tenantId: string, orderId: string, input: {
-    discountCents: number;
-    discountPercent: number | null;
-    serviceFeePercent: number;
-    serviceFeeCents: number;
-    subtotalCents: number;
-    totalCents: number;
-    splitCount: number;
-    changeCents: number;
-    payments: PaymentInput[];
-  }): Promise<OrderDetailView | null>;
+  closeOrder(
+    tenantId: string, orderId: string, input: CloseOrderInput,
+  ): Promise<OrderDetailView | null>;
   /** Cancela a comanda, os itens não entregues e libera a mesa. */
   cancelOrder(
     tenantId: string, orderId: string, reason: string | null,
+    adjustment?: AdjustmentInput | null,
   ): Promise<OrderDetailView | null>;
+
+  /**
+   * Marca entregues os itens pendentes/preparando/prontos da comanda
+   * aberta e devolve quantos eram. Só o fechamento sincronizado do
+   * offline usa (cliente pagou em dinheiro e saiu durante a queda;
+   * a rota online continua recusando fechar com item pendente).
+   * null = comanda inexistente; 409 se não estiver aberta.
+   */
+  deliverPendingOrderItems(
+    tenantId: string, orderId: string,
+  ): Promise<number | null>;
+
+  // Offline-first (0015): deduplicação da fila do cliente.
+  /**
+   * Reivindica (tenant, clientOperationId) p/ execução: claimed=true
+   * só p/ quem inseriu a linha 'processing'; os demais recebem a
+   * linha existente (applied/rejected = desfecho original;
+   * processing = outra sincronização em andamento ou travada).
+   */
+  claimClientOperation(input: {
+    tenantId: string;
+    userId: string;
+    clientOperationId: string;
+    kind: ClientOperationKind;
+    payloadHash: string;
+    clientCreatedAt: Date | null;
+  }): Promise<{ claimed: boolean; operation: ClientOperation }>;
+  /** Grava o desfecho da operação reivindicada (applied/rejected). */
+  completeClientOperation(
+    tenantId: string, clientOperationId: string,
+    outcome: {
+      status: "applied" | "rejected";
+      result: Record<string, unknown> | null;
+      error: ClientOperation["error"];
+    },
+  ): Promise<ClientOperation | null>;
+  /** Operação já registrada (mapa comanda local -> servidor). */
+  getClientOperation(
+    tenantId: string, clientOperationId: string,
+  ): Promise<ClientOperation | null>;
 
   listKdsItems(tenantId: string, filters: {
     station?: Station;
@@ -2283,7 +3119,11 @@ export interface Store {
    */
   transitionDeliveryOrder(
     tenantId: string, id: string,
-    input: { to: DeliveryStatus; reason?: string | null; at: Date },
+    input: {
+      to: DeliveryStatus; reason?: string | null; at: Date;
+      /** Motivo/autor do cancelamento (0019), quando a equipe cancela. */
+      adjustment?: AdjustmentInput | null;
+    },
   ): Promise<DeliveryOrderView | null>;
   /** courierId null desatribui. null = pedido inexistente. */
   assignDeliveryCourier(
@@ -2312,6 +3152,14 @@ export interface Store {
     tenantId: string, productId: string,
     items: Array<{ ingredientId: string; quantity: number }>,
   ): Promise<RecipeItemView[] | null>;
+  /** Ficha técnica da opção/adicional (0016). */
+  getOptionRecipe(
+    tenantId: string, optionId: string,
+  ): Promise<OptionRecipeItemView[]>;
+  replaceOptionRecipe(
+    tenantId: string, optionId: string,
+    items: Array<{ ingredientId: string; quantity: number }>,
+  ): Promise<OptionRecipeItemView[] | null>;
 
   /**
    * Movimento manual atômico com o saldo/custo do insumo:
@@ -2429,4 +3277,213 @@ export interface Store {
 
   /** Ids de todos os tenants (varredura periódica de alertas). */
   listTenantIds(): Promise<string[]>;
+
+  // ---- Reservas e fila de espera (0017) ----
+  getReservationSettings(
+    tenantId: string,
+  ): Promise<ReservationSettings | null>;
+  upsertReservationSettings(
+    tenantId: string, patch: ReservationSettingsPatch,
+  ): Promise<ReservationSettings>;
+  setReservationPublicTokenHash(
+    tenantId: string, hash: string,
+  ): Promise<ReservationSettings>;
+  findTenantByReservationPublicTokenHash(
+    hash: string,
+  ): Promise<{ tenant: Tenant; settings: ReservationSettings } | null>;
+  /**
+   * Cria a reserva conferindo a capacidade da janela de forma
+   * atômica (advisory lock por tenant no Postgres): soma das
+   * pessoas ativas (pendente/confirmada) sobrepostas +
+   * partySize > capacityPeople = 409 RESERVATION_CAPACITY_MSG.
+   * overrideCapacity (equipe, gerente) pula a trava de capacidade,
+   * nunca a de duplicidade (telefone+horário ativo = 409).
+   */
+  createReservation(
+    tenantId: string, input: ReservationInput,
+    capacity: { capacityPeople: number; durationMinutes: number;
+                overrideCapacity?: boolean },
+  ): Promise<Reservation>;
+  listReservations(
+    tenantId: string, filters: ReservationFilters,
+  ): Promise<Reservation[]>;
+  getReservation(
+    tenantId: string, id: string,
+  ): Promise<Reservation | null>;
+  findReservationByTrackingHash(
+    tenantId: string, hash: string,
+  ): Promise<Reservation | null>;
+  /**
+   * Patch com revalidação de capacidade quando reservedAt/partySize
+   * mudam numa reserva ativa (mesma trava do create; exclude a
+   * própria). null = inexistente neste tenant.
+   */
+  updateReservation(
+    tenantId: string, id: string, patch: ReservationPatch,
+    capacity: { capacityPeople: number; durationMinutes: number;
+                overrideCapacity?: boolean },
+  ): Promise<Reservation | null>;
+  /**
+   * Senta a reserva: abre a comanda da mesa e vincula mesa/comanda
+   * numa transação só. null = reserva inexistente; 409 se a mesa
+   * já tiver comanda aberta ou a reserva não estiver ativa.
+   */
+  seatReservation(
+    tenantId: string, id: string,
+    input: { tableId: string; waiterId: string; at: Date },
+  ): Promise<{ reservation: Reservation; order: OrderDetailView } | null>;
+
+  /** 409 WAITLIST_DUPLICATE_MSG se o telefone já estiver na fila. */
+  createWaitlistEntry(
+    tenantId: string, input: WaitlistEntryInput,
+  ): Promise<WaitlistEntry>;
+  listWaitlistEntries(
+    tenantId: string, statuses: WaitlistStatus[],
+  ): Promise<WaitlistEntry[]>;
+  getWaitlistEntry(
+    tenantId: string, id: string,
+  ): Promise<WaitlistEntry | null>;
+  findWaitlistEntryByTrackingHash(
+    tenantId: string, hash: string,
+  ): Promise<WaitlistEntry | null>;
+  updateWaitlistEntry(
+    tenantId: string, id: string, patch: WaitlistEntryPatch,
+  ): Promise<WaitlistEntry | null>;
+  /** Senta da fila: mesma transação do seatReservation. */
+  seatWaitlistEntry(
+    tenantId: string, id: string,
+    input: { tableId: string; waiterId: string; at: Date },
+  ): Promise<{ entry: WaitlistEntry; order: OrderDetailView } | null>;
+
+  createGuestNotification(
+    tenantId: string, input: GuestNotificationInput,
+  ): Promise<GuestNotification>;
+  listGuestNotifications(
+    tenantId: string,
+    filters: { reservationId?: string; waitlistEntryId?: string;
+               kind?: GuestNotificationKind; limit?: number },
+  ): Promise<GuestNotification[]>;
+  /** Lembretes agendados vencidos viram 'recorded' (simulado). */
+  recordDueGuestReminders(tenantId: string, now: Date): Promise<number>;
+  /** Cancela lembrete agendado da reserva (cancelamento/no-show). */
+  cancelScheduledGuestReminders(
+    tenantId: string, reservationId: string,
+  ): Promise<number>;
+
+  // ---- Fidelidade e cupons (0018) ----
+  getLoyaltySettings(
+    tenantId: string,
+  ): Promise<LoyaltySettings | null>;
+  upsertLoyaltySettings(
+    tenantId: string, patch: LoyaltySettingsPatch,
+  ): Promise<LoyaltySettings>;
+  setLoyaltyPublicTokenHash(
+    tenantId: string, hash: string,
+  ): Promise<LoyaltySettings>;
+  findTenantByLoyaltyPublicTokenHash(hash: string): Promise<{
+    tenant: Tenant; settings: LoyaltySettings;
+  } | null>;
+
+  listCoupons(tenantId: string): Promise<Coupon[]>;
+  getCoupon(tenantId: string, id: string): Promise<Coupon | null>;
+  /** 409 DUPLICATE_COUPON_MSG se o código já existir (sem caixa). */
+  createCoupon(
+    tenantId: string, input: CouponInput,
+  ): Promise<Coupon>;
+  updateCoupon(
+    tenantId: string, id: string, patch: CouponPatch,
+  ): Promise<Coupon | null>;
+  /** false = inexistente; 409 se já tiver uso (desative). */
+  deleteCoupon(tenantId: string, id: string): Promise<boolean>;
+
+  /** Expira lotes vencidos (todos ou de uma conta); devolve qtd. */
+  expireLoyaltyPoints(
+    tenantId: string, now: Date, accountId?: string,
+  ): Promise<number>;
+  listLoyaltyAccounts(
+    tenantId: string, filters: { q?: string; limit?: number },
+  ): Promise<LoyaltyAccount[]>;
+  getLoyaltyAccount(
+    tenantId: string, id: string,
+  ): Promise<LoyaltyAccount | null>;
+  getLoyaltyAccountByPhone(
+    tenantId: string, phone: string,
+  ): Promise<LoyaltyAccount | null>;
+  /** Conta nova já nasce com código de acesso (hash gravado). */
+  createLoyaltyAccount(tenantId: string, input: {
+    phone: string; name: string | null; birthday: string | null;
+    accessCodeHash: string;
+  }): Promise<LoyaltyAccount>;
+  updateLoyaltyAccount(tenantId: string, id: string, patch: {
+    name?: string | null; birthday?: string | null;
+  }): Promise<LoyaltyAccount | null>;
+  setLoyaltyAccessCodeHash(
+    tenantId: string, id: string, hash: string,
+  ): Promise<LoyaltyAccount | null>;
+  listLoyaltyMovements(
+    tenantId: string, accountId: string, limit?: number,
+  ): Promise<LoyaltyMovement[]>;
+  /**
+   * Ajuste manual (dono/gerente, com motivo): positivo credita lote
+   * novo; negativo consome FIFO e nunca deixa saldo negativo (409).
+   */
+  adjustLoyaltyPoints(tenantId: string, accountId: string, input: {
+    points: number; reason: string; actorId: string; at: Date;
+  }): Promise<{ account: LoyaltyAccount;
+               movement: LoyaltyMovement } | null>;
+  /** Clientes sem compra há `days` dias (com compra anterior). */
+  listLapsedLoyaltyAccounts(
+    tenantId: string, days: number, now: Date,
+  ): Promise<LoyaltyAccount[]>;
+
+  /**
+   * Valida o benefício sem gravar (preview): regras completas do
+   * cupom + saldo/mínimo/expiração dos pontos. Lança 400/409 com a
+   * mensagem p/ o cliente/equipe. excludeOrderId: comanda atual
+   * (não conta como compra anterior nem uso do próprio cupom).
+   */
+  previewOrderBenefits(tenantId: string, input: {
+    benefits: OrderBenefitsInput;
+    baseCents: number;
+    excludeOrderId?: string | null;
+  }): Promise<BenefitQuote>;
+  /**
+   * Aplica cupom/resgate numa comanda ABERTA (snapshot + uso +
+   * débito de pontos, atômico) e identifica o cliente. 409 se já
+   * houver benefício aplicado ou pagamento registrado.
+   */
+  applyOrderBenefits(tenantId: string, orderId: string, input: {
+    benefits: OrderBenefitsInput;
+    baseCents: number;
+  }): Promise<OrderDetailView | null>;
+  /**
+   * Remove o benefício aplicado (estorna cupom e pontos) enquanto
+   * a comanda está aberta e sem pagamento. null = inexistente.
+   */
+  removeOrderBenefits(
+    tenantId: string, orderId: string,
+    input: { actorId: string | null; at: Date },
+  ): Promise<OrderDetailView | null>;
+  /**
+   * Identifica o cliente na comanda (telefone/nome/aniversário) sem
+   * desconto: ganho de pontos acontece no fechamento. Cria a conta
+   * se não existir; accessCode só volta se revealAccessCode (equipe
+   * com o cliente presente) e a conta acabou de ser criada.
+   */
+  identifyOrderCustomer(tenantId: string, orderId: string, input: {
+    phone: string; name: string | null; birthday: string | null;
+    revealAccessCode: boolean; at: Date;
+  }): Promise<{
+    order: OrderDetailView; account: LoyaltyAccount;
+    accessCode: string | null; created: boolean;
+  } | null>;
+
+  // Relatórios do dono + pacote do contador (0019): linhas cruas do
+  // intervalo [from, to) + lançamentos financeiros por competência
+  // entre fromDate/toDate ("YYYY-MM-DD" inclusive). Conta em
+  // src/reports.ts.
+  getReportData(
+    tenantId: string, from: Date, to: Date,
+    fromDate: string, toDate: string,
+  ): Promise<ReportRawData>;
 }

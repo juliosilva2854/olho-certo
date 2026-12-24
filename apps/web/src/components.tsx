@@ -13,6 +13,9 @@ import {
 } from "react";
 import { Icon, type IconName } from "./icons";
 import { initials, safeImageUrl } from "./lib";
+import {
+  ADJUSTMENT_REASON_OPTIONS, type AdjustmentReasonCode,
+} from "./types";
 
 /**
  * Logo Olho Certo: olho suave com check na íris. A íris usa a cor de
@@ -632,5 +635,54 @@ export function QtyStepper({
         <Icon name="plus" size={18} />
       </button>
     </span>
+  );
+}
+
+/**
+ * Motivo de cancelamento/desconto (0019): lista + texto livre.
+ * Quem usa valida com reasonIsValid antes de confirmar; o servidor
+ * impõe de novo (400 com reasonRequired se faltar).
+ */
+export function ReasonPicker({
+  code, text, onCodeChange, onTextChange, label = "Motivo",
+  required = true,
+}: {
+  code: AdjustmentReasonCode | "";
+  text: string;
+  onCodeChange: (code: AdjustmentReasonCode | "") => void;
+  onTextChange: (text: string) => void;
+  label?: string;
+  required?: boolean;
+}) {
+  return (
+    <div className="reason-picker">
+      <label className="field">
+        <span>{label}{required ? " (obrigatório)" : ""}</span>
+        <select
+          value={code}
+          onChange={(e) =>
+            onCodeChange(e.target.value as AdjustmentReasonCode | "")}
+          aria-label={label}
+        >
+          <option value="">Escolha um motivo…</option>
+          {ADJUSTMENT_REASON_OPTIONS.map((option) => (
+            <option key={option.code} value={option.code}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label className="field">
+        <span>
+          Detalhe{code === "outro" ? " (obrigatório)" : " (opcional)"}
+        </span>
+        <input
+          value={text}
+          onChange={(e) => onTextChange(e.target.value)}
+          placeholder="Ex.: cliente desistiu depois de pedir"
+          maxLength={500}
+        />
+      </label>
+    </div>
   );
 }

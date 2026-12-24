@@ -8,11 +8,20 @@ import {
   INGREDIENT_IN_USE_MSG, MAX_CENTS, MAX_STOCK_QUANTITY,
   OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG, SEED_PLANS,
   TABLE_HAS_ORDERS_MSG, TRIAL_DAYS, ANONYMIZED_CUSTOMER_NAME,
-  anonymizedPhone,
+  anonymizedPhone, RESERVATION_CAPACITY_MSG, RESERVATION_DUPLICATE_MSG,
+  WAITLIST_DUPLICATE_MSG, DUPLICATE_COUPON_MSG,
+  DUPLICATE_LOYALTY_ACCOUNT_MSG,
 } from "./store.js";
+import {
+  earnPointsFor, evaluateBenefits, loyaltySettingsDefaults,
+  newAccessCode, normalizeCouponCode, pointsExpiryAt,
+  type LoyaltyConfig,
+} from "./loyalty.js";
+import { hashOpaqueToken } from "./security.js";
 import {
   isValidDeliveryTransition, newDeliveryCode, roundQty,
 } from "./delivery.js";
+import { reservationSettingsDefaults } from "./reservations.js";
 import {
   adminWindows, computeAdminOverview, computeDashboard, dashboardPeriod,
   toAdminTenantSummary, type AdminTenantRaw,
@@ -24,7 +33,8 @@ import type {
   CameraZoneInput, CameraZonePatch, EdgeDevice, OccupancyEvent,
   OccupancySource, OccupancyState, TenantAlert, TenantAlertInput,
   TenantAlertPatch,
-  CashMovement, CashMovementKind, CashSession, DashboardRange,
+  CashMovement, CashMovementKind, CashSession, ClientOperation,
+  DashboardRange,
   CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
   FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
   GoogleLoginTicket, IntegrationInput, IntegrationType, ItemStatus,
@@ -46,10 +56,22 @@ import type {
   FinancialEntryFilters, FinancialEntryInput, FinancialEntryPatch,
   Ingredient, IngredientInput, IngredientPatch, RecipeItemView,
   StockMovement, StockMovementType,
+  ModifierGroup, ModifierGroupInput, ModifierGroupPatch,
+  ModifierOption, ModifierOptionInput, ModifierOptionPatch,
+  ComboDefinition, ComboDefinitionInput, OptionRecipeItemView,
+  OrderItemComponent, OrderItemModifier,
   InvoiceInput, InvoicePatch, Plan, PlanInput, PlanPatch,
   PlatformAuditEntry, PlatformAuditFilters, Subscription,
   SubscriptionInput, SubscriptionInvoice, SubscriptionPatch,
   TenantNote,
+  GuestNotification, GuestNotificationInput, GuestNotificationKind,
+  Reservation, ReservationFilters, ReservationInput, ReservationPatch,
+  ReservationSettings, ReservationSettingsPatch,
+  WaitlistEntry, WaitlistEntryInput, WaitlistEntryPatch, WaitlistStatus,
+  BenefitQuote, CloseOrderInput, Coupon, CouponInput, CouponPatch,
+  LoyaltyAccount, LoyaltyMovement, LoyaltyOrderSummary,
+  LoyaltySettings, LoyaltySettingsPatch, OrderBenefitsInput,
+  AdjustmentInput, CouponRedemption, OrderAdjustment, ReportRawData,
 } from "./store.js";
 
 type Row = Record<string, any>;
@@ -73,6 +95,14 @@ const toGoogleTicket = (r: Row): GoogleLoginTicket => ({
 const asDate = (value: unknown): Date | null =>
   value === null || value === undefined ? null
     : value instanceof Date ? value : new Date(value as string);
+const toClientOperation = (r: Row): ClientOperation => ({
+  id: r.id, tenantId: r.tenant_id, userId: r.user_id ?? null,
+  clientOperationId: r.client_operation_id, kind: r.kind,
+  payloadHash: r.payload_hash, status: r.status,
+  result: r.result ?? null, error: r.error ?? null,
+  clientCreatedAt: asDate(r.client_created_at),
+  createdAt: asDate(r.created_at)!, completedAt: asDate(r.completed_at),
+});
 const toTenant = (r: Row): Tenant => ({
   id: r.id, name: r.name, slug: r.slug,
   status: r.status ?? "active", plan: r.plan ?? "trial",
@@ -123,7 +153,26 @@ const toProduct = (r: Row): Product => ({
   station: r.station, active: r.active,
   imageUrl: r.image_url ?? null,
   ncm: r.ncm ?? null, cfop: r.cfop ?? null, csosn: r.csosn ?? null,
+  kind: r.kind ?? "standard",
+  pizzaPricingMode: r.pizza_pricing_mode ?? null,
   createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toModifierOption = (r: Row): ModifierOption => ({
+  id: r.id, tenantId: r.tenant_id, groupId: r.group_id, name: r.name,
+  priceCents: r.price_cents, sortOrder: r.sort_order, active: r.active,
+  createdAt: r.created_at, updatedAt: r.updated_at,
+});
+const toOrderItemModifier = (r: Row): OrderItemModifier => ({
+  id: r.id, optionId: r.option_id ?? null, groupId: r.group_id ?? null,
+  groupName: r.group_name, optionName: r.option_name,
+  priceCents: r.price_cents, quantity: r.quantity,
+});
+const toOrderItemComponent = (r: Row): OrderItemComponent => ({
+  id: r.id, kind: r.kind, slotId: r.slot_id ?? null,
+  slotName: r.slot_name ?? null, productId: r.product_id ?? null,
+  productName: r.product_name, quantity: r.quantity,
+  unitPriceCents: r.unit_price_cents,
+  extraPriceCents: r.extra_price_cents, note: r.note ?? "",
 });
 const toArea = (r: Row): Area => ({
   id: r.id, tenantId: r.tenant_id, name: r.name,
@@ -142,6 +191,14 @@ const toOrder = (r: Row): Order => ({
   tableId: r.table_id, parentOrderId: r.parent_order_id ?? null,
   participantName: r.participant_name ?? null,
   customerName: r.customer_name,
+  customerPhone: r.customer_phone ?? null,
+  loyaltyAccountId: r.loyalty_account_id ?? null,
+  couponId: r.coupon_id ?? null,
+  couponCode: r.coupon_code ?? null,
+  couponDiscountCents: Number(r.coupon_discount_cents ?? 0),
+  loyaltyPointsRedeemed: Number(r.loyalty_points_redeemed ?? 0),
+  loyaltyDiscountCents: Number(r.loyalty_discount_cents ?? 0),
+  loyaltyPointsEarned: Number(r.loyalty_points_earned ?? 0),
   waiterId: r.waiter_id, cashSessionId: r.cash_session_id,
   billRequestedAt: r.bill_requested_at,
   discountCents: r.discount_cents,
@@ -155,10 +212,16 @@ const toOrder = (r: Row): Order => ({
   closedAt: r.closed_at, cancelledAt: r.cancelled_at,
   createdAt: r.created_at, updatedAt: r.updated_at,
 });
-const toOrderItem = (r: Row): OrderItem => ({
+const toOrderItem = (
+  r: Row,
+  modifiers: OrderItemModifier[] = [],
+  components: OrderItemComponent[] = [],
+): OrderItem => ({
   id: r.id, tenantId: r.tenant_id, orderId: r.order_id,
   productId: r.product_id, productName: r.product_name,
-  unitPriceCents: r.unit_price_cents, quantity: r.quantity, note: r.note,
+  unitPriceCents: r.unit_price_cents,
+  basePriceCents: r.base_price_cents ?? r.unit_price_cents,
+  quantity: r.quantity, note: r.note, modifiers, components,
   station: r.station, status: r.status, source: r.source,
   authorName: r.author_name ?? null,
   authorParticipantId: r.author_participant_id ?? null,
@@ -220,7 +283,33 @@ const toTenantSettings = (r: Row): TenantSettings => ({
   suggestedTipPercent: r.suggested_tip_percent,
   menuMode: r.menu_mode ?? "collective",
   pinAutoLockMinutes: r.pin_auto_lock_minutes ?? 5,
+  pizzaPricingMode: r.pizza_pricing_mode ?? "highest",
+  discountReasonThresholdPercent:
+    r.discount_reason_threshold_percent === null ||
+    r.discount_reason_threshold_percent === undefined
+      ? 10 : Number(r.discount_reason_threshold_percent),
+  discountReasonThresholdCents:
+    r.discount_reason_threshold_cents === null ||
+    r.discount_reason_threshold_cents === undefined
+      ? null : Number(r.discount_reason_threshold_cents),
   updatedAt: r.updated_at,
+});
+const toOrderAdjustment = (r: Row): OrderAdjustment => ({
+  id: r.id, tenantId: r.tenant_id, orderId: r.order_id,
+  itemId: r.item_id ?? null, kind: r.kind,
+  reasonCode: r.reason_code ?? null, reasonText: r.reason_text ?? null,
+  amountCents: Number(r.amount_cents),
+  authorUserId: r.author_user_id ?? null,
+  authorRole: r.author_role ?? null,
+  createdAt: asDate(r.created_at)!,
+});
+const toCouponRedemption = (r: Row): CouponRedemption => ({
+  id: r.id, tenantId: r.tenant_id, couponId: r.coupon_id,
+  orderId: r.order_id, loyaltyAccountId: r.loyalty_account_id ?? null,
+  phone: r.phone ?? null, channel: r.channel,
+  discountCents: Number(r.discount_cents), status: r.status,
+  createdBy: r.created_by ?? null,
+  createdAt: asDate(r.created_at)!, reversedAt: asDate(r.reversed_at),
 });
 const toParticipant = (r: Row): OrderParticipant => ({
   id: r.id, tenantId: r.tenant_id, tableId: r.table_id,
@@ -420,6 +509,120 @@ const toTenantNote = (r: Row): TenantNote => ({
   createdAt: asDate(r.created_at)!,
 });
 
+const toReservationSettings = (r: Row): ReservationSettings => ({
+  tenantId: r.tenant_id,
+  reservationsEnabled: r.reservations_enabled,
+  waitlistEnabled: r.waitlist_enabled,
+  autoConfirm: r.auto_confirm,
+  capacityPeople: Number(r.capacity_people),
+  slotMinutes: Number(r.slot_minutes),
+  opensAt: r.opens_at, closesAt: r.closes_at, timezone: r.timezone,
+  minAdvanceMinutes: Number(r.min_advance_minutes),
+  maxAdvanceDays: Number(r.max_advance_days),
+  durationMinutes: Number(r.duration_minutes),
+  toleranceMinutes: Number(r.tolerance_minutes),
+  maxPartySize: Number(r.max_party_size),
+  reminderMinutesBefore: Number(r.reminder_minutes_before),
+  waitlistAvgTurnMinutes: Number(r.waitlist_avg_turn_minutes),
+  publicTokenHash: r.public_token_hash ?? null,
+  updatedAt: asDate(r.updated_at)!,
+});
+const toReservation = (r: Row): Reservation => ({
+  id: r.id, tenantId: r.tenant_id,
+  reservedAt: asDate(r.reserved_at)!,
+  partySize: Number(r.party_size),
+  customerName: r.customer_name, phone: r.phone, status: r.status,
+  tableId: r.table_id ?? null, orderId: r.order_id ?? null,
+  code: r.code, trackingTokenHash: r.tracking_token_hash ?? null,
+  notes: r.notes ?? "", source: r.source,
+  createdBy: r.created_by ?? null,
+  confirmedAt: asDate(r.confirmed_at), seatedAt: asDate(r.seated_at),
+  cancelledAt: asDate(r.cancelled_at), noShowAt: asDate(r.no_show_at),
+  cancelReason: r.cancel_reason ?? null,
+  createdAt: asDate(r.created_at)!, updatedAt: asDate(r.updated_at)!,
+});
+const toWaitlistEntry = (r: Row): WaitlistEntry => ({
+  id: r.id, tenantId: r.tenant_id, customerName: r.customer_name,
+  phone: r.phone ?? null, partySize: Number(r.party_size),
+  status: r.status, source: r.source, code: r.code,
+  trackingTokenHash: r.tracking_token_hash ?? null,
+  tableId: r.table_id ?? null, orderId: r.order_id ?? null,
+  notes: r.notes ?? "", createdBy: r.created_by ?? null,
+  calledAt: asDate(r.called_at), seatedAt: asDate(r.seated_at),
+  cancelledAt: asDate(r.cancelled_at),
+  createdAt: asDate(r.created_at)!, updatedAt: asDate(r.updated_at)!,
+});
+const toGuestNotification = (r: Row): GuestNotification => ({
+  id: r.id, tenantId: r.tenant_id,
+  reservationId: r.reservation_id ?? null,
+  waitlistEntryId: r.waitlist_entry_id ?? null,
+  kind: r.kind, channel: r.channel, status: r.status,
+  phone: r.phone ?? null, message: r.message,
+  scheduledAt: asDate(r.scheduled_at),
+  recordedAt: asDate(r.recorded_at),
+  createdAt: asDate(r.created_at)!,
+});
+
+const toLoyaltySettings = (r: Row): LoyaltySettings => ({
+  tenantId: r.tenant_id, enabled: r.enabled,
+  pointsPerReal: Number(r.points_per_real),
+  pointValueCents: Number(r.point_value_cents),
+  minRedeemPoints: Number(r.min_redeem_points),
+  pointsExpiryDays: r.points_expiry_days === null ||
+      r.points_expiry_days === undefined
+    ? null : Number(r.points_expiry_days),
+  allowCombineCouponPoints: r.allow_combine_coupon_points,
+  publicTokenHash: r.public_token_hash ?? null,
+  updatedAt: asDate(r.updated_at)!,
+});
+const toLoyaltyAccount = (r: Row): LoyaltyAccount => ({
+  id: r.id, tenantId: r.tenant_id, phone: r.phone,
+  name: r.name ?? null,
+  birthday: r.birthday_text
+    ? String(r.birthday_text).slice(0, 10)
+    : r.birthday
+      ? (r.birthday instanceof Date
+          ? r.birthday.toISOString().slice(0, 10)
+          : String(r.birthday).slice(0, 10))
+      : null,
+  pointsBalance: Number(r.points_balance),
+  totalSpentCents: Number(r.total_spent_cents),
+  purchasesCount: Number(r.purchases_count),
+  lastPurchaseAt: asDate(r.last_purchase_at),
+  accessCodeHash: r.access_code_hash ?? null,
+  createdAt: asDate(r.created_at)!, updatedAt: asDate(r.updated_at)!,
+});
+const toLoyaltyMovement = (r: Row): LoyaltyMovement => ({
+  id: r.id, tenantId: r.tenant_id, accountId: r.account_id,
+  orderId: r.order_id ?? null, type: r.type,
+  points: Number(r.points), balanceAfter: Number(r.balance_after),
+  remainingPoints: Number(r.remaining_points ?? 0),
+  expiresAt: asDate(r.expires_at), reason: r.reason ?? null,
+  createdBy: r.created_by ?? null,
+  createdAt: asDate(r.created_at)!,
+});
+const toCoupon = (r: Row): Coupon => ({
+  id: r.id, tenantId: r.tenant_id, code: r.code,
+  description: r.description ?? "",
+  discountType: r.discount_type,
+  discountValue: Number(r.discount_value),
+  minOrderCents: Number(r.min_order_cents),
+  startsAt: asDate(r.starts_at), endsAt: asDate(r.ends_at),
+  totalLimit: r.total_limit === null || r.total_limit === undefined
+    ? null : Number(r.total_limit),
+  perCustomerLimit: r.per_customer_limit === null ||
+      r.per_customer_limit === undefined
+    ? null : Number(r.per_customer_limit),
+  firstPurchaseOnly: r.first_purchase_only,
+  birthdayOnly: r.birthday_only,
+  birthdayWindow: r.birthday_window,
+  channels: r.channels ?? ["salao", "qr", "delivery"],
+  restrictedPhone: r.restricted_phone ?? null,
+  active: r.active, createdBy: r.created_by ?? null,
+  createdAt: asDate(r.created_at)!, updatedAt: asDate(r.updated_at)!,
+  redemptionCount: Number(r.redemption_count ?? 0),
+});
+
 function mapUniqueViolation(err: unknown): never {
   const e = err as { code?: string; constraint?: string };
   if (e.code === "23505") {
@@ -436,6 +639,14 @@ function mapUniqueViolation(err: unknown): never {
     if (e.constraint?.includes("email")) throw conflict("E-mail já cadastrado");
     if (e.constraint?.includes("plans"))
       throw conflict(DUPLICATE_PLAN_MSG);
+    if (e.constraint?.includes("reservations_active_phone"))
+      throw conflict(RESERVATION_DUPLICATE_MSG);
+    if (e.constraint?.includes("waitlist_active_phone"))
+      throw conflict(WAITLIST_DUPLICATE_MSG);
+    if (e.constraint?.includes("coupons"))
+      throw conflict(DUPLICATE_COUPON_MSG);
+    if (e.constraint?.includes("loyalty_accounts"))
+      throw conflict(DUPLICATE_LOYALTY_ACCOUNT_MSG);
     if (e.constraint?.includes("slug"))
       throw conflict("Slug de estabelecimento já em uso");
     throw conflict("Registro já existe");
@@ -458,6 +669,18 @@ function mapUniqueViolation(err: unknown): never {
       throw notFound("Mesa não encontrada");
     if (e.constraint?.includes("ingredient"))
       throw notFound("Insumo não encontrado");
+    if (e.constraint?.includes("modifier_option") ||
+        e.constraint?.includes("option_id"))
+      throw notFound("Opção não encontrada");
+    if (e.constraint?.includes("modifier_group") ||
+        e.constraint?.includes("group_id"))
+      throw notFound("Grupo de opções não encontrado");
+    if (e.constraint?.includes("combo") ||
+        e.constraint?.includes("component_product") ||
+        e.constraint?.includes("slot_id"))
+      throw notFound("Produto componente não encontrado");
+    if (e.constraint?.includes("product"))
+      throw notFound("Produto não encontrado");
     if (e.constraint?.includes("courier"))
       throw notFound("Entregador não encontrado");
     if (e.constraint?.includes("order_id"))
@@ -1017,11 +1240,14 @@ export class PgStore implements Store {
       const { rows } = await this.pool.query(
         `INSERT INTO products
            (tenant_id, category_id, name, description, price_cents,
-            station, active, image_url, ncm, cfop, csosn)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+            station, active, image_url, ncm, cfop, csosn, kind,
+            pizza_pricing_mode)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+         RETURNING *`,
         [tenantId, input.categoryId, input.name, input.description,
          input.priceCents, input.station, input.active, input.imageUrl,
-         input.ncm, input.cfop, input.csosn],
+         input.ncm, input.cfop, input.csosn, input.kind,
+         input.pizzaPricingMode],
       );
       return toProduct(rows[0]);
     } catch (err) {
@@ -1035,7 +1261,8 @@ export class PgStore implements Store {
       { categoryId: "category_id", name: "name",
         description: "description", priceCents: "price_cents",
         station: "station", active: "active", imageUrl: "image_url",
-        ncm: "ncm", cfop: "cfop", csosn: "csosn" }, 3,
+        ncm: "ncm", cfop: "cfop", csosn: "csosn", kind: "kind",
+        pizzaPricingMode: "pizza_pricing_mode" }, 3,
     );
     if (!upd) {
       const { rows } = await this.pool.query(
@@ -1062,6 +1289,320 @@ export class PgStore implements Store {
       [tenantId, id],
     );
     return (rowCount ?? 0) > 0;
+  }
+
+  // ---- Adicionais/opções/combos (0016) ----
+
+  private async groupViews(
+    q: pg.Pool | pg.PoolClient, tenantId: string, rows: Row[],
+  ): Promise<ModifierGroup[]> {
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => r.id);
+    const [options, products, categories] = await Promise.all([
+      q.query(
+        `SELECT * FROM modifier_options
+         WHERE tenant_id = $1 AND group_id = ANY($2)
+         ORDER BY sort_order, lower(name)`, [tenantId, ids]),
+      q.query(
+        `SELECT group_id, product_id FROM modifier_group_products
+         WHERE tenant_id = $1 AND group_id = ANY($2)`,
+        [tenantId, ids]),
+      q.query(
+        `SELECT group_id, category_id FROM modifier_group_categories
+         WHERE tenant_id = $1 AND group_id = ANY($2)`,
+        [tenantId, ids]),
+    ]);
+    return rows.map((r) => ({
+      id: r.id, tenantId: r.tenant_id, name: r.name,
+      required: r.required, minSelect: r.min_select,
+      maxSelect: r.max_select ?? null, sortOrder: r.sort_order,
+      active: r.active,
+      productIds: (products.rows as Row[])
+        .filter((x) => x.group_id === r.id).map((x) => x.product_id),
+      categoryIds: (categories.rows as Row[])
+        .filter((x) => x.group_id === r.id).map((x) => x.category_id),
+      options: (options.rows as Row[])
+        .filter((x) => x.group_id === r.id).map(toModifierOption),
+      createdAt: r.created_at, updatedAt: r.updated_at,
+    }));
+  }
+  async listModifierGroups(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM modifier_groups WHERE tenant_id = $1
+       ORDER BY sort_order, lower(name)`, [tenantId]);
+    return this.groupViews(this.pool, tenantId, rows);
+  }
+  async getModifierGroup(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM modifier_groups WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    const views = await this.groupViews(this.pool, tenantId, rows);
+    return views[0] ?? null;
+  }
+  private async replaceGroupLinksTx(
+    c: pg.PoolClient, tenantId: string, groupId: string,
+    productIds: string[], categoryIds: string[],
+  ) {
+    await c.query(
+      `DELETE FROM modifier_group_products
+       WHERE tenant_id = $1 AND group_id = $2`, [tenantId, groupId]);
+    await c.query(
+      `DELETE FROM modifier_group_categories
+       WHERE tenant_id = $1 AND group_id = $2`, [tenantId, groupId]);
+    for (const productId of [...new Set(productIds)])
+      await c.query(
+        `INSERT INTO modifier_group_products
+           (tenant_id, group_id, product_id) VALUES ($1,$2,$3)`,
+        [tenantId, groupId, productId]);
+    for (const categoryId of [...new Set(categoryIds)])
+      await c.query(
+        `INSERT INTO modifier_group_categories
+           (tenant_id, group_id, category_id) VALUES ($1,$2,$3)`,
+        [tenantId, groupId, categoryId]);
+  }
+  async createModifierGroup(tenantId: string, input: ModifierGroupInput) {
+    try {
+      return await this.tx(async (c) => {
+        const { rows } = await c.query(
+          `INSERT INTO modifier_groups
+             (tenant_id, name, required, min_select, max_select,
+              sort_order, active)
+           VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+          [tenantId, input.name, input.required, input.minSelect,
+           input.maxSelect, input.sortOrder, input.active]);
+        await this.replaceGroupLinksTx(
+          c, tenantId, rows[0].id, input.productIds, input.categoryIds);
+        return (await this.groupViews(c, tenantId, rows))[0]!;
+      });
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async updateModifierGroup(
+    tenantId: string, id: string, patch: ModifierGroupPatch,
+  ) {
+    try {
+      return await this.tx(async (c) => {
+        const upd = buildUpdate(
+          patch as Record<string, unknown>,
+          { name: "name", required: "required",
+            minSelect: "min_select", maxSelect: "max_select",
+            sortOrder: "sort_order", active: "active" }, 3);
+        let rows: Row[];
+        if (upd) {
+          rows = (await c.query(
+            `UPDATE modifier_groups
+             SET ${upd.set}, updated_at = now()
+             WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+            [tenantId, id, ...upd.values])).rows;
+        } else {
+          rows = (await c.query(
+            `SELECT * FROM modifier_groups
+             WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+            [tenantId, id])).rows;
+        }
+        if (!rows[0]) return null;
+        if (patch.productIds !== undefined ||
+            patch.categoryIds !== undefined) {
+          const current = (await this.groupViews(c, tenantId, rows))[0]!;
+          await this.replaceGroupLinksTx(
+            c, tenantId, id,
+            patch.productIds ?? current.productIds,
+            patch.categoryIds ?? current.categoryIds);
+          await c.query(
+            `UPDATE modifier_groups SET updated_at = now()
+             WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+          rows = (await c.query(
+            `SELECT * FROM modifier_groups
+             WHERE tenant_id = $1 AND id = $2`, [tenantId, id])).rows;
+        }
+        return (await this.groupViews(c, tenantId, rows))[0]!;
+      });
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async deleteModifierGroup(tenantId: string, id: string) {
+    const { rowCount } = await this.pool.query(
+      "DELETE FROM modifier_groups WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return (rowCount ?? 0) > 0;
+  }
+  async createModifierOption(
+    tenantId: string, groupId: string, input: ModifierOptionInput,
+  ) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO modifier_options
+           (tenant_id, group_id, name, price_cents, sort_order, active)
+         SELECT $1, $2, $3, $4, $5, $6
+         WHERE EXISTS (SELECT 1 FROM modifier_groups
+                       WHERE tenant_id = $1 AND id = $2)
+         RETURNING *`,
+        [tenantId, groupId, input.name, input.priceCents,
+         input.sortOrder, input.active]);
+      return rows[0] ? toModifierOption(rows[0]) : null;
+    } catch (err) { mapUniqueViolation(err); }
+  }
+  async updateModifierOption(
+    tenantId: string, id: string, patch: ModifierOptionPatch,
+  ) {
+    const upd = buildUpdate(
+      patch as Record<string, unknown>,
+      { name: "name", priceCents: "price_cents",
+        sortOrder: "sort_order", active: "active" }, 3);
+    if (!upd) {
+      const { rows } = await this.pool.query(
+        "SELECT * FROM modifier_options WHERE tenant_id = $1 AND id = $2",
+        [tenantId, id]);
+      return rows[0] ? toModifierOption(rows[0]) : null;
+    }
+    const { rows } = await this.pool.query(
+      `UPDATE modifier_options SET ${upd.set}, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+      [tenantId, id, ...upd.values]);
+    return rows[0] ? toModifierOption(rows[0]) : null;
+  }
+  async deleteModifierOption(tenantId: string, id: string) {
+    const { rowCount } = await this.pool.query(
+      "DELETE FROM modifier_options WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  private async comboDefinitions(
+    q: pg.Pool | pg.PoolClient, tenantId: string,
+    productIds: string[],
+  ): Promise<ComboDefinition[]> {
+    if (productIds.length === 0) return [];
+    const components = await q.query(
+      `SELECT cc.*, p.name AS component_name
+       FROM combo_components cc
+       JOIN products p
+         ON p.tenant_id = cc.tenant_id AND p.id = cc.component_product_id
+       WHERE cc.tenant_id = $1 AND cc.combo_product_id = ANY($2)
+       ORDER BY cc.sort_order, cc.id`, [tenantId, productIds]);
+    const slots = await q.query(
+      `SELECT * FROM combo_slots
+       WHERE tenant_id = $1 AND combo_product_id = ANY($2)
+       ORDER BY sort_order, id`, [tenantId, productIds]);
+    const slotIds = (slots.rows as Row[]).map((r) => r.id);
+    const slotOptions = slotIds.length === 0 ? { rows: [] as Row[] }
+      : await q.query(
+        `SELECT so.*, p.name AS component_name
+         FROM combo_slot_options so
+         JOIN products p
+           ON p.tenant_id = so.tenant_id
+          AND p.id = so.component_product_id
+         WHERE so.tenant_id = $1 AND so.slot_id = ANY($2)
+         ORDER BY so.sort_order, so.id`, [tenantId, slotIds]);
+    return productIds.map((productId) => ({
+      productId,
+      components: (components.rows as Row[])
+        .filter((r) => r.combo_product_id === productId)
+        .map((r) => ({
+          id: r.id, tenantId: r.tenant_id,
+          comboProductId: r.combo_product_id,
+          componentProductId: r.component_product_id,
+          componentName: r.component_name,
+          quantity: r.quantity, sortOrder: r.sort_order,
+        })),
+      slots: (slots.rows as Row[])
+        .filter((r) => r.combo_product_id === productId)
+        .map((r) => ({
+          id: r.id, tenantId: r.tenant_id,
+          comboProductId: r.combo_product_id, name: r.name,
+          required: r.required, minSelect: r.min_select,
+          maxSelect: r.max_select ?? null, sortOrder: r.sort_order,
+          options: (slotOptions.rows as Row[])
+            .filter((o) => o.slot_id === r.id)
+            .map((o) => ({
+              id: o.id, tenantId: o.tenant_id, slotId: o.slot_id,
+              componentProductId: o.component_product_id,
+              componentName: o.component_name,
+              quantity: o.quantity,
+              extraPriceCents: o.extra_price_cents,
+              sortOrder: o.sort_order,
+            })),
+        })),
+    }));
+  }
+  async listComboDefinitions(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT DISTINCT combo_product_id AS id FROM (
+         SELECT combo_product_id FROM combo_components
+          WHERE tenant_id = $1
+         UNION
+         SELECT combo_product_id FROM combo_slots
+          WHERE tenant_id = $1) t`, [tenantId]);
+    return this.comboDefinitions(
+      this.pool, tenantId, (rows as Row[]).map((r) => r.id));
+  }
+  async getComboDefinition(tenantId: string, productId: string) {
+    const product = await this.getProduct(tenantId, productId);
+    if (!product) return null;
+    const defs = await this.comboDefinitions(
+      this.pool, tenantId, [productId]);
+    return defs[0]!;
+  }
+  async replaceComboDefinition(
+    tenantId: string, productId: string, input: ComboDefinitionInput,
+  ) {
+    try {
+      return await this.tx(async (c) => {
+        const product = await c.query(
+          `SELECT id FROM products
+           WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [tenantId, productId]);
+        if (!product.rows[0]) return null;
+        const componentIds = [
+          ...input.components.map((x) => x.componentProductId),
+          ...input.slots.flatMap((sl) =>
+            sl.options.map((o) => o.componentProductId)),
+        ];
+        for (const cid of componentIds) {
+          if (cid === productId)
+            throw badRequest("Combo não pode conter ele mesmo");
+          const found = await c.query(
+            "SELECT id FROM products WHERE tenant_id = $1 AND id = $2",
+            [tenantId, cid]);
+          if (!found.rows[0])
+            throw notFound("Produto componente não encontrado");
+        }
+        await c.query(
+          `DELETE FROM combo_components
+           WHERE tenant_id = $1 AND combo_product_id = $2`,
+          [tenantId, productId]);
+        await c.query(
+          `DELETE FROM combo_slots
+           WHERE tenant_id = $1 AND combo_product_id = $2`,
+          [tenantId, productId]);
+        for (const [index, comp] of input.components.entries())
+          await c.query(
+            `INSERT INTO combo_components
+               (tenant_id, combo_product_id, component_product_id,
+                quantity, sort_order)
+             VALUES ($1,$2,$3,$4,$5)`,
+            [tenantId, productId, comp.componentProductId,
+             comp.quantity, index]);
+        for (const [slotIndex, slot] of input.slots.entries()) {
+          const { rows } = await c.query(
+            `INSERT INTO combo_slots
+               (tenant_id, combo_product_id, name, required,
+                min_select, max_select, sort_order)
+             VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+            [tenantId, productId, slot.name, slot.required,
+             slot.minSelect, slot.maxSelect, slotIndex]);
+          for (const [index, option] of slot.options.entries())
+            await c.query(
+              `INSERT INTO combo_slot_options
+                 (tenant_id, slot_id, component_product_id, quantity,
+                  extra_price_cents, sort_order)
+               VALUES ($1,$2,$3,$4,$5,$6)`,
+              [tenantId, rows[0].id, option.componentProductId,
+               option.quantity, option.extraPriceCents, index]);
+        }
+        const defs = await this.comboDefinitions(
+          c, tenantId, [productId]);
+        return defs[0]!;
+      });
+    } catch (err) { mapUniqueViolation(err); }
   }
 
   async listAreas(tenantId: string) {
@@ -1264,6 +1805,32 @@ export class PgStore implements Store {
       ON t.tenant_id = o.tenant_id AND t.id = o.table_id
     LEFT JOIN order_items i
       ON i.tenant_id = o.tenant_id AND i.order_id = o.id`;
+  /** Anexa snapshots (adicionais/componentes) às linhas de item. */
+  private async itemsWithSnapshots(
+    q: pg.Pool | pg.PoolClient, tenantId: string, rows: Row[],
+  ): Promise<OrderItem[]> {
+    if (rows.length === 0) return [];
+    const ids = rows.map((r) => r.id);
+    // Sequencial: q pode ser um client de transação (pg não aceita
+    // queries concorrentes no mesmo client).
+    const modifiers = await q.query(
+      `SELECT * FROM order_item_modifiers
+       WHERE tenant_id = $1 AND order_item_id = ANY($2)
+       ORDER BY created_at, id`, [tenantId, ids]);
+    const components = await q.query(
+      `SELECT * FROM order_item_components
+       WHERE tenant_id = $1 AND order_item_id = ANY($2)
+       ORDER BY created_at, id`, [tenantId, ids]);
+    return rows.map((r) => toOrderItem(
+      r,
+      (modifiers.rows as Row[])
+        .filter((m) => m.order_item_id === r.id)
+        .map(toOrderItemModifier),
+      (components.rows as Row[])
+        .filter((m) => m.order_item_id === r.id)
+        .map(toOrderItemComponent),
+    ));
+  }
   private async orderDetail(
     q: pg.Pool | pg.PoolClient, tenantId: string, id: string,
   ): Promise<OrderDetailView | null> {
@@ -1282,7 +1849,7 @@ export class PgStore implements Store {
       [tenantId, id]);
     return {
       ...this.orderViewFromRow(rows[0]),
-      items: items.rows.map(toOrderItem),
+      items: await this.itemsWithSnapshots(q, tenantId, items.rows),
       payments: payments.rows.map(toPayment),
     };
   }
@@ -1313,17 +1880,40 @@ export class PgStore implements Store {
     const { rows } = await c.query(
       `INSERT INTO order_items
          (tenant_id, order_id, product_id, product_name, unit_price_cents,
-          quantity, note, station, status, source, author_name,
-          author_participant_id, ncm, cfop, csosn, delivered_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,
-               CASE WHEN $9 = 'delivered' THEN now() END)
+          base_price_cents, quantity, note, station, status, source,
+          author_name, author_participant_id, ncm, cfop, csosn,
+          delivered_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
+               CASE WHEN $10 = 'delivered' THEN now() END)
        RETURNING *`,
       [tenantId, orderId, input.productId, input.productName,
-       input.unitPriceCents, input.quantity, input.note, input.station,
+       input.unitPriceCents,
+       input.basePriceCents ?? input.unitPriceCents,
+       input.quantity, input.note, input.station,
        delivered ? "delivered" : "pending", input.source,
        input.authorName ?? null, input.authorParticipantId ?? null,
        input.ncm, input.cfop, input.csosn]);
-    return toOrderItem(rows[0]);
+    const itemId = rows[0].id;
+    for (const mod of input.modifiers ?? [])
+      await c.query(
+        `INSERT INTO order_item_modifiers
+           (tenant_id, order_item_id, option_id, group_id, group_name,
+            option_name, price_cents, quantity)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [tenantId, itemId, mod.optionId, mod.groupId, mod.groupName,
+         mod.optionName, mod.priceCents, mod.quantity]);
+    for (const comp of input.components ?? [])
+      await c.query(
+        `INSERT INTO order_item_components
+           (tenant_id, order_item_id, kind, slot_id, slot_name,
+            product_id, product_name, quantity, unit_price_cents,
+            extra_price_cents, note)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
+        [tenantId, itemId, comp.kind, comp.slotId, comp.slotName,
+         comp.productId, comp.productName, comp.quantity,
+         comp.unitPriceCents, comp.extraPriceCents, comp.note]);
+    const items = await this.itemsWithSnapshots(c, tenantId, rows);
+    return items[0]!;
   }
   /** Comanda raiz (sessão) aberta da mesa — filhas não contam (0011). */
   private async openOrderOnTableTx(
@@ -1461,7 +2051,28 @@ export class PgStore implements Store {
     });
   }
 
-  async cancelOrderItem(tenantId: string, orderId: string, itemId: string) {
+  /** Grava o ajuste (0019) na mesma transação que o originou. */
+  private async insertAdjustmentTx(
+    c: pg.PoolClient, tenantId: string, orderId: string,
+    itemId: string | null, kind: OrderAdjustment["kind"],
+    amountCents: number,
+    adjustment: AdjustmentInput | null | undefined,
+  ) {
+    if (!adjustment) return;
+    await c.query(
+      `INSERT INTO order_adjustments
+         (tenant_id, order_id, item_id, kind, reason_code, reason_text,
+          amount_cents, author_user_id, author_role)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [tenantId, orderId, itemId, kind, adjustment.reasonCode,
+       adjustment.reasonText, amountCents, adjustment.authorUserId,
+       adjustment.authorRole]);
+  }
+
+  async cancelOrderItem(
+    tenantId: string, orderId: string, itemId: string,
+    adjustment?: AdjustmentInput | null,
+  ) {
     return this.tx(async (c) => {
       const order = await this.lockOrder(c, tenantId, orderId);
       if (!order) return null;
@@ -1478,7 +2089,13 @@ export class PgStore implements Store {
          SET status = 'cancelled', cancelled_at = now(), updated_at = now()
          WHERE tenant_id = $1 AND id = $2 RETURNING *`,
         [tenantId, itemId]);
-      return toOrderItem(updated.rows[0]);
+      await this.insertAdjustmentTx(c, tenantId, orderId, itemId,
+        "item_cancel",
+        Number(rows[0].quantity) * Number(rows[0].unit_price_cents),
+        adjustment);
+      const items = await this.itemsWithSnapshots(
+        c, tenantId, updated.rows);
+      return items[0]!;
     });
   }
 
@@ -1537,13 +2154,9 @@ export class PgStore implements Store {
     });
   }
 
-  async closeOrder(tenantId: string, orderId: string, input: {
-    discountCents: number; discountPercent: number | null;
-    serviceFeePercent: number; serviceFeeCents: number;
-    subtotalCents: number; totalCents: number; splitCount: number;
-    changeCents: number;
-    payments: PaymentInput[];
-  }) {
+  async closeOrder(
+    tenantId: string, orderId: string, input: CloseOrderInput,
+  ) {
     return this.tx(async (c) => {
       const order = await this.lockOrder(c, tenantId, orderId);
       if (!order) return null;
@@ -1570,13 +2183,8 @@ export class PgStore implements Store {
    * delivery pago no canal ao entregar.
    */
   private async closeOrderTx(
-    c: pg.PoolClient, tenantId: string, order: Order, input: {
-      discountCents: number; discountPercent: number | null;
-      serviceFeePercent: number; serviceFeeCents: number;
-      subtotalCents: number; totalCents: number; splitCount: number;
-      changeCents: number;
-      payments: PaymentInput[];
-    },
+    c: pg.PoolClient, tenantId: string, order: Order,
+    input: CloseOrderInput,
   ): Promise<OrderDetailView> {
     if (input.subtotalCents > MAX_CENTS || input.totalCents > MAX_CENTS ||
         input.changeCents > MAX_CENTS)
@@ -1584,6 +2192,36 @@ export class PgStore implements Store {
         "Valor da comanda acima do limite suportado; confira os " +
         "preços e quantidades dos itens");
     const orderId = order.id;
+    const now = input.benefits?.at ?? new Date();
+    // Benefício do fechamento (0018): revalida/grava na transação;
+    // cotação que mudou aborta sem fechar.
+    let benefitSummary: LoyaltyOrderSummary | null = null;
+    if (input.benefits) {
+      await this.loyaltyLockTx(c, tenantId);
+      const benefits = input.benefits;
+      if ((benefits.couponCode || benefits.redeemPoints > 0) &&
+          (order.couponId || order.loyaltyPointsRedeemed > 0))
+        throw conflict(
+          "Esta comanda já tem cupom/pontos aplicados; feche sem " +
+          "informar outro benefício");
+      if (benefits.phone && order.customerPhone &&
+          benefits.phone !== order.customerPhone &&
+          (order.couponId || order.loyaltyPointsRedeemed > 0))
+        throw conflict(
+          "Telefone diferente do benefício já aplicado na comanda");
+      const quote = await this.quoteBenefitsTx(
+        c, tenantId, benefits,
+        input.benefitBaseCents ?? input.subtotalCents, orderId);
+      if (input.expectedBenefitDiscountCents !== undefined &&
+          quote.totalDiscountCents !==
+            input.expectedBenefitDiscountCents)
+        throw conflict(
+          "O benefício mudou (saldo/limite); confira o desconto " +
+          "e feche de novo",
+          { benefitDiscountCents: quote.totalDiscountCents });
+      benefitSummary = await this.applyQuoteToOrderTx(
+        c, order, benefits, quote, benefits.actorId !== null);
+    }
     for (const p of input.payments) {
       await c.query(
         `INSERT INTO payments
@@ -1609,10 +2247,23 @@ export class PgStore implements Store {
        input.serviceFeePercent, input.serviceFeeCents,
        input.subtotalCents, input.totalCents, input.splitCount,
        input.changeCents, session.rows[0]?.id ?? null]);
+    if (input.manualDiscount && input.manualDiscount.amountCents > 0)
+      await this.insertAdjustmentTx(c, tenantId, orderId, null,
+        "manual_discount", input.manualDiscount.amountCents,
+        input.manualDiscount);
     await this.consumeStockTx(c, tenantId, orderId);
+    const earnSummary = await this.earnOnCloseTx(
+      c, order, input.totalCents, now,
+      input.benefits?.actorId != null);
     await this.maybeAutoCloseRootTx(c, tenantId, order);
     await this.refreshTableStatusTx(c, tenantId, order.tableId);
-    return (await this.orderDetail(c, tenantId, orderId))!;
+    const detail = (await this.orderDetail(c, tenantId, orderId))!;
+    detail.loyalty = earnSummary ?? benefitSummary;
+    if (detail.loyalty && benefitSummary?.accessCode &&
+        !detail.loyalty.accessCode)
+      detail.loyalty = { ...detail.loyalty,
+        accessCode: benefitSummary.accessCode };
+    return detail;
   }
 
   /** Baixa automática da ficha técnica no fechamento (ver acima). */
@@ -1620,15 +2271,60 @@ export class PgStore implements Store {
     c: pg.PoolClient, tenantId: string, orderId: string,
   ) {
     const { rows } = await c.query(
-      `SELECT r.ingredient_id,
-              sum(r.quantity * i.quantity) AS quantity
-       FROM order_items i
-       JOIN recipe_items r
-         ON r.tenant_id = i.tenant_id AND r.product_id = i.product_id
-       WHERE i.tenant_id = $1 AND i.order_id = $2
-         AND i.status <> 'cancelled' AND i.product_id IS NOT NULL
-       GROUP BY r.ingredient_id
-       ORDER BY r.ingredient_id`, [tenantId, orderId]);
+      `SELECT ingredient_id, sum(quantity) AS quantity FROM (
+         -- Produto comum/combo/pizza inteira: ficha do produto.
+         -- Pizza meio a meio NÃO baixa a ficha inteira do sabor
+         -- base: baixa metade de cada sabor (abaixo).
+         SELECT r.ingredient_id,
+                r.quantity * i.quantity AS quantity
+         FROM order_items i
+         JOIN recipe_items r
+           ON r.tenant_id = i.tenant_id AND r.product_id = i.product_id
+         WHERE i.tenant_id = $1 AND i.order_id = $2
+           AND i.status <> 'cancelled' AND i.product_id IS NOT NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM order_item_components oc
+             WHERE oc.tenant_id = i.tenant_id
+               AND oc.order_item_id = i.id AND oc.kind = 'pizza_half')
+         UNION ALL
+         -- Metades da pizza: 0,5 × ficha de cada sabor.
+         SELECT r.ingredient_id,
+                r.quantity * i.quantity * 0.5 AS quantity
+         FROM order_items i
+         JOIN order_item_components oc
+           ON oc.tenant_id = i.tenant_id AND oc.order_item_id = i.id
+          AND oc.kind = 'pizza_half' AND oc.product_id IS NOT NULL
+         JOIN recipe_items r
+           ON r.tenant_id = i.tenant_id AND r.product_id = oc.product_id
+         WHERE i.tenant_id = $1 AND i.order_id = $2
+           AND i.status <> 'cancelled'
+         UNION ALL
+         -- Componentes do combo (fixos + escolhidos).
+         SELECT r.ingredient_id,
+                r.quantity * i.quantity * oc.quantity AS quantity
+         FROM order_items i
+         JOIN order_item_components oc
+           ON oc.tenant_id = i.tenant_id AND oc.order_item_id = i.id
+          AND oc.kind = 'combo' AND oc.product_id IS NOT NULL
+         JOIN recipe_items r
+           ON r.tenant_id = i.tenant_id AND r.product_id = oc.product_id
+         WHERE i.tenant_id = $1 AND i.order_id = $2
+           AND i.status <> 'cancelled'
+         UNION ALL
+         -- Adicionais com ficha própria, por escolha.
+         SELECT r.ingredient_id,
+                r.quantity * i.quantity * om.quantity AS quantity
+         FROM order_items i
+         JOIN order_item_modifiers om
+           ON om.tenant_id = i.tenant_id AND om.order_item_id = i.id
+          AND om.option_id IS NOT NULL
+         JOIN option_recipe_items r
+           ON r.tenant_id = i.tenant_id AND r.option_id = om.option_id
+         WHERE i.tenant_id = $1 AND i.order_id = $2
+           AND i.status <> 'cancelled'
+       ) consumption
+       GROUP BY ingredient_id
+       ORDER BY ingredient_id`, [tenantId, orderId]);
     for (const row of rows as Row[]) {
       const quantity = roundQty(Number(row.quantity));
       if (quantity <= 0) continue;
@@ -1652,20 +2348,106 @@ export class PgStore implements Store {
     }
   }
 
-  async cancelOrder(tenantId: string, orderId: string, reason: string | null) {
+  async cancelOrder(
+    tenantId: string, orderId: string, reason: string | null,
+    adjustment?: AdjustmentInput | null,
+  ) {
     return this.tx(async (c) => {
       const order = await this.lockOrder(c, tenantId, orderId);
       if (!order) return null;
       if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
       await this.assertNoOpenChildrenTx(c, tenantId, orderId);
-      return this.cancelOrderTx(c, tenantId, order, reason);
+      return this.cancelOrderTx(c, tenantId, order, reason, adjustment);
     });
+  }
+
+  // Offline-first (0015): a trava é o UNIQUE (tenant, operação).
+  async deliverPendingOrderItems(tenantId: string, orderId: string) {
+    return this.tx(async (c) => {
+      const order = await this.lockOrder(c, tenantId, orderId);
+      if (!order) return null;
+      if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+      const { rowCount } = await c.query(
+        `UPDATE order_items
+         SET status = 'delivered', delivered_at = now(), updated_at = now()
+         WHERE tenant_id = $1 AND order_id = $2
+           AND status IN ('pending','preparing','ready')`,
+        [tenantId, orderId]);
+      if ((rowCount ?? 0) > 0)
+        await c.query(
+          `UPDATE orders SET updated_at = now()
+           WHERE tenant_id = $1 AND id = $2`, [tenantId, orderId]);
+      return rowCount ?? 0;
+    });
+  }
+
+  async claimClientOperation(input: {
+    tenantId: string; userId: string; clientOperationId: string;
+    kind: ClientOperation["kind"]; payloadHash: string;
+    clientCreatedAt: Date | null;
+  }) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO client_operations
+         (tenant_id, user_id, client_operation_id, kind, payload_hash,
+          client_created_at)
+       VALUES ($1,$2,$3,$4,$5,$6)
+       ON CONFLICT (tenant_id, client_operation_id) DO NOTHING
+       RETURNING *`,
+      [input.tenantId, input.userId, input.clientOperationId,
+       input.kind, input.payloadHash, input.clientCreatedAt]);
+    if (rows[0])
+      return { claimed: true, operation: toClientOperation(rows[0]) };
+    const existing = await this.getClientOperation(
+      input.tenantId, input.clientOperationId);
+    // Sem linha após o conflito só se ela foi apagada no meio
+    // (tenant excluído): trata como conflito p/ o cliente revisar.
+    if (!existing)
+      throw conflict("Operação já registrada; tente sincronizar de novo");
+    return { claimed: false, operation: existing };
+  }
+
+  async completeClientOperation(
+    tenantId: string, clientOperationId: string,
+    outcome: {
+      status: "applied" | "rejected";
+      result: Record<string, unknown> | null;
+      error: ClientOperation["error"];
+    },
+  ) {
+    const { rows } = await this.pool.query(
+      `UPDATE client_operations
+       SET status = $3, result = $4, error = $5, completed_at = now()
+       WHERE tenant_id = $1 AND client_operation_id = $2
+       RETURNING *`,
+      [tenantId, clientOperationId, outcome.status,
+       outcome.result ? JSON.stringify(outcome.result) : null,
+       outcome.error ? JSON.stringify(outcome.error) : null]);
+    return rows[0] ? toClientOperation(rows[0]) : null;
+  }
+
+  async getClientOperation(tenantId: string, clientOperationId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM client_operations
+       WHERE tenant_id = $1 AND client_operation_id = $2`,
+      [tenantId, clientOperationId]);
+    return rows[0] ? toClientOperation(rows[0]) : null;
   }
 
   private async cancelOrderTx(
     c: pg.PoolClient, tenantId: string, order: Order,
     reason: string | null,
+    adjustment?: AdjustmentInput | null,
   ): Promise<OrderDetailView> {
+    await this.reverseBenefitsTx(c, order, null, new Date());
+    // Valor cancelado: subtotal dos itens não cancelados (entregue
+    // incluso), antes de cancelar.
+    const amount = await c.query(
+      `SELECT COALESCE(sum(quantity * unit_price_cents), 0)::bigint
+         AS amount_cents
+       FROM order_items
+       WHERE tenant_id = $1 AND order_id = $2
+         AND status <> 'cancelled'`,
+      [tenantId, order.id]);
     await c.query(
       `UPDATE order_items
        SET status = 'cancelled', cancelled_at = now(), updated_at = now()
@@ -1677,6 +2459,9 @@ export class PgStore implements Store {
        SET status = 'cancelled', cancelled_at = now(),
            cancel_reason = $3, updated_at = now()
        WHERE tenant_id = $1 AND id = $2`, [tenantId, order.id, reason]);
+    await this.insertAdjustmentTx(c, tenantId, order.id, null,
+      "order_cancel", Number(amount.rows[0]?.amount_cents ?? 0),
+      adjustment);
     await this.maybeAutoCloseRootTx(c, tenantId, order);
     await this.refreshTableStatusTx(c, tenantId, order.tableId);
     return (await this.orderDetail(c, tenantId, order.id))!;
@@ -1702,8 +2487,10 @@ export class PgStore implements Store {
          AND o.status = 'open' ${stationClause}
        ORDER BY i.created_at, i.id`,
       values);
-    return rows.map((r: Row) => ({
-      item: toOrderItem(r),
+    const items = await this.itemsWithSnapshots(
+      this.pool, tenantId, rows);
+    return rows.map((r: Row, index: number) => ({
+      item: items[index]!,
       tableLabel: r.table_label ?? null,
       orderType: r.order_type,
       participantName: r.order_participant_name ?? r.author_name ?? null,
@@ -1733,7 +2520,9 @@ export class PgStore implements Store {
          SET status = $3, ${step[1]} = now(), updated_at = now()
          WHERE tenant_id = $1 AND id = $2 RETURNING *`,
         [tenantId, itemId, step[0]]);
-      return toOrderItem(updated.rows[0]);
+      const items = await this.itemsWithSnapshots(
+        c, tenantId, updated.rows);
+      return items[0]!;
     });
   }
 
@@ -2074,15 +2863,20 @@ export class PgStore implements Store {
           [tenantId, order.id]);
         const subtotalCents = Number(sums.rows[0].subtotal);
         const paidCents = Number(sums.rows[0].paid);
+        const discountCents = Math.min(
+          order.discountCents, subtotalCents);
         const serviceFeeCents = Math.round(
-          subtotalCents * input.serviceFeePercent / 100);
-        const totalCents = subtotalCents + serviceFeeCents;
+          (subtotalCents - discountCents) *
+            input.serviceFeePercent / 100);
+        const totalCents =
+          subtotalCents - discountCents + serviceFeeCents;
         if (paidCents > totalCents)
           throw conflict(
             "Uma comanda da mesa já foi paga acima do total; confira " +
             "antes de fechar a mesa inteira",
             { orderId: order.id, totalCents, paidCents });
-        plans.push({ order, subtotalCents, serviceFeeCents, totalCents,
+        plans.push({ order, subtotalCents, discountCents,
+          serviceFeeCents, totalCents,
           remainingCents: totalCents - paidCents });
       }
       const closed: OrderDetailView[] = [];
@@ -2091,7 +2885,7 @@ export class PgStore implements Store {
         const current = await this.lockOrder(c, tenantId, plan.order.id);
         if (!current || current.status !== "open") continue;
         closed.push(await this.closeOrderTx(c, tenantId, current, {
-          discountCents: 0, discountPercent: null,
+          discountCents: plan.discountCents, discountPercent: null,
           serviceFeePercent: input.serviceFeePercent,
           serviceFeeCents: plan.serviceFeeCents,
           subtotalCents: plan.subtotalCents, totalCents: plan.totalCents,
@@ -2970,7 +3764,9 @@ export class PgStore implements Store {
       `INSERT INTO tenant_settings (
          tenant_id, display_name, logo_url, accent_color, default_theme,
          density, service_fee_percent, qr_message, show_service_fee,
-         suggested_tip_percent, menu_mode, pin_auto_lock_minutes)
+         suggested_tip_percent, menu_mode, pin_auto_lock_minutes,
+         pizza_pricing_mode, discount_reason_threshold_percent,
+         discount_reason_threshold_cents)
        VALUES ($1,
          CASE WHEN $2 THEN $3 ELSE NULL END,
          CASE WHEN $4 THEN $5 ELSE NULL END,
@@ -2982,7 +3778,10 @@ export class PgStore implements Store {
          CASE WHEN $16 THEN $17 ELSE true END,
          CASE WHEN $18 THEN $19::integer ELSE NULL END,
          CASE WHEN $20 THEN $21::text ELSE 'collective' END,
-         CASE WHEN $22 THEN $23::integer ELSE 5 END)
+         CASE WHEN $22 THEN $23::integer ELSE 5 END,
+         CASE WHEN $24 THEN $25::text ELSE 'highest' END,
+         CASE WHEN $26 THEN $27 ELSE 10 END,
+         CASE WHEN $28 THEN $29::integer ELSE NULL END)
        ON CONFLICT (tenant_id) DO UPDATE SET
          display_name = CASE WHEN $2 THEN $3
            ELSE tenant_settings.display_name END,
@@ -3006,6 +3805,12 @@ export class PgStore implements Store {
            ELSE tenant_settings.menu_mode END,
          pin_auto_lock_minutes = CASE WHEN $22 THEN $23::integer
            ELSE tenant_settings.pin_auto_lock_minutes END,
+         pizza_pricing_mode = CASE WHEN $24 THEN $25::text
+           ELSE tenant_settings.pizza_pricing_mode END,
+         discount_reason_threshold_percent = CASE WHEN $26 THEN $27
+           ELSE tenant_settings.discount_reason_threshold_percent END,
+         discount_reason_threshold_cents = CASE WHEN $28 THEN $29::integer
+           ELSE tenant_settings.discount_reason_threshold_cents END,
          updated_at = now()
        RETURNING *`,
       [tenantId,
@@ -3019,7 +3824,12 @@ export class PgStore implements Store {
        has(patch.showServiceFee), patch.showServiceFee ?? null,
        has(patch.suggestedTipPercent), patch.suggestedTipPercent ?? null,
        has(patch.menuMode), patch.menuMode ?? null,
-       has(patch.pinAutoLockMinutes), patch.pinAutoLockMinutes ?? null]);
+       has(patch.pinAutoLockMinutes), patch.pinAutoLockMinutes ?? null,
+       has(patch.pizzaPricingMode), patch.pizzaPricingMode ?? null,
+       has(patch.discountReasonThresholdPercent),
+       patch.discountReasonThresholdPercent ?? null,
+       has(patch.discountReasonThresholdCents),
+       patch.discountReasonThresholdCents ?? null]);
     return toTenantSettings(rows[0]);
   }
 
@@ -3520,6 +4330,10 @@ export class PgStore implements Store {
   }
   async anonymizeCustomer(tenantId: string, id: string) {
     const done = await this.tx(async (c) => {
+      const before = await c.query(
+        `SELECT phone FROM customers
+         WHERE tenant_id = $1 AND id = $2`, [tenantId, id]);
+      const oldPhone = before.rows[0]?.phone as string | undefined;
       const { rows } = await c.query(
         `UPDATE customers
          SET name = $3, phone = $4, address = '{}'::jsonb,
@@ -3540,6 +4354,28 @@ export class PgStore implements Store {
          WHERE d.tenant_id = o.tenant_id AND d.order_id = o.id
            AND d.tenant_id = $1 AND d.customer_id = $2`,
         [tenantId, id, ANONYMIZED_CUSTOMER_NAME]);
+      // Fidelidade do mesmo telefone (0018): anonimiza junto.
+      if (oldPhone) {
+        await c.query(
+          `UPDATE loyalty_accounts SET
+             name = $3, phone = '0000' || rpad(substr(
+               regexp_replace(id::text, '[^0-9]', '', 'g'), 1, 11),
+               11, '0'),
+             birthday = NULL, access_code_hash = NULL,
+             updated_at = now()
+           WHERE tenant_id = $1 AND phone = $2`,
+          [tenantId, oldPhone, ANONYMIZED_CUSTOMER_NAME]);
+        await c.query(
+          `UPDATE orders SET customer_phone = '0000' || rpad(substr(
+             regexp_replace(id::text, '[^0-9]', '', 'g'), 1, 11),
+             11, '0')
+           WHERE tenant_id = $1 AND customer_phone = $2`,
+          [tenantId, oldPhone]);
+        await c.query(
+          `UPDATE coupon_redemptions SET phone = NULL
+           WHERE tenant_id = $1 AND phone = $2`,
+          [tenantId, oldPhone]);
+      }
       return true;
     });
     return done ? this.getCustomer(tenantId, id) : null;
@@ -3635,6 +4471,14 @@ export class PgStore implements Store {
             return { view: view!, created: false };
           }
         }
+        let benefitQuote: BenefitQuote | null = null;
+        if (input.benefits) {
+          await this.loyaltyLockTx(c, tenantId);
+          benefitQuote = await this.quoteBenefitsTx(
+            c, tenantId, input.benefits,
+            input.benefitBaseCents ?? input.items.reduce(
+              (sum, i) => sum + i.quantity * i.unitPriceCents, 0));
+        }
         let customerId: string | null = null;
         if (input.customer) {
           const { rows } = await c.query(
@@ -3651,9 +4495,11 @@ export class PgStore implements Store {
           customerId = rows[0].id;
         }
         const orderRows = await c.query(
-          `INSERT INTO orders (tenant_id, type, customer_name)
-           VALUES ($1,'delivery',$2) RETURNING *`,
-          [tenantId, input.customer?.name ?? null]);
+          `INSERT INTO orders
+             (tenant_id, type, customer_name, customer_phone)
+           VALUES ($1,'delivery',$2,$3) RETURNING *`,
+          [tenantId, input.customer?.name ?? null,
+           input.customer?.phone ?? null]);
         const order = toOrder(orderRows.rows[0]);
         for (const item of input.items)
           await this.insertItemTx(c, tenantId, order.id, item);
@@ -3704,6 +4550,12 @@ export class PgStore implements Store {
         }
         if (!deliveryId) throw conflict("Não foi possível gerar o código");
         const view = await this.deliveryView(c, tenantId, deliveryId);
+        if (input.benefits && benefitQuote && view) {
+          view.loyalty = await this.applyQuoteToOrderTx(
+            c, order, input.benefits, benefitQuote, false);
+          view.order = (await this.orderDetail(
+            c, tenantId, order.id))!;
+        }
         return { view: view!, created: true };
       });
     } catch (err) {
@@ -3757,7 +4609,10 @@ export class PgStore implements Store {
   }
   async transitionDeliveryOrder(
     tenantId: string, id: string,
-    input: { to: DeliveryStatus; reason?: string | null; at: Date },
+    input: {
+      to: DeliveryStatus; reason?: string | null; at: Date;
+      adjustment?: AdjustmentInput | null;
+    },
   ) {
     return this.tx(async (c) => {
       const { rows } = await c.query(
@@ -3789,7 +4644,8 @@ export class PgStore implements Store {
       const order = await this.lockOrder(c, tenantId, current.orderId);
       if (order && order.status === "open") {
         if (input.to === "cancelled") {
-          await this.cancelOrderTx(c, tenantId, order, input.reason ?? null);
+          await this.cancelOrderTx(c, tenantId, order,
+            input.reason ?? null, input.adjustment);
         } else if (input.to === "delivered") {
           await c.query(
             `UPDATE order_items
@@ -3801,14 +4657,17 @@ export class PgStore implements Store {
           if (current.paymentChannel === "online") {
             const detail = await this.orderDetail(c, tenantId, order.id);
             const subtotal = detail!.itemsSubtotalCents;
+            const discountCents = Math.min(
+              order.discountCents, subtotal);
+            const totalCents = subtotal - discountCents;
             await this.closeOrderTx(c, tenantId, order, {
-              discountCents: 0, discountPercent: null,
+              discountCents, discountPercent: null,
               serviceFeePercent: 0, serviceFeeCents: 0,
-              subtotalCents: subtotal, totalCents: subtotal,
+              subtotalCents: subtotal, totalCents,
               splitCount: 1, changeCents: 0,
-              payments: subtotal > 0 ? [{
+              payments: totalCents > 0 ? [{
                 method: current.paymentMethod ?? "other",
-                amountCents: subtotal, provider: current.channelType,
+                amountCents: totalCents, provider: current.channelType,
                 externalId: current.externalId,
               }] : [],
             });
@@ -3881,6 +4740,9 @@ export class PgStore implements Store {
            SELECT 1 FROM recipe_items r
            WHERE r.tenant_id = i.tenant_id AND r.ingredient_id = i.id)
          AND NOT EXISTS (
+           SELECT 1 FROM option_recipe_items r
+           WHERE r.tenant_id = i.tenant_id AND r.ingredient_id = i.id)
+         AND NOT EXISTS (
            SELECT 1 FROM stock_movements m
            WHERE m.tenant_id = i.tenant_id AND m.ingredient_id = i.id)`,
       [tenantId, id]);
@@ -3941,6 +4803,73 @@ export class PgStore implements Store {
          WHERE r.tenant_id = $1 AND r.product_id = $2
          ORDER BY lower(i.name)`, [tenantId, productId]);
       return rows.map(toRecipeItemView);
+    });
+  }
+
+  async getOptionRecipe(tenantId: string, optionId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT r.*, i.name AS ingredient_name, i.unit AS ingredient_unit,
+              i.cost_millicents_per_unit
+       FROM option_recipe_items r
+       JOIN ingredients i
+         ON i.tenant_id = r.tenant_id AND i.id = r.ingredient_id
+       WHERE r.tenant_id = $1 AND r.option_id = $2
+       ORDER BY lower(i.name)`, [tenantId, optionId]);
+    return rows.map((r: Row): OptionRecipeItemView => ({
+      tenantId: r.tenant_id, optionId: r.option_id,
+      ingredientId: r.ingredient_id, quantity: Number(r.quantity),
+      ingredientName: r.ingredient_name, unit: r.ingredient_unit,
+      costMillicentsPerUnit: Number(r.cost_millicents_per_unit),
+      costMillicents: Math.round(
+        Number(r.quantity) * Number(r.cost_millicents_per_unit)),
+    }));
+  }
+  async replaceOptionRecipe(
+    tenantId: string, optionId: string,
+    items: Array<{ ingredientId: string; quantity: number }>,
+  ) {
+    return this.tx(async (c) => {
+      const option = await c.query(
+        `SELECT id FROM modifier_options
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, optionId]);
+      if (!option.rows[0]) return null;
+      for (const item of items) {
+        const found = await c.query(
+          "SELECT id FROM ingredients WHERE tenant_id = $1 AND id = $2",
+          [tenantId, item.ingredientId]);
+        if (!found.rows[0]) throw notFound("Insumo não encontrado");
+        if (roundQty(item.quantity) <= 0)
+          throw badRequest(
+            "Quantidade da ficha técnica pequena demais (mínimo 0,001)");
+      }
+      await c.query(
+        `DELETE FROM option_recipe_items
+         WHERE tenant_id = $1 AND option_id = $2`,
+        [tenantId, optionId]);
+      for (const item of items)
+        await c.query(
+          `INSERT INTO option_recipe_items
+             (tenant_id, option_id, ingredient_id, quantity)
+           VALUES ($1,$2,$3,$4)`,
+          [tenantId, optionId, item.ingredientId,
+           roundQty(item.quantity)]);
+      const { rows } = await c.query(
+        `SELECT r.*, i.name AS ingredient_name,
+                i.unit AS ingredient_unit, i.cost_millicents_per_unit
+         FROM option_recipe_items r
+         JOIN ingredients i
+           ON i.tenant_id = r.tenant_id AND i.id = r.ingredient_id
+         WHERE r.tenant_id = $1 AND r.option_id = $2
+         ORDER BY lower(i.name)`, [tenantId, optionId]);
+      return rows.map((r: Row): OptionRecipeItemView => ({
+        tenantId: r.tenant_id, optionId: r.option_id,
+        ingredientId: r.ingredient_id, quantity: Number(r.quantity),
+        ingredientName: r.ingredient_name, unit: r.ingredient_unit,
+        costMillicentsPerUnit: Number(r.cost_millicents_per_unit),
+        costMillicents: Math.round(
+          Number(r.quantity) * Number(r.cost_millicents_per_unit)),
+      }));
     });
   }
 
@@ -4465,6 +5394,498 @@ export class PgStore implements Store {
     return (rows as Row[]).map((r) => r.id as string);
   }
 
+  // ---- Reservas e fila de espera (0017) ----
+
+  async getReservationSettings(tenantId: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM reservation_settings WHERE tenant_id = $1",
+      [tenantId]);
+    return rows[0] ? toReservationSettings(rows[0]) : null;
+  }
+
+  /** Upsert mesclado sob trava da linha do tenant (sem perder campo). */
+  private async upsertReservationSettingsTx(
+    c: pg.PoolClient, tenantId: string,
+    patch: ReservationSettingsPatch & { publicTokenHash?: string },
+  ): Promise<ReservationSettings> {
+    await c.query(
+      "SELECT id FROM tenants WHERE id = $1 FOR UPDATE", [tenantId]);
+    const existing = await c.query(
+      "SELECT * FROM reservation_settings WHERE tenant_id = $1",
+      [tenantId]);
+    const current = existing.rows[0]
+      ? toReservationSettings(existing.rows[0])
+      : { ...reservationSettingsDefaults(tenantId),
+          updatedAt: new Date() };
+    const clean = Object.fromEntries(
+      Object.entries(patch).filter(([, v]) => v !== undefined));
+    const merged = { ...current, ...clean };
+    const { rows } = await c.query(
+      `INSERT INTO reservation_settings (
+         tenant_id, reservations_enabled, waitlist_enabled, auto_confirm,
+         capacity_people, slot_minutes, opens_at, closes_at, timezone,
+         min_advance_minutes, max_advance_days, duration_minutes,
+         tolerance_minutes, max_party_size, reminder_minutes_before,
+         waitlist_avg_turn_minutes, public_token_hash)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)
+       ON CONFLICT (tenant_id) DO UPDATE SET
+         reservations_enabled = EXCLUDED.reservations_enabled,
+         waitlist_enabled = EXCLUDED.waitlist_enabled,
+         auto_confirm = EXCLUDED.auto_confirm,
+         capacity_people = EXCLUDED.capacity_people,
+         slot_minutes = EXCLUDED.slot_minutes,
+         opens_at = EXCLUDED.opens_at, closes_at = EXCLUDED.closes_at,
+         timezone = EXCLUDED.timezone,
+         min_advance_minutes = EXCLUDED.min_advance_minutes,
+         max_advance_days = EXCLUDED.max_advance_days,
+         duration_minutes = EXCLUDED.duration_minutes,
+         tolerance_minutes = EXCLUDED.tolerance_minutes,
+         max_party_size = EXCLUDED.max_party_size,
+         reminder_minutes_before = EXCLUDED.reminder_minutes_before,
+         waitlist_avg_turn_minutes = EXCLUDED.waitlist_avg_turn_minutes,
+         public_token_hash = EXCLUDED.public_token_hash,
+         updated_at = now()
+       RETURNING *`,
+      [tenantId, merged.reservationsEnabled, merged.waitlistEnabled,
+       merged.autoConfirm, merged.capacityPeople, merged.slotMinutes,
+       merged.opensAt, merged.closesAt, merged.timezone,
+       merged.minAdvanceMinutes, merged.maxAdvanceDays,
+       merged.durationMinutes, merged.toleranceMinutes,
+       merged.maxPartySize, merged.reminderMinutesBefore,
+       merged.waitlistAvgTurnMinutes, merged.publicTokenHash ?? null]);
+    return toReservationSettings(rows[0]);
+  }
+
+  async upsertReservationSettings(
+    tenantId: string, patch: ReservationSettingsPatch,
+  ) {
+    return this.tx((c) =>
+      this.upsertReservationSettingsTx(c, tenantId, patch));
+  }
+
+  async setReservationPublicTokenHash(tenantId: string, hash: string) {
+    return this.tx((c) => this.upsertReservationSettingsTx(
+      c, tenantId, { publicTokenHash: hash }));
+  }
+
+  async findTenantByReservationPublicTokenHash(hash: string) {
+    const { rows } = await this.pool.query(
+      `SELECT s.*, t.name AS tenant_name, t.slug AS tenant_slug,
+              t.status AS tenant_status, t.plan AS tenant_plan,
+              t.trial_ends_at AS tenant_trial_ends_at,
+              t.created_at AS tenant_created_at,
+              t.updated_at AS tenant_updated_at
+       FROM reservation_settings s JOIN tenants t ON t.id = s.tenant_id
+       WHERE s.public_token_hash = $1`, [hash]);
+    if (!rows[0]) return null;
+    const r = rows[0] as Row;
+    return {
+      settings: toReservationSettings(r),
+      tenant: {
+        id: r.tenant_id, name: r.tenant_name, slug: r.tenant_slug,
+        status: r.tenant_status, plan: r.tenant_plan,
+        trialEndsAt: asDate(r.tenant_trial_ends_at),
+        createdAt: asDate(r.tenant_created_at)!,
+        updatedAt: asDate(r.tenant_updated_at)!,
+      } as Tenant,
+    };
+  }
+
+  /**
+   * Trava de capacidade da janela: advisory lock por tenant
+   * serializa criações/edições simultâneas do link público; a soma
+   * é das reservas ativas sobrepostas (pendente segura lugar).
+   */
+  private async assertReservationCapacityTx(
+    c: pg.PoolClient, tenantId: string,
+    candidate: { reservedAt: Date; partySize: number; status: string;
+                 phone: string },
+    capacity: { capacityPeople: number; durationMinutes: number;
+                overrideCapacity?: boolean },
+    excludeId?: string,
+  ) {
+    if (candidate.status !== "pendente" &&
+        candidate.status !== "confirmada")
+      return;
+    await c.query(
+      "SELECT pg_advisory_xact_lock(hashtext($1))",
+      [`reservations:${tenantId}`]);
+    const dup = await c.query(
+      `SELECT id FROM reservations
+       WHERE tenant_id = $1 AND phone = $2 AND reserved_at = $3
+         AND status IN ('pendente', 'confirmada')
+         AND ($4::uuid IS NULL OR id <> $4) LIMIT 1`,
+      [tenantId, candidate.phone, candidate.reservedAt,
+       excludeId ?? null]);
+    if (dup.rows[0]) throw conflict(RESERVATION_DUPLICATE_MSG);
+    if (capacity.overrideCapacity) return;
+    const { rows } = await c.query(
+      `SELECT COALESCE(SUM(party_size), 0)::int AS occupied
+       FROM reservations
+       WHERE tenant_id = $1
+         AND status IN ('pendente', 'confirmada')
+         AND reserved_at < $2::timestamptz +
+               ($3 || ' minutes')::interval
+         AND reserved_at + ($3 || ' minutes')::interval > $2
+         AND ($4::uuid IS NULL OR id <> $4)`,
+      [tenantId, candidate.reservedAt,
+       String(capacity.durationMinutes), excludeId ?? null]);
+    const occupied = Number(rows[0].occupied);
+    if (occupied + candidate.partySize > capacity.capacityPeople)
+      throw conflict(RESERVATION_CAPACITY_MSG, {
+        capacityPeople: capacity.capacityPeople,
+        occupiedPeople: occupied,
+        remainingPeople: Math.max(
+          0, capacity.capacityPeople - occupied),
+      });
+  }
+
+  async createReservation(
+    tenantId: string, input: ReservationInput,
+    capacity: { capacityPeople: number; durationMinutes: number;
+                overrideCapacity?: boolean },
+  ) {
+    try {
+      return await this.tx(async (c) => {
+        await this.assertReservationCapacityTx(
+          c, tenantId, input, capacity);
+        const { rows } = await c.query(
+          `INSERT INTO reservations (
+             tenant_id, reserved_at, party_size, customer_name, phone,
+             status, table_id, code, tracking_token_hash, notes,
+             source, created_by, confirmed_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+           RETURNING *`,
+          [tenantId, input.reservedAt, input.partySize,
+           input.customerName, input.phone, input.status, input.tableId,
+           input.code, input.trackingTokenHash, input.notes,
+           input.source, input.createdBy, input.confirmedAt]);
+        return toReservation(rows[0]);
+      });
+    } catch (err) {
+      mapUniqueViolation(err);
+    }
+  }
+
+  async listReservations(tenantId: string, filters: ReservationFilters) {
+    const values: unknown[] = [tenantId];
+    let where = "tenant_id = $1";
+    if (filters.from) {
+      values.push(filters.from);
+      where += ` AND reserved_at >= $${values.length}`;
+    }
+    if (filters.to) {
+      values.push(filters.to);
+      where += ` AND reserved_at < $${values.length}`;
+    }
+    if (filters.statuses && filters.statuses.length > 0) {
+      values.push(filters.statuses);
+      where += ` AND status = ANY($${values.length})`;
+    }
+    const { rows } = await this.pool.query(
+      `SELECT * FROM reservations WHERE ${where}
+       ORDER BY reserved_at, created_at`, values);
+    return rows.map(toReservation);
+  }
+
+  async getReservation(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM reservations WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return rows[0] ? toReservation(rows[0]) : null;
+  }
+
+  async findReservationByTrackingHash(tenantId: string, hash: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM reservations
+       WHERE tenant_id = $1 AND tracking_token_hash = $2`,
+      [tenantId, hash]);
+    return rows[0] ? toReservation(rows[0]) : null;
+  }
+
+  async updateReservation(
+    tenantId: string, id: string, patch: ReservationPatch,
+    capacity: { capacityPeople: number; durationMinutes: number;
+                overrideCapacity?: boolean },
+  ) {
+    try {
+      return await this.tx(async (c) => {
+        const found = await c.query(
+          `SELECT * FROM reservations
+           WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [tenantId, id]);
+        if (!found.rows[0]) return null;
+        const current = toReservation(found.rows[0]);
+        const clean = Object.fromEntries(
+          Object.entries(patch).filter(([, v]) => v !== undefined));
+        const next = { ...current, ...clean };
+        // Confirmar pendente (que já segurava lugar) não revalida
+        // capacidade; só mudança de horário/grupo/telefone revalida.
+        const capacityRelevant =
+          next.reservedAt.getTime() !== current.reservedAt.getTime() ||
+          next.partySize !== current.partySize ||
+          next.phone !== current.phone ||
+          ((current.status !== "pendente" &&
+            current.status !== "confirmada") &&
+           (next.status === "pendente" ||
+            next.status === "confirmada"));
+        if (capacityRelevant)
+          await this.assertReservationCapacityTx(
+            c, tenantId, next, capacity, id);
+        const update = buildUpdate(clean as Record<string, unknown>, {
+          reservedAt: "reserved_at", partySize: "party_size",
+          customerName: "customer_name", phone: "phone",
+          status: "status", tableId: "table_id", notes: "notes",
+          confirmedAt: "confirmed_at", cancelledAt: "cancelled_at",
+          noShowAt: "no_show_at", cancelReason: "cancel_reason",
+        }, 3);
+        if (!update) return current;
+        const { rows } = await c.query(
+          `UPDATE reservations SET ${update.set}, updated_at = now()
+           WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+          [tenantId, id, ...update.values]);
+        return toReservation(rows[0]);
+      });
+    } catch (err) {
+      mapUniqueViolation(err);
+    }
+  }
+
+  async seatReservation(
+    tenantId: string, id: string,
+    input: { tableId: string; waiterId: string; at: Date },
+  ) {
+    try {
+      return await this.tx(async (c) => {
+        const found = await c.query(
+          `SELECT * FROM reservations
+           WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [tenantId, id]);
+        if (!found.rows[0]) return null;
+        const reservation = toReservation(found.rows[0]);
+        if (reservation.status !== "pendente" &&
+            reservation.status !== "confirmada")
+          throw conflict("Reserva não está ativa para sentar");
+        await c.query(
+          `SELECT id FROM dining_tables
+           WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [tenantId, input.tableId]);
+        const existing = await this.openOrderOnTableTx(
+          c, tenantId, input.tableId);
+        if (existing)
+          throw conflict(OPEN_ORDER_ON_TABLE_MSG,
+            { orderId: existing.id });
+        const orderRows = await c.query(
+          `INSERT INTO orders
+             (tenant_id, type, table_id, customer_name, waiter_id)
+           VALUES ($1,'table',$2,$3,$4) RETURNING *`,
+          [tenantId, input.tableId, reservation.customerName,
+           input.waiterId]);
+        const order = toOrder(orderRows.rows[0]);
+        await this.setTableStatusTx(
+          c, tenantId, input.tableId, "occupied");
+        const { rows } = await c.query(
+          `UPDATE reservations SET status = 'sentada', table_id = $3,
+             order_id = $4, seated_at = $5,
+             confirmed_at = COALESCE(confirmed_at, $5),
+             updated_at = now()
+           WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+          [tenantId, id, input.tableId, order.id, input.at]);
+        return {
+          reservation: toReservation(rows[0]),
+          order: (await this.orderDetail(c, tenantId, order.id))!,
+        };
+      });
+    } catch (err) {
+      if ((err as { code?: string }).code === "23505") {
+        const existing = await this.getOpenOrderForTable(
+          tenantId, input.tableId);
+        if (existing)
+          throw conflict(OPEN_ORDER_ON_TABLE_MSG,
+            { orderId: existing.order.id });
+      }
+      mapUniqueViolation(err);
+    }
+  }
+
+  async createWaitlistEntry(
+    tenantId: string, input: WaitlistEntryInput,
+  ) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO waitlist_entries (
+           tenant_id, customer_name, phone, party_size, source, code,
+           tracking_token_hash, notes, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+        [tenantId, input.customerName, input.phone, input.partySize,
+         input.source, input.code, input.trackingTokenHash,
+         input.notes, input.createdBy]);
+      return toWaitlistEntry(rows[0]);
+    } catch (err) {
+      mapUniqueViolation(err);
+    }
+  }
+
+  async listWaitlistEntries(tenantId: string, statuses: WaitlistStatus[]) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM waitlist_entries
+       WHERE tenant_id = $1 AND status = ANY($2)
+       ORDER BY created_at, id`, [tenantId, statuses]);
+    return rows.map(toWaitlistEntry);
+  }
+
+  async getWaitlistEntry(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM waitlist_entries WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return rows[0] ? toWaitlistEntry(rows[0]) : null;
+  }
+
+  async findWaitlistEntryByTrackingHash(tenantId: string, hash: string) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM waitlist_entries
+       WHERE tenant_id = $1 AND tracking_token_hash = $2`,
+      [tenantId, hash]);
+    return rows[0] ? toWaitlistEntry(rows[0]) : null;
+  }
+
+  async updateWaitlistEntry(
+    tenantId: string, id: string, patch: WaitlistEntryPatch,
+  ) {
+    try {
+      const clean = Object.fromEntries(
+        Object.entries(patch).filter(([, v]) => v !== undefined));
+      const update = buildUpdate(clean as Record<string, unknown>, {
+        customerName: "customer_name", phone: "phone",
+        partySize: "party_size", status: "status", notes: "notes",
+        calledAt: "called_at", cancelledAt: "cancelled_at",
+      }, 3);
+      if (!update) return this.getWaitlistEntry(tenantId, id);
+      const { rows } = await this.pool.query(
+        `UPDATE waitlist_entries SET ${update.set}, updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+        [tenantId, id, ...update.values]);
+      return rows[0] ? toWaitlistEntry(rows[0]) : null;
+    } catch (err) {
+      mapUniqueViolation(err);
+    }
+  }
+
+  async seatWaitlistEntry(
+    tenantId: string, id: string,
+    input: { tableId: string; waiterId: string; at: Date },
+  ) {
+    try {
+      return await this.tx(async (c) => {
+        const found = await c.query(
+          `SELECT * FROM waitlist_entries
+           WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [tenantId, id]);
+        if (!found.rows[0]) return null;
+        const entry = toWaitlistEntry(found.rows[0]);
+        if (entry.status !== "aguardando" && entry.status !== "chamado")
+          throw conflict("Entrada da fila não está ativa para sentar");
+        await c.query(
+          `SELECT id FROM dining_tables
+           WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [tenantId, input.tableId]);
+        const existing = await this.openOrderOnTableTx(
+          c, tenantId, input.tableId);
+        if (existing)
+          throw conflict(OPEN_ORDER_ON_TABLE_MSG,
+            { orderId: existing.id });
+        const orderRows = await c.query(
+          `INSERT INTO orders
+             (tenant_id, type, table_id, customer_name, waiter_id)
+           VALUES ($1,'table',$2,$3,$4) RETURNING *`,
+          [tenantId, input.tableId, entry.customerName, input.waiterId]);
+        const order = toOrder(orderRows.rows[0]);
+        await this.setTableStatusTx(
+          c, tenantId, input.tableId, "occupied");
+        const { rows } = await c.query(
+          `UPDATE waitlist_entries SET status = 'sentado',
+             table_id = $3, order_id = $4, seated_at = $5,
+             updated_at = now()
+           WHERE tenant_id = $1 AND id = $2 RETURNING *`,
+          [tenantId, id, input.tableId, order.id, input.at]);
+        return {
+          entry: toWaitlistEntry(rows[0]),
+          order: (await this.orderDetail(c, tenantId, order.id))!,
+        };
+      });
+    } catch (err) {
+      if ((err as { code?: string }).code === "23505") {
+        const existing = await this.getOpenOrderForTable(
+          tenantId, input.tableId);
+        if (existing)
+          throw conflict(OPEN_ORDER_ON_TABLE_MSG,
+            { orderId: existing.order.id });
+      }
+      mapUniqueViolation(err);
+    }
+  }
+
+  async createGuestNotification(
+    tenantId: string, input: GuestNotificationInput,
+  ) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO guest_notifications (
+         tenant_id, reservation_id, waitlist_entry_id, kind, status,
+         phone, message, scheduled_at, recorded_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+      [tenantId, input.reservationId, input.waitlistEntryId, input.kind,
+       input.status, input.phone, input.message, input.scheduledAt,
+       input.recordedAt]);
+    return toGuestNotification(rows[0]);
+  }
+
+  async listGuestNotifications(
+    tenantId: string,
+    filters: { reservationId?: string; waitlistEntryId?: string;
+               kind?: GuestNotificationKind; limit?: number },
+  ) {
+    const values: unknown[] = [tenantId];
+    let where = "tenant_id = $1";
+    if (filters.reservationId) {
+      values.push(filters.reservationId);
+      where += ` AND reservation_id = $${values.length}`;
+    }
+    if (filters.waitlistEntryId) {
+      values.push(filters.waitlistEntryId);
+      where += ` AND waitlist_entry_id = $${values.length}`;
+    }
+    if (filters.kind) {
+      values.push(filters.kind);
+      where += ` AND kind = $${values.length}`;
+    }
+    values.push(filters.limit ?? 500);
+    const { rows } = await this.pool.query(
+      `SELECT * FROM guest_notifications WHERE ${where}
+       ORDER BY created_at DESC LIMIT $${values.length}`, values);
+    return rows.map(toGuestNotification);
+  }
+
+  async recordDueGuestReminders(tenantId: string, now: Date) {
+    const { rowCount } = await this.pool.query(
+      `UPDATE guest_notifications
+       SET status = 'recorded', recorded_at = $2
+       WHERE tenant_id = $1 AND kind = 'reminder'
+         AND status = 'scheduled' AND scheduled_at <= $2`,
+      [tenantId, now]);
+    return rowCount ?? 0;
+  }
+
+  async cancelScheduledGuestReminders(
+    tenantId: string, reservationId: string,
+  ) {
+    const { rowCount } = await this.pool.query(
+      `UPDATE guest_notifications SET status = 'cancelled'
+       WHERE tenant_id = $1 AND reservation_id = $2
+         AND kind = 'reminder' AND status = 'scheduled'`,
+      [tenantId, reservationId]);
+    return rowCount ?? 0;
+  }
+
   async audit(
     tenantId: string | null, userId: string | null, action: string,
     metadata: Record<string, unknown> = {},
@@ -4483,5 +5904,979 @@ export class PgStore implements Store {
         error: err instanceof Error ? err.message : String(err),
       }));
     }
+  }
+
+  // ---- Fidelidade e cupons (0018) ----
+  // Advisory lock por tenant serializa aplicar/fechar com benefício
+  // (limites do cupom e saldo não furam em corrida); conta é travada
+  // FOR UPDATE ao debitar/creditar/expirar.
+
+  private async loyaltyLockTx(c: pg.PoolClient, tenantId: string) {
+    await c.query(
+      "SELECT pg_advisory_xact_lock(hashtext($1))",
+      [`loyalty:${tenantId}`]);
+  }
+  private async loyaltyConfigTx(
+    q: pg.Pool | pg.PoolClient, tenantId: string,
+  ): Promise<LoyaltyConfig> {
+    const { rows } = await q.query(
+      "SELECT * FROM loyalty_settings WHERE tenant_id = $1",
+      [tenantId]);
+    return rows[0]
+      ? toLoyaltySettings(rows[0])
+      : loyaltySettingsDefaults(tenantId);
+  }
+  private async expireAccountTx(
+    c: pg.PoolClient, account: LoyaltyAccount, now: Date,
+  ): Promise<number> {
+    const { rows } = await c.query(
+      `SELECT id, remaining_points FROM loyalty_movements
+       WHERE tenant_id = $1 AND account_id = $2
+         AND remaining_points > 0 AND expires_at IS NOT NULL
+         AND expires_at <= $3
+       FOR UPDATE`,
+      [account.tenantId, account.id, now]);
+    const expired = (rows as Row[]).reduce(
+      (sum, r) => sum + Number(r.remaining_points), 0);
+    if (expired <= 0) return 0;
+    await c.query(
+      `UPDATE loyalty_movements SET remaining_points = 0
+       WHERE tenant_id = $1 AND account_id = $2
+         AND remaining_points > 0 AND expires_at IS NOT NULL
+         AND expires_at <= $3`,
+      [account.tenantId, account.id, now]);
+    account.pointsBalance = Math.max(
+      0, account.pointsBalance - expired);
+    await c.query(
+      `UPDATE loyalty_accounts
+       SET points_balance = $3, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2`,
+      [account.tenantId, account.id, account.pointsBalance]);
+    await c.query(
+      `INSERT INTO loyalty_movements
+         (tenant_id, account_id, type, points, balance_after,
+          reason, created_at)
+       VALUES ($1,$2,'expiracao',$3,$4,'Pontos expirados',$5)`,
+      [account.tenantId, account.id, -expired,
+       account.pointsBalance, now]);
+    return expired;
+  }
+  private async creditPointsTx(
+    c: pg.PoolClient, account: LoyaltyAccount, points: number,
+    input: { type: "ganho" | "ajuste"; orderId: string | null;
+             reason: string | null; actorId: string | null;
+             at: Date },
+  ): Promise<LoyaltyMovement> {
+    const settings = await this.loyaltyConfigTx(c, account.tenantId);
+    account.pointsBalance += points;
+    await c.query(
+      `UPDATE loyalty_accounts
+       SET points_balance = $3, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2`,
+      [account.tenantId, account.id, account.pointsBalance]);
+    const { rows } = await c.query(
+      `INSERT INTO loyalty_movements
+         (tenant_id, account_id, order_id, type, points,
+          balance_after, remaining_points, expires_at, reason,
+          created_by, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$5,$7,$8,$9,$10)
+       RETURNING *`,
+      [account.tenantId, account.id, input.orderId, input.type,
+       points, account.pointsBalance,
+       pointsExpiryAt(settings, input.at), input.reason,
+       input.actorId, input.at]);
+    return toLoyaltyMovement(rows[0]);
+  }
+  private async debitPointsTx(
+    c: pg.PoolClient, account: LoyaltyAccount, points: number,
+    input: { type: "resgate" | "ajuste"; orderId: string | null;
+             reason: string | null; actorId: string | null;
+             at: Date },
+  ): Promise<LoyaltyMovement> {
+    // FIFO: consome os lotes mais antigos primeiro.
+    const { rows: lots } = await c.query(
+      `SELECT id, remaining_points FROM loyalty_movements
+       WHERE tenant_id = $1 AND account_id = $2
+         AND remaining_points > 0
+       ORDER BY created_at, seq FOR UPDATE`,
+      [account.tenantId, account.id]);
+    let remaining = points;
+    for (const lot of lots as Row[]) {
+      if (remaining <= 0) break;
+      const take = Math.min(Number(lot.remaining_points), remaining);
+      await c.query(
+        `UPDATE loyalty_movements
+         SET remaining_points = remaining_points - $3
+         WHERE tenant_id = $1 AND id = $2`,
+        [account.tenantId, lot.id, take]);
+      remaining -= take;
+    }
+    account.pointsBalance = Math.max(0, account.pointsBalance - points);
+    await c.query(
+      `UPDATE loyalty_accounts
+       SET points_balance = $3, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2`,
+      [account.tenantId, account.id, account.pointsBalance]);
+    const { rows } = await c.query(
+      `INSERT INTO loyalty_movements
+         (tenant_id, account_id, order_id, type, points,
+          balance_after, reason, created_by, created_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       RETURNING *`,
+      [account.tenantId, account.id, input.orderId, input.type,
+       -points, account.pointsBalance, input.reason,
+       input.actorId, input.at]);
+    return toLoyaltyMovement(rows[0]);
+  }
+  private async upsertLoyaltyAccountTx(
+    c: pg.PoolClient, tenantId: string,
+    input: { phone: string; name: string | null;
+             birthday: string | null },
+  ): Promise<{ account: LoyaltyAccount; created: boolean;
+               accessCode: string | null }> {
+    const accessCode = newAccessCode();
+    const { rows } = await c.query(
+      `INSERT INTO loyalty_accounts
+         (tenant_id, phone, name, birthday, access_code_hash)
+       VALUES ($1,$2,$3,$4::date,$5)
+       ON CONFLICT (tenant_id, phone) DO UPDATE SET
+         name = COALESCE(EXCLUDED.name, loyalty_accounts.name),
+         birthday = COALESCE(EXCLUDED.birthday,
+                             loyalty_accounts.birthday),
+         updated_at = now()
+       RETURNING *, birthday::text AS birthday_text,
+                 (xmax = 0) AS inserted`,
+      [tenantId, input.phone, input.name, input.birthday,
+       hashOpaqueToken(accessCode)]);
+    const created = rows[0].inserted === true;
+    return {
+      account: toLoyaltyAccount(rows[0]), created,
+      accessCode: created ? accessCode : null,
+    };
+  }
+  private async lockLoyaltyAccountByPhoneTx(
+    c: pg.PoolClient, tenantId: string, phone: string,
+  ): Promise<LoyaltyAccount | null> {
+    const { rows } = await c.query(
+      `SELECT *, birthday::text AS birthday_text
+       FROM loyalty_accounts
+       WHERE tenant_id = $1 AND phone = $2 FOR UPDATE`,
+      [tenantId, phone]);
+    return rows[0] ? toLoyaltyAccount(rows[0]) : null;
+  }
+  private async priorPurchasesTx(
+    q: pg.Pool | pg.PoolClient, tenantId: string, phone: string,
+    excludeOrderId?: string | null,
+  ): Promise<number> {
+    const { rows } = await q.query(
+      `SELECT count(*)::bigint AS total FROM (
+         SELECT o.id FROM orders o
+         WHERE o.tenant_id = $1 AND o.customer_phone = $2
+           AND o.status = 'closed'
+           AND ($3::uuid IS NULL OR o.id <> $3)
+         UNION
+         SELECT d.order_id FROM delivery_orders d
+         JOIN customers cu
+           ON cu.tenant_id = d.tenant_id AND cu.id = d.customer_id
+         WHERE d.tenant_id = $1 AND cu.phone = $2
+           AND d.status = 'delivered'
+           AND ($3::uuid IS NULL OR d.order_id <> $3)
+       ) purchases`,
+      [tenantId, phone, excludeOrderId ?? null]);
+    const account = await q.query(
+      `SELECT purchases_count FROM loyalty_accounts
+       WHERE tenant_id = $1 AND phone = $2`, [tenantId, phone]);
+    return Math.max(
+      Number(rows[0].total),
+      Number(account.rows[0]?.purchases_count ?? 0));
+  }
+  private async quoteBenefitsTx(
+    c: pg.PoolClient, tenantId: string,
+    benefits: OrderBenefitsInput, baseCents: number,
+    excludeOrderId?: string | null,
+  ): Promise<BenefitQuote> {
+    const settings = await this.loyaltyConfigTx(c, tenantId);
+    let coupon: Coupon | null = null;
+    let usesTotal = 0;
+    let usesByPhone = 0;
+    if (benefits.couponCode) {
+      const { rows } = await c.query(
+        `SELECT cp.*,
+           (SELECT count(*) FROM coupon_redemptions r
+            WHERE r.tenant_id = cp.tenant_id AND r.coupon_id = cp.id
+              AND r.status = 'active')::bigint AS redemption_count
+         FROM coupons cp
+         WHERE cp.tenant_id = $1 AND cp.code = $2`,
+        [tenantId, normalizeCouponCode(benefits.couponCode)]);
+      coupon = rows[0] ? toCoupon(rows[0]) : null;
+      if (coupon) {
+        const uses = await c.query(
+          `SELECT
+             count(*)::bigint AS total,
+             count(*) FILTER (WHERE phone = $4)::bigint AS by_phone
+           FROM coupon_redemptions
+           WHERE tenant_id = $1 AND coupon_id = $2
+             AND status = 'active'
+             AND ($3::uuid IS NULL OR order_id <> $3)`,
+          [tenantId, coupon.id, excludeOrderId ?? null,
+           benefits.phone]);
+        usesTotal = Number(uses.rows[0].total);
+        usesByPhone = Number(uses.rows[0].by_phone);
+      }
+    }
+    let account: LoyaltyAccount | null = null;
+    if (benefits.phone) {
+      account = await this.lockLoyaltyAccountByPhoneTx(
+        c, tenantId, benefits.phone);
+      if (account) await this.expireAccountTx(c, account, benefits.at);
+    }
+    return evaluateBenefits({
+      settings, benefits, baseCents, coupon,
+      couponUsesTotal: usesTotal, couponUsesByPhone: usesByPhone,
+      account,
+      priorPurchases: benefits.phone
+        ? await this.priorPurchasesTx(
+            c, tenantId, benefits.phone, excludeOrderId)
+        : 0,
+    });
+  }
+  private async applyQuoteToOrderTx(
+    c: pg.PoolClient, order: Order, benefits: OrderBenefitsInput,
+    quote: BenefitQuote, revealAccessCode: boolean,
+  ): Promise<LoyaltyOrderSummary> {
+    let account: LoyaltyAccount | null = null;
+    let accessCode: string | null = null;
+    if (benefits.phone) {
+      const upserted = await this.upsertLoyaltyAccountTx(
+        c, order.tenantId, {
+          phone: benefits.phone,
+          name: benefits.name ?? order.customerName,
+          birthday: benefits.birthday,
+        });
+      account = upserted.account;
+      if (upserted.created && revealAccessCode)
+        accessCode = upserted.accessCode;
+      order.customerPhone = benefits.phone;
+      order.loyaltyAccountId = account.id;
+      if (benefits.name) order.customerName = benefits.name;
+    }
+    if (quote.coupon) {
+      order.couponId = quote.coupon.id;
+      order.couponCode = quote.coupon.code;
+      order.couponDiscountCents = quote.coupon.discountCents;
+      await c.query(
+        `INSERT INTO coupon_redemptions
+           (tenant_id, coupon_id, order_id, loyalty_account_id,
+            phone, channel, discount_cents, created_by, created_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+        [order.tenantId, quote.coupon.id, order.id,
+         account?.id ?? null, benefits.phone, benefits.channel,
+         quote.coupon.discountCents, benefits.actorId, benefits.at]);
+    }
+    if (quote.redeemPoints > 0) {
+      account = account ?? await this.lockLoyaltyAccountByPhoneTx(
+        c, order.tenantId, benefits.phone!);
+      await this.debitPointsTx(c, account!, quote.redeemPoints, {
+        type: "resgate", orderId: order.id,
+        reason: "Resgate de pontos na comanda",
+        actorId: benefits.actorId, at: benefits.at,
+      });
+      order.loyaltyPointsRedeemed = quote.redeemPoints;
+      order.loyaltyDiscountCents = quote.loyaltyDiscountCents;
+      order.loyaltyAccountId = account!.id;
+    }
+    order.discountCents += quote.totalDiscountCents;
+    await c.query(
+      `UPDATE orders SET
+         customer_phone = $3, customer_name = $4,
+         loyalty_account_id = $5, coupon_id = $6, coupon_code = $7,
+         coupon_discount_cents = $8, loyalty_points_redeemed = $9,
+         loyalty_discount_cents = $10, discount_cents = $11,
+         updated_at = now()
+       WHERE tenant_id = $1 AND id = $2`,
+      [order.tenantId, order.id, order.customerPhone,
+       order.customerName, order.loyaltyAccountId, order.couponId,
+       order.couponCode, order.couponDiscountCents,
+       order.loyaltyPointsRedeemed, order.loyaltyDiscountCents,
+       order.discountCents]);
+    return {
+      accountId: account?.id ?? order.loyaltyAccountId,
+      phone: order.customerPhone,
+      couponCode: order.couponCode,
+      couponDiscountCents: order.couponDiscountCents,
+      redeemPoints: order.loyaltyPointsRedeemed,
+      loyaltyDiscountCents: order.loyaltyDiscountCents,
+      pointsEarned: order.loyaltyPointsEarned,
+      pointsBalance: account?.pointsBalance ?? null,
+      accessCode,
+    };
+  }
+  private async reverseBenefitsTx(
+    c: pg.PoolClient, order: Order,
+    actorId: string | null, at: Date,
+  ): Promise<void> {
+    await c.query(
+      `UPDATE coupon_redemptions
+       SET status = 'reversed', reversed_at = $3
+       WHERE tenant_id = $1 AND order_id = $2 AND status = 'active'`,
+      [order.tenantId, order.id, at]);
+    if (order.loyaltyPointsRedeemed > 0 && order.loyaltyAccountId) {
+      const counts = await c.query(
+        `SELECT
+           count(*) FILTER (WHERE type = 'resgate')::bigint
+             AS redeems,
+           count(*) FILTER (WHERE type = 'ajuste' AND points > 0
+             AND reason =
+               'Estorno de pontos (comanda cancelada/removida)')
+             ::bigint AS refunds
+         FROM loyalty_movements
+         WHERE tenant_id = $1 AND order_id = $2`,
+        [order.tenantId, order.id]);
+      if (Number(counts.rows[0].refunds) <
+          Number(counts.rows[0].redeems)) {
+        const { rows } = await c.query(
+          `SELECT *, birthday::text AS birthday_text
+           FROM loyalty_accounts
+           WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+          [order.tenantId, order.loyaltyAccountId]);
+        if (rows[0]) {
+          const account = toLoyaltyAccount(rows[0]);
+          await this.expireAccountTx(c, account, at);
+          await this.creditPointsTx(
+            c, account, order.loyaltyPointsRedeemed, {
+              type: "ajuste", orderId: order.id,
+              reason:
+                "Estorno de pontos (comanda cancelada/removida)",
+              actorId, at,
+            });
+        }
+      }
+    }
+  }
+  private async earnOnCloseTx(
+    c: pg.PoolClient, order: Order, totalCents: number, at: Date,
+    revealAccessCode: boolean,
+  ): Promise<LoyaltyOrderSummary | null> {
+    if (!order.customerPhone) return null;
+    const settings = await this.loyaltyConfigTx(c, order.tenantId);
+    const upserted = await this.upsertLoyaltyAccountTx(
+      c, order.tenantId, {
+        phone: order.customerPhone, name: order.customerName,
+        birthday: null,
+      });
+    const account = upserted.account;
+    await this.expireAccountTx(c, account, at);
+    const already = await c.query(
+      `SELECT id FROM loyalty_movements
+       WHERE tenant_id = $1 AND order_id = $2 AND type = 'ganho'`,
+      [order.tenantId, order.id]);
+    if (already.rows.length === 0) {
+      const points = earnPointsFor(settings, totalCents);
+      if (points > 0) {
+        await this.creditPointsTx(c, account, points, {
+          type: "ganho", orderId: order.id,
+          reason: "Pontos da compra", actorId: null, at,
+        });
+      }
+      account.totalSpentCents += totalCents;
+      account.purchasesCount += 1;
+      account.lastPurchaseAt = at;
+      await c.query(
+        `UPDATE loyalty_accounts SET
+           total_spent_cents = $3, purchases_count = $4,
+           last_purchase_at = $5, updated_at = now()
+         WHERE tenant_id = $1 AND id = $2`,
+        [order.tenantId, account.id, account.totalSpentCents,
+         account.purchasesCount, at]);
+      order.loyaltyPointsEarned = points;
+      await c.query(
+        `UPDATE orders SET loyalty_account_id = $3,
+           loyalty_points_earned = $4
+         WHERE tenant_id = $1 AND id = $2`,
+        [order.tenantId, order.id, account.id, points]);
+    }
+    order.loyaltyAccountId = account.id;
+    return {
+      accountId: account.id, phone: order.customerPhone,
+      couponCode: order.couponCode,
+      couponDiscountCents: order.couponDiscountCents,
+      redeemPoints: order.loyaltyPointsRedeemed,
+      loyaltyDiscountCents: order.loyaltyDiscountCents,
+      pointsEarned: order.loyaltyPointsEarned,
+      pointsBalance: account.pointsBalance,
+      accessCode: upserted.created && revealAccessCode
+        ? upserted.accessCode : null,
+    };
+  }
+
+  async getLoyaltySettings(tenantId: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM loyalty_settings WHERE tenant_id = $1",
+      [tenantId]);
+    return rows[0] ? toLoyaltySettings(rows[0]) : null;
+  }
+  private async upsertLoyaltySettingsTx(
+    c: pg.PoolClient, tenantId: string,
+    patch: LoyaltySettingsPatch & { publicTokenHash?: string },
+  ): Promise<LoyaltySettings> {
+    await c.query(
+      "SELECT id FROM tenants WHERE id = $1 FOR UPDATE", [tenantId]);
+    const current = await this.loyaltyConfigTx(c, tenantId);
+    const clean = Object.fromEntries(
+      Object.entries(patch).filter(([, v]) => v !== undefined));
+    const merged = { ...current, ...clean };
+    const { rows } = await c.query(
+      `INSERT INTO loyalty_settings (
+         tenant_id, enabled, points_per_real, point_value_cents,
+         min_redeem_points, points_expiry_days,
+         allow_combine_coupon_points, public_token_hash)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+       ON CONFLICT (tenant_id) DO UPDATE SET
+         enabled = EXCLUDED.enabled,
+         points_per_real = EXCLUDED.points_per_real,
+         point_value_cents = EXCLUDED.point_value_cents,
+         min_redeem_points = EXCLUDED.min_redeem_points,
+         points_expiry_days = EXCLUDED.points_expiry_days,
+         allow_combine_coupon_points =
+           EXCLUDED.allow_combine_coupon_points,
+         public_token_hash = EXCLUDED.public_token_hash,
+         updated_at = now()
+       RETURNING *`,
+      [tenantId, merged.enabled, merged.pointsPerReal,
+       merged.pointValueCents, merged.minRedeemPoints,
+       merged.pointsExpiryDays, merged.allowCombineCouponPoints,
+       merged.publicTokenHash ?? null]);
+    return toLoyaltySettings(rows[0]);
+  }
+  async upsertLoyaltySettings(
+    tenantId: string, patch: LoyaltySettingsPatch,
+  ) {
+    return this.tx((c) =>
+      this.upsertLoyaltySettingsTx(c, tenantId, patch));
+  }
+  async setLoyaltyPublicTokenHash(tenantId: string, hash: string) {
+    return this.tx((c) => this.upsertLoyaltySettingsTx(
+      c, tenantId, { publicTokenHash: hash }));
+  }
+  async findTenantByLoyaltyPublicTokenHash(hash: string) {
+    const { rows } = await this.pool.query(
+      `SELECT s.*, t.name AS tenant_name, t.slug AS tenant_slug,
+              t.status AS tenant_status, t.plan AS tenant_plan,
+              t.trial_ends_at AS tenant_trial_ends_at,
+              t.created_at AS tenant_created_at,
+              t.updated_at AS tenant_updated_at
+       FROM loyalty_settings s JOIN tenants t ON t.id = s.tenant_id
+       WHERE s.public_token_hash = $1`, [hash]);
+    if (!rows[0]) return null;
+    const r = rows[0] as Row;
+    return {
+      settings: toLoyaltySettings(r),
+      tenant: {
+        id: r.tenant_id, name: r.tenant_name, slug: r.tenant_slug,
+        status: r.tenant_status, plan: r.tenant_plan,
+        trialEndsAt: asDate(r.tenant_trial_ends_at),
+        createdAt: asDate(r.tenant_created_at)!,
+        updatedAt: asDate(r.tenant_updated_at)!,
+      } as Tenant,
+    };
+  }
+
+  private static COUPON_SQL = `
+    SELECT cp.*,
+      (SELECT count(*) FROM coupon_redemptions r
+       WHERE r.tenant_id = cp.tenant_id AND r.coupon_id = cp.id
+         AND r.status = 'active')::bigint AS redemption_count
+    FROM coupons cp`;
+  async listCoupons(tenantId: string) {
+    const { rows } = await this.pool.query(
+      `${PgStore.COUPON_SQL}
+       WHERE cp.tenant_id = $1 ORDER BY lower(cp.code)`, [tenantId]);
+    return rows.map(toCoupon);
+  }
+  async getCoupon(tenantId: string, id: string) {
+    const { rows } = await this.pool.query(
+      `${PgStore.COUPON_SQL}
+       WHERE cp.tenant_id = $1 AND cp.id = $2`, [tenantId, id]);
+    return rows[0] ? toCoupon(rows[0]) : null;
+  }
+  async createCoupon(tenantId: string, input: CouponInput) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO coupons (
+           tenant_id, code, description, discount_type,
+           discount_value, min_order_cents, starts_at, ends_at,
+           total_limit, per_customer_limit, first_purchase_only,
+           birthday_only, birthday_window, channels,
+           restricted_phone, active, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,
+                 $15,$16,$17)
+         RETURNING *, 0::bigint AS redemption_count`,
+        [tenantId, normalizeCouponCode(input.code),
+         input.description, input.discountType, input.discountValue,
+         input.minOrderCents, input.startsAt, input.endsAt,
+         input.totalLimit, input.perCustomerLimit,
+         input.firstPurchaseOnly, input.birthdayOnly,
+         input.birthdayWindow, input.channels, input.restrictedPhone,
+         input.active, input.createdBy]);
+      return toCoupon(rows[0]);
+    } catch (err) {
+      const e = err as { code?: string; constraint?: string };
+      if (e.code === "23505" && e.constraint?.includes("coupons"))
+        throw conflict(DUPLICATE_COUPON_MSG);
+      throw err;
+    }
+  }
+  async updateCoupon(
+    tenantId: string, id: string, patch: CouponPatch,
+  ) {
+    const current = await this.getCoupon(tenantId, id);
+    if (!current) return null;
+    const clean = Object.fromEntries(
+      Object.entries(patch).filter(([, v]) => v !== undefined));
+    const merged = { ...current, ...clean };
+    try {
+      const { rows } = await this.pool.query(
+        `UPDATE coupons SET
+           code = $3, description = $4, discount_type = $5,
+           discount_value = $6, min_order_cents = $7,
+           starts_at = $8, ends_at = $9, total_limit = $10,
+           per_customer_limit = $11, first_purchase_only = $12,
+           birthday_only = $13, birthday_window = $14,
+           channels = $15, restricted_phone = $16, active = $17,
+           updated_at = now()
+         WHERE tenant_id = $1 AND id = $2
+         RETURNING *`,
+        [tenantId, id, normalizeCouponCode(merged.code),
+         merged.description, merged.discountType,
+         merged.discountValue, merged.minOrderCents, merged.startsAt,
+         merged.endsAt, merged.totalLimit, merged.perCustomerLimit,
+         merged.firstPurchaseOnly, merged.birthdayOnly,
+         merged.birthdayWindow, merged.channels,
+         merged.restrictedPhone, merged.active]);
+      return rows[0]
+        ? { ...toCoupon(rows[0]),
+            redemptionCount: current.redemptionCount }
+        : null;
+    } catch (err) {
+      const e = err as { code?: string; constraint?: string };
+      if (e.code === "23505" && e.constraint?.includes("coupons"))
+        throw conflict(DUPLICATE_COUPON_MSG);
+      throw err;
+    }
+  }
+  async deleteCoupon(tenantId: string, id: string) {
+    const current = await this.getCoupon(tenantId, id);
+    if (!current) return false;
+    if (current.redemptionCount > 0 ||
+        (await this.pool.query(
+          `SELECT id FROM coupon_redemptions
+           WHERE tenant_id = $1 AND coupon_id = $2 LIMIT 1`,
+          [tenantId, id])).rows.length > 0)
+      throw conflict(
+        "Cupom já foi usado; desative-o em vez de excluir");
+    const { rowCount } = await this.pool.query(
+      "DELETE FROM coupons WHERE tenant_id = $1 AND id = $2",
+      [tenantId, id]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async expireLoyaltyPoints(
+    tenantId: string, now: Date, accountId?: string,
+  ) {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `SELECT *, birthday::text AS birthday_text
+         FROM loyalty_accounts
+         WHERE tenant_id = $1
+           AND ($2::uuid IS NULL OR id = $2)
+           AND EXISTS (SELECT 1 FROM loyalty_movements m
+             WHERE m.tenant_id = loyalty_accounts.tenant_id
+               AND m.account_id = loyalty_accounts.id
+               AND m.remaining_points > 0
+               AND m.expires_at IS NOT NULL AND m.expires_at <= $3)
+         FOR UPDATE`,
+        [tenantId, accountId ?? null, now]);
+      let count = 0;
+      for (const row of rows as Row[]) {
+        const account = toLoyaltyAccount(row);
+        if (await this.expireAccountTx(c, account, now) > 0)
+          count += 1;
+      }
+      return count;
+    });
+  }
+  async listLoyaltyAccounts(
+    tenantId: string, filters: { q?: string; limit?: number },
+  ) {
+    await this.expireLoyaltyPoints(tenantId, new Date());
+    const needle = filters.q?.trim() ?? "";
+    const digits = needle.replace(/\D/g, "");
+    const { rows } = await this.pool.query(
+      `SELECT *, birthday::text AS birthday_text
+       FROM loyalty_accounts
+       WHERE tenant_id = $1
+         AND ($2 = '' OR lower(coalesce(name,'')) LIKE
+                '%' || lower($2) || '%'
+              OR ($3 <> '' AND phone LIKE '%' || $3 || '%'))
+       ORDER BY last_purchase_at DESC NULLS LAST, created_at DESC
+       LIMIT $4`,
+      [tenantId, needle, digits, filters.limit ?? 200]);
+    return rows.map(toLoyaltyAccount);
+  }
+  async getLoyaltyAccount(tenantId: string, id: string) {
+    await this.expireLoyaltyPoints(tenantId, new Date(), id);
+    const { rows } = await this.pool.query(
+      `SELECT *, birthday::text AS birthday_text
+       FROM loyalty_accounts WHERE tenant_id = $1 AND id = $2`,
+      [tenantId, id]);
+    return rows[0] ? toLoyaltyAccount(rows[0]) : null;
+  }
+  async getLoyaltyAccountByPhone(tenantId: string, phone: string) {
+    const { rows } = await this.pool.query(
+      `SELECT *, birthday::text AS birthday_text
+       FROM loyalty_accounts WHERE tenant_id = $1 AND phone = $2`,
+      [tenantId, phone]);
+    if (!rows[0]) return null;
+    await this.expireLoyaltyPoints(
+      tenantId, new Date(), rows[0].id);
+    const fresh = await this.pool.query(
+      `SELECT *, birthday::text AS birthday_text
+       FROM loyalty_accounts WHERE tenant_id = $1 AND phone = $2`,
+      [tenantId, phone]);
+    return fresh.rows[0] ? toLoyaltyAccount(fresh.rows[0]) : null;
+  }
+  async createLoyaltyAccount(tenantId: string, input: {
+    phone: string; name: string | null; birthday: string | null;
+    accessCodeHash: string;
+  }) {
+    try {
+      const { rows } = await this.pool.query(
+        `INSERT INTO loyalty_accounts
+           (tenant_id, phone, name, birthday, access_code_hash)
+         VALUES ($1,$2,$3,$4::date,$5)
+         RETURNING *, birthday::text AS birthday_text`,
+        [tenantId, input.phone, input.name, input.birthday,
+         input.accessCodeHash]);
+      return toLoyaltyAccount(rows[0]);
+    } catch (err) {
+      const e = err as { code?: string; constraint?: string };
+      if (e.code === "23505" &&
+          e.constraint?.includes("loyalty_accounts"))
+        throw conflict(DUPLICATE_LOYALTY_ACCOUNT_MSG);
+      throw err;
+    }
+  }
+  async updateLoyaltyAccount(tenantId: string, id: string, patch: {
+    name?: string | null; birthday?: string | null;
+  }) {
+    const current = await this.getLoyaltyAccount(tenantId, id);
+    if (!current) return null;
+    const name = patch.name !== undefined ? patch.name : current.name;
+    const birthday = patch.birthday !== undefined
+      ? patch.birthday : current.birthday;
+    const { rows } = await this.pool.query(
+      `UPDATE loyalty_accounts
+       SET name = $3, birthday = $4::date, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2
+       RETURNING *, birthday::text AS birthday_text`,
+      [tenantId, id, name, birthday]);
+    return rows[0] ? toLoyaltyAccount(rows[0]) : null;
+  }
+  async setLoyaltyAccessCodeHash(
+    tenantId: string, id: string, hash: string,
+  ) {
+    const { rows } = await this.pool.query(
+      `UPDATE loyalty_accounts
+       SET access_code_hash = $3, updated_at = now()
+       WHERE tenant_id = $1 AND id = $2
+       RETURNING *, birthday::text AS birthday_text`,
+      [tenantId, id, hash]);
+    return rows[0] ? toLoyaltyAccount(rows[0]) : null;
+  }
+  async listLoyaltyMovements(
+    tenantId: string, accountId: string, limit = 100,
+  ) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM loyalty_movements
+       WHERE tenant_id = $1 AND account_id = $2
+       ORDER BY created_at DESC, seq DESC LIMIT $3`,
+      [tenantId, accountId, limit]);
+    return rows.map(toLoyaltyMovement);
+  }
+  async adjustLoyaltyPoints(tenantId: string, accountId: string,
+    input: { points: number; reason: string; actorId: string;
+             at: Date }) {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `SELECT *, birthday::text AS birthday_text
+         FROM loyalty_accounts
+         WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+        [tenantId, accountId]);
+      if (!rows[0]) return null;
+      const account = toLoyaltyAccount(rows[0]);
+      await this.expireAccountTx(c, account, input.at);
+      if (input.points < 0 &&
+          -input.points > account.pointsBalance)
+        throw conflict(
+          "Ajuste maior que o saldo: saldo nunca fica negativo",
+          { pointsBalance: account.pointsBalance });
+      const movement = input.points > 0
+        ? await this.creditPointsTx(c, account, input.points, {
+            type: "ajuste", orderId: null, reason: input.reason,
+            actorId: input.actorId, at: input.at,
+          })
+        : await this.debitPointsTx(c, account, -input.points, {
+            type: "ajuste", orderId: null, reason: input.reason,
+            actorId: input.actorId, at: input.at,
+          });
+      return { account, movement };
+    });
+  }
+  async listLapsedLoyaltyAccounts(
+    tenantId: string, days: number, now: Date,
+  ) {
+    await this.expireLoyaltyPoints(tenantId, now);
+    const { rows } = await this.pool.query(
+      `SELECT *, birthday::text AS birthday_text
+       FROM loyalty_accounts
+       WHERE tenant_id = $1 AND last_purchase_at IS NOT NULL
+         AND last_purchase_at <= $2::timestamptz -
+             ($3 || ' days')::interval
+       ORDER BY last_purchase_at ASC`,
+      [tenantId, now, String(days)]);
+    return rows.map(toLoyaltyAccount);
+  }
+
+  async previewOrderBenefits(tenantId: string, input: {
+    benefits: OrderBenefitsInput;
+    baseCents: number;
+    excludeOrderId?: string | null;
+  }) {
+    return this.tx((c) => this.quoteBenefitsTx(
+      c, tenantId, input.benefits, input.baseCents,
+      input.excludeOrderId));
+  }
+  async applyOrderBenefits(tenantId: string, orderId: string,
+    input: { benefits: OrderBenefitsInput; baseCents: number }) {
+    return this.tx(async (c) => {
+      await this.loyaltyLockTx(c, tenantId);
+      const order = await this.lockOrder(c, tenantId, orderId);
+      if (!order) return null;
+      if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+      if (order.couponId || order.loyaltyPointsRedeemed > 0)
+        throw conflict(
+          "Esta comanda já tem cupom/pontos aplicados; remova " +
+          "antes de aplicar outro");
+      const paid = await c.query(
+        `SELECT COALESCE(sum(amount_cents),0)::bigint AS total
+         FROM payments WHERE tenant_id = $1 AND order_id = $2
+           AND reversed_at IS NULL`, [tenantId, orderId]);
+      if (Number(paid.rows[0].total) > 0)
+        throw conflict(
+          "Comanda já tem pagamento registrado; benefício só " +
+          "antes de pagar");
+      const quote = await this.quoteBenefitsTx(
+        c, tenantId, input.benefits, input.baseCents, orderId);
+      const summary = await this.applyQuoteToOrderTx(
+        c, order, input.benefits, quote,
+        input.benefits.actorId !== null);
+      const detail = (await this.orderDetail(c, tenantId, orderId))!;
+      detail.loyalty = summary;
+      return detail;
+    });
+  }
+  async removeOrderBenefits(
+    tenantId: string, orderId: string,
+    input: { actorId: string | null; at: Date },
+  ) {
+    return this.tx(async (c) => {
+      const order = await this.lockOrder(c, tenantId, orderId);
+      if (!order) return null;
+      if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+      const paid = await c.query(
+        `SELECT COALESCE(sum(amount_cents),0)::bigint AS total
+         FROM payments WHERE tenant_id = $1 AND order_id = $2
+           AND reversed_at IS NULL`, [tenantId, orderId]);
+      if (Number(paid.rows[0].total) > 0)
+        throw conflict(
+          "Comanda já tem pagamento registrado; não dá para " +
+          "remover o benefício");
+      await this.reverseBenefitsTx(c, order, input.actorId, input.at);
+      await c.query(
+        `UPDATE orders SET
+           discount_cents = GREATEST(0, discount_cents -
+             coupon_discount_cents - loyalty_discount_cents),
+           coupon_id = NULL, coupon_code = NULL,
+           coupon_discount_cents = 0, loyalty_points_redeemed = 0,
+           loyalty_discount_cents = 0, updated_at = now()
+         WHERE tenant_id = $1 AND id = $2`, [tenantId, orderId]);
+      return this.orderDetail(c, tenantId, orderId);
+    });
+  }
+  async identifyOrderCustomer(tenantId: string, orderId: string,
+    input: { phone: string; name: string | null;
+             birthday: string | null; revealAccessCode: boolean;
+             at: Date }) {
+    return this.tx(async (c) => {
+      const order = await this.lockOrder(c, tenantId, orderId);
+      if (!order) return null;
+      if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+      const upserted = await this.upsertLoyaltyAccountTx(
+        c, tenantId, {
+          phone: input.phone,
+          name: input.name ?? order.customerName,
+          birthday: input.birthday,
+        });
+      await c.query(
+        `UPDATE orders SET customer_phone = $3,
+           loyalty_account_id = $4,
+           customer_name = COALESCE($5, customer_name),
+           updated_at = now()
+         WHERE tenant_id = $1 AND id = $2`,
+        [tenantId, orderId, input.phone, upserted.account.id,
+         input.name]);
+      return {
+        order: (await this.orderDetail(c, tenantId, orderId))!,
+        account: upserted.account,
+        accessCode: upserted.created && input.revealAccessCode
+          ? upserted.accessCode : null,
+        created: upserted.created,
+      };
+    });
+  }
+
+  // ---- Relatórios do dono + pacote do contador (0019) ----
+  async getReportData(
+    tenantId: string, from: Date, to: Date,
+    fromDate: string, toDate: string,
+  ): Promise<ReportRawData> {
+    const ordersQ = await this.pool.query(
+      `SELECT o.*, t.label AS table_label,
+              d.channel_type AS d_channel_type,
+              d.fulfillment AS d_fulfillment,
+              d.channel_fee_percent AS d_channel_fee_percent,
+              d.delivery_fee_cents AS d_delivery_fee_cents
+       FROM orders o
+       LEFT JOIN dining_tables t
+         ON t.tenant_id = o.tenant_id AND t.id = o.table_id
+       LEFT JOIN delivery_orders d
+         ON d.tenant_id = o.tenant_id AND d.order_id = o.id
+       WHERE o.tenant_id = $1
+         AND ((o.status = 'closed' AND o.closed_at >= $2
+               AND o.closed_at < $3)
+           OR (o.status = 'cancelled' AND o.cancelled_at >= $2
+               AND o.cancelled_at < $3))
+       ORDER BY o.opened_at`, [tenantId, from, to]);
+    const orders = (ordersQ.rows as Row[]).map((r) => ({
+      order: toOrder(r),
+      tableLabel: r.table_label ?? null,
+      delivery: r.d_channel_type ? {
+        channelType: r.d_channel_type,
+        fulfillment: r.d_fulfillment,
+        channelFeePercent: Number(r.d_channel_fee_percent),
+        deliveryFeeCents: r.d_delivery_fee_cents,
+      } : null,
+    }));
+    const orderIds = orders.map((o) => o.order.id);
+    const itemsQ = await this.pool.query(
+      `SELECT * FROM order_items
+       WHERE tenant_id = $1
+         AND (order_id = ANY($2::uuid[])
+           OR (status = 'cancelled' AND cancelled_at >= $3
+               AND cancelled_at < $4))
+       ORDER BY created_at, id`, [tenantId, orderIds, from, to]);
+    const items = await this.itemsWithSnapshots(
+      this.pool, tenantId, itemsQ.rows);
+    const paymentsQ = await this.pool.query(
+      `SELECT * FROM payments
+       WHERE tenant_id = $1 AND order_id = ANY($2::uuid[])
+       ORDER BY created_at, id`, [tenantId, orderIds]);
+    const adjustmentsQ = await this.pool.query(
+      `SELECT * FROM order_adjustments
+       WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3
+       ORDER BY created_at, id`, [tenantId, from, to]);
+    const membersQ = await this.pool.query(
+      `SELECT m.user_id, m.role, u.name
+       FROM memberships m JOIN users u ON u.id = m.user_id
+       WHERE m.tenant_id = $1`, [tenantId]);
+    const tablesQ = await this.pool.query(
+      `SELECT count(*)::bigint AS total FROM dining_tables
+       WHERE tenant_id = $1 AND active`, [tenantId]);
+    const productsQ = await this.pool.query(
+      `SELECT p.id, p.name, p.price_cents, p.active,
+              (SELECT sum(r.quantity * i.cost_millicents_per_unit)
+               FROM recipe_items r
+               JOIN ingredients i
+                 ON i.tenant_id = r.tenant_id
+                AND i.id = r.ingredient_id
+               WHERE r.tenant_id = p.tenant_id
+                 AND r.product_id = p.id) AS recipe_cost
+       FROM products p WHERE p.tenant_id = $1`, [tenantId]);
+    const optionCostsQ = await this.pool.query(
+      `SELECT r.option_id,
+              sum(r.quantity * i.cost_millicents_per_unit) AS cost
+       FROM option_recipe_items r
+       JOIN ingredients i
+         ON i.tenant_id = r.tenant_id AND i.id = r.ingredient_id
+       WHERE r.tenant_id = $1
+       GROUP BY r.option_id`, [tenantId]);
+    const fiscalQ = await this.pool.query(
+      `SELECT * FROM fiscal_documents
+       WHERE tenant_id = $1
+         AND ((COALESCE(issued_at, created_at) >= $2
+               AND COALESCE(issued_at, created_at) < $3)
+           OR (cancelled_at >= $2 AND cancelled_at < $3))
+       ORDER BY created_at`, [tenantId, from, to]);
+    const entriesQ = await this.pool.query(
+      `SELECT * FROM financial_entries
+       WHERE tenant_id = $1 AND due_date >= $2 AND due_date <= $3
+       ORDER BY due_date, created_at`, [tenantId, fromDate, toDate]);
+    const movementsQ = await this.pool.query(
+      `SELECT * FROM stock_movements
+       WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3
+       ORDER BY created_at, id`, [tenantId, from, to]);
+    const ingredientsQ = await this.pool.query(
+      "SELECT * FROM ingredients WHERE tenant_id = $1", [tenantId]);
+    const redemptionsQ = await this.pool.query(
+      `SELECT r.*, c.code AS coupon_code
+       FROM coupon_redemptions r
+       LEFT JOIN coupons c
+         ON c.tenant_id = r.tenant_id AND c.id = r.coupon_id
+       WHERE r.tenant_id = $1 AND r.created_at >= $2
+         AND r.created_at < $3
+       ORDER BY r.created_at`, [tenantId, from, to]);
+    const loyaltyQ = await this.pool.query(
+      `SELECT * FROM loyalty_movements
+       WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3
+       ORDER BY created_at, seq`, [tenantId, from, to]);
+    const optionRecipeCostMillicents: Record<string, number> = {};
+    for (const r of optionCostsQ.rows as Row[])
+      optionRecipeCostMillicents[r.option_id] = Number(r.cost);
+    return {
+      orders,
+      items,
+      payments: (paymentsQ.rows as Row[]).map(toPayment),
+      adjustments: (adjustmentsQ.rows as Row[]).map(toOrderAdjustment),
+      members: (membersQ.rows as Row[]).map((r) => ({
+        userId: r.user_id, name: r.name, role: r.role,
+      })),
+      activeTables: Number(tablesQ.rows[0]?.total ?? 0),
+      products: (productsQ.rows as Row[]).map((r) => ({
+        id: r.id, name: r.name, priceCents: r.price_cents,
+        active: r.active,
+        recipeCostMillicents: r.recipe_cost === null ||
+            r.recipe_cost === undefined
+          ? null : Number(r.recipe_cost),
+      })),
+      optionRecipeCostMillicents,
+      fiscalDocuments: (fiscalQ.rows as Row[]).map(toFiscalDocument),
+      financialEntries: (entriesQ.rows as Row[]).map(toFinancialEntry),
+      stockMovements: (movementsQ.rows as Row[]).map(toStockMovement),
+      ingredients: (ingredientsQ.rows as Row[]).map(toIngredient),
+      couponRedemptions: (redemptionsQ.rows as Row[]).map((r) => ({
+        ...toCouponRedemption(r), couponCode: r.coupon_code ?? null,
+      })),
+      loyaltyMovements: (loyaltyQ.rows as Row[]).map(toLoyaltyMovement),
+    };
   }
 }

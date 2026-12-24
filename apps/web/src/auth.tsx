@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import {
+  ApiError,
   api,
   clearTokens,
   getAccessToken,
@@ -19,9 +20,35 @@ import {
   setTokens,
   unwrapItem,
 } from "./api";
+import { clearReadCache } from "./offline/db";
 import type { Tenant, User } from "./types";
 
 const TENANT_KEY = "olho-certo.activeTenantId";
+// Retrato da sessão (usuário + estabelecimentos, SEM token) p/
+// reabrir o app offline: sem ele, recarregar sem rede derrubava
+// p/ o login e o PDV parava. Limpo no logout/bloqueio.
+const SNAPSHOT_KEY = "olho-certo.sessionSnapshot";
+
+interface SessionSnapshot {
+  user: User;
+  tenants: Tenant[];
+}
+
+function saveSnapshot(user: User, tenants: Tenant[]): void {
+  try {
+    localStorage.setItem(SNAPSHOT_KEY, JSON.stringify({ user, tenants }));
+  } catch { /* armazenamento cheio/indisponível: segue sem retrato */ }
+}
+function loadSnapshot(): SessionSnapshot | null {
+  try {
+    const raw = localStorage.getItem(SNAPSHOT_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SessionSnapshot;
+    return parsed.user && Array.isArray(parsed.tenants) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
 
 interface AuthState {
   status: "loading" | "anonymous" | "authenticated";
@@ -120,6 +147,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     (rawUser: User, rawTenants: Tenant[], preferredTenantId?: string) => {
       const nextUser = normalizeUser(rawUser);
       const nextTenants = rawTenants.map(normalizeTenant);
+      saveSnapshot(nextUser, nextTenants);
       setUser(nextUser);
       setTenants(nextTenants);
       // /me é a fonte da verdade: quem voltou a "active" sai da lista
@@ -159,6 +187,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     clearTokens();
     setAuthMethod("password");
     localStorage.removeItem(TENANT_KEY);
+    localStorage.removeItem(SNAPSHOT_KEY);
+    void clearReadCache().catch(() => undefined);
     setUser(null);
     setTenants([]);
     setActiveTenantId(null);
@@ -169,6 +199,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   // Sessão morreu (refresh recusado): volta pro login.
   useEffect(() => {
     setSessionExpiredHandler(() => {
+      localStorage.removeItem(SNAPSHOT_KEY);
+      void clearReadCache().catch(() => undefined);
       setUser(null);
       setTenants([]);
       setActiveTenantId(null);
@@ -210,7 +242,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         setAuthMethod(data.authMethod === "pin" ? "pin" : "password");
         applySession(data.user, data.tenants ?? []);
       })
-      .catch(() => clearSession());
+      .catch((err: unknown) => {
+        // Sessão recusada de verdade (401): limpa. Rede fora/API
+        // caída: reabre pelo retrato local e o PDV segue offline;
+        // se a sessão tiver morrido, a sincronização avisa e pede
+        // login sem apagar a fila.
+        const snapshot = loadSnapshot();
+        if ((err instanceof ApiError && err.status === 401) || !snapshot) {
+          clearSession();
+          return;
+        }
+        setAuthMethod(getRefreshToken() ? "password" : "pin");
+        applySession(snapshot.user, snapshot.tenants);
+      });
   }, [applySession, clearSession]);
 
   // Resposta de login (senha ou Google): desafio do 2FA ou sessão
@@ -221,6 +265,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     }): string | null => {
       if (data.totpRequired && data.challengeToken)
         return data.challengeToken;
+      void clearReadCache().catch(() => undefined);
       setTokens(data.accessToken, data.refreshToken);
       setAuthMethod("password");
       const tenants = data.tenants ?? (data.tenant ? [data.tenant] : []);
@@ -279,6 +324,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         body: { challengeToken, code },
         auth: false,
       });
+      void clearReadCache().catch(() => undefined);
       setTokens(data.accessToken, data.refreshToken);
       setAuthMethod("password");
       applySession(data.user, data.tenants ?? []);
@@ -295,6 +341,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         method: "POST", body: { tenantSlug, pin }, auth: false,
       });
       // Sessão de PIN não tem refresh: guarda só o access token curto.
+      void clearReadCache().catch(() => undefined);
       setAccessTokenOnly(data.accessToken);
       setAuthMethod("pin");
       setPinAutoLockMinutes(data.pinAutoLockMinutes ?? 5);
@@ -320,6 +367,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         body: input,
         auth: false,
       });
+      void clearReadCache().catch(() => undefined);
       setTokens(data.accessToken, data.refreshToken);
       const created = data.tenant ? [data.tenant] : (data.tenants ?? []);
       applySession(data.user, created, data.tenant?.id);
@@ -345,6 +393,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, [clearSession]);
 
   const selectTenant = useCallback((tenantId: string) => {
+    const previous = activeTenantIdRef.current;
+    if (previous && previous !== tenantId)
+      void clearReadCache(previous).catch(() => undefined);
     localStorage.setItem(TENANT_KEY, tenantId);
     setActiveTenantId(tenantId);
   }, []);

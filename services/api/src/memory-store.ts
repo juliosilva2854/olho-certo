@@ -8,8 +8,19 @@ import {
   MAX_CENTS, MAX_STOCK_QUANTITY, OPEN_ORDER_ON_TABLE_MSG,
   ORDER_NOT_OPEN_MSG, SEED_PLANS,
   TABLE_HAS_ORDERS_MSG, TRIAL_DAYS, ANONYMIZED_CUSTOMER_NAME,
-  anonymizedPhone,
+  anonymizedPhone, RESERVATION_CAPACITY_MSG, RESERVATION_DUPLICATE_MSG,
+  WAITLIST_DUPLICATE_MSG, DUPLICATE_COUPON_MSG,
+  DUPLICATE_LOYALTY_ACCOUNT_MSG,
 } from "./store.js";
+import {
+  earnPointsFor, evaluateBenefits, loyaltySettingsDefaults,
+  newAccessCode, normalizeCouponCode, pointsExpiryAt,
+  type LoyaltyConfig,
+} from "./loyalty.js";
+import { hashOpaqueToken } from "./security.js";
+import {
+  byArrival, occupiedPeopleInWindow, reservationSettingsDefaults,
+} from "./reservations.js";
 import {
   isValidDeliveryTransition, newDeliveryCode, roundQty,
 } from "./delivery.js";
@@ -23,7 +34,8 @@ import type {
   Camera, CameraInput, CameraPatch, CameraStatus, CameraZone,
   CameraZoneInput, CameraZonePatch, EdgeDevice, OccupancyEvent,
   OccupancySource, TenantAlert, TenantAlertInput, TenantAlertPatch,
-  CashMovement, CashMovementKind, CashSession, DashboardRange,
+  CashMovement, CashMovementKind, CashSession, ClientOperation,
+  DashboardRange,
   CashSummary, Category, CategoryInput, CategoryPatch, DiningTable,
   FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
   GoogleLoginTicket, IntegrationInput, IntegrationType, ItemStatus,
@@ -46,10 +58,23 @@ import type {
   FinancialEntryFilters, FinancialEntryInput, FinancialEntryPatch,
   Ingredient, IngredientInput, IngredientPatch, RecipeItem,
   RecipeItemView, StockMovement, StockMovementType,
+  ModifierGroup, ModifierGroupInput, ModifierGroupPatch,
+  ModifierOption, ModifierOptionInput, ModifierOptionPatch,
+  ComboComponent, ComboSlot, ComboDefinition, ComboDefinitionInput,
+  OptionRecipeItem, OptionRecipeItemView,
   InvoiceInput, InvoicePatch, Plan, PlanInput, PlanPatch,
   PlatformAuditEntry, PlatformAuditFilters, Subscription,
   SubscriptionInput, SubscriptionInvoice, SubscriptionPatch,
   TenantNote,
+  GuestNotification, GuestNotificationInput, GuestNotificationKind,
+  Reservation, ReservationFilters, ReservationInput, ReservationPatch,
+  ReservationSettings, ReservationSettingsPatch,
+  WaitlistEntry, WaitlistEntryInput, WaitlistEntryPatch, WaitlistStatus,
+  BenefitQuote, CloseOrderInput, Coupon, CouponInput, CouponPatch,
+  CouponRedemption, LoyaltyAccount, LoyaltyMovement,
+  LoyaltyOrderSummary, LoyaltySettings, LoyaltySettingsPatch,
+  OrderBenefitsInput,
+  AdjustmentInput, OrderAdjustment, ReportRawData,
 } from "./store.js";
 
 const lower = (s: string) => s.toLowerCase();
@@ -74,6 +99,7 @@ export class MemoryStore implements Store {
   areas: Area[] = [];
   tables: DiningTable[] = [];
   orders: Order[] = [];
+  clientOperations: ClientOperation[] = [];
   orderParticipants: OrderParticipant[] = [];
   orderItems: OrderItem[] = [];
   payments: Payment[] = [];
@@ -102,6 +128,14 @@ export class MemoryStore implements Store {
   deliveryOrders: DeliveryOrder[] = [];
   ingredients: Ingredient[] = [];
   recipeItems: RecipeItem[] = [];
+  // Adicionais/combos (0016): grupo guarda vínculos; opção é linha
+  // própria (como no Postgres); combo idem (componentes/slots).
+  modifierGroups: Array<Omit<ModifierGroup, "options">> = [];
+  modifierOptions: ModifierOption[] = [];
+  comboComponents: ComboComponent[] = [];
+  comboSlots: Array<Omit<ComboSlot, "options">> = [];
+  comboSlotOptions: ComboSlot["options"] = [];
+  optionRecipeItems: OptionRecipeItem[] = [];
   stockMovements: StockMovement[] = [];
   financialEntries: FinancialEntry[] = [];
   private occupancySeq = 0;
@@ -123,6 +157,19 @@ export class MemoryStore implements Store {
     createdAt: Date;
   }> = [];
   tenantNotes: TenantNote[] = [];
+  // Reservas e fila de espera (0017).
+  reservationSettings = new Map<string, ReservationSettings>();
+  reservations: Reservation[] = [];
+  waitlistEntries: WaitlistEntry[] = [];
+  guestNotifications: GuestNotification[] = [];
+  // Fidelidade e cupons (0018).
+  loyaltySettings = new Map<string, LoyaltySettings>();
+  loyaltyAccounts: LoyaltyAccount[] = [];
+  loyaltyMovements: LoyaltyMovement[] = [];
+  coupons: Coupon[] = [];
+  couponRedemptions: CouponRedemption[] = [];
+  // Relatórios/contador (0019): cancelamentos e desconto manual.
+  orderAdjustments: OrderAdjustment[] = [];
 
   /** Assinatura trial de tenant novo (espelha o backfill da 0010). */
   private createTrialSubscription(tenant: Tenant, now: Date) {
@@ -478,6 +525,10 @@ export class MemoryStore implements Store {
       (p) => p.tenantId === tenantId && p.categoryId === id,
     )) throw conflict(CATEGORY_HAS_PRODUCTS_MSG);
     this.categories = this.categories.filter((x) => x !== c);
+    // Vínculo grupo->categoria some junto (CASCADE na 0016).
+    for (const g of this.modifierGroups)
+      if (g.tenantId === tenantId)
+        g.categoryIds = g.categoryIds.filter((x) => x !== id);
     return true;
   }
 
@@ -524,9 +575,225 @@ export class MemoryStore implements Store {
     this.recipeItems = this.recipeItems.filter(
       (r) => !(r.tenantId === tenantId && r.productId === id));
     for (const item of this.orderItems)
-      if (item.tenantId === tenantId && item.productId === id)
+      if (item.tenantId === tenantId && item.productId === id) {
         item.productId = null;
+        // Snapshot fica; só o vínculo some (SET NULL na 0016).
+        for (const comp of item.components)
+          if (comp.productId === id) comp.productId = null;
+      }
+    // 0016: vínculos do produto somem (CASCADE); combo que usava o
+    // produto como componente perde o componente/opção de slot.
+    for (const g of this.modifierGroups)
+      if (g.tenantId === tenantId)
+        g.productIds = g.productIds.filter((x) => x !== id);
+    this.comboComponents = this.comboComponents.filter(
+      (c) => !(c.tenantId === tenantId &&
+        (c.comboProductId === id || c.componentProductId === id)));
+    const deadSlots = new Set(this.comboSlots
+      .filter((sl) => sl.tenantId === tenantId &&
+        sl.comboProductId === id).map((sl) => sl.id));
+    this.comboSlots = this.comboSlots.filter(
+      (sl) => !deadSlots.has(sl.id));
+    this.comboSlotOptions = this.comboSlotOptions.filter(
+      (o) => !(o.tenantId === tenantId &&
+        (deadSlots.has(o.slotId) || o.componentProductId === id)));
     return true;
+  }
+
+  // ---- Adicionais/opções/combos (0016) ----
+
+  private groupView(
+    g: Omit<ModifierGroup, "options">,
+  ): ModifierGroup {
+    return {
+      ...g, productIds: [...g.productIds],
+      categoryIds: [...g.categoryIds],
+      options: this.modifierOptions
+        .filter((o) => o.tenantId === g.tenantId && o.groupId === g.id)
+        .sort((a, b) => a.sortOrder - b.sortOrder || byName(a.name, b.name))
+        .map((o) => ({ ...o })),
+    };
+  }
+  async listModifierGroups(tenantId: string) {
+    return this.modifierGroups
+      .filter((g) => g.tenantId === tenantId)
+      .sort((a, b) => a.sortOrder - b.sortOrder || byName(a.name, b.name))
+      .map((g) => this.groupView(g));
+  }
+  async getModifierGroup(tenantId: string, id: string) {
+    const g = this.modifierGroups.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    return g ? this.groupView(g) : null;
+  }
+  async createModifierGroup(tenantId: string, input: ModifierGroupInput) {
+    const now = new Date();
+    const group: Omit<ModifierGroup, "options"> = {
+      id: randomUUID(), tenantId, ...input,
+      productIds: [...new Set(input.productIds)],
+      categoryIds: [...new Set(input.categoryIds)],
+      createdAt: now, updatedAt: now,
+    };
+    this.modifierGroups.push(group);
+    return this.groupView(group);
+  }
+  async updateModifierGroup(
+    tenantId: string, id: string, patch: ModifierGroupPatch,
+  ) {
+    const g = this.modifierGroups.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!g) return null;
+    Object.assign(g, cleanPatch(patch), { updatedAt: touch(g.updatedAt) });
+    g.productIds = [...new Set(g.productIds)];
+    g.categoryIds = [...new Set(g.categoryIds)];
+    return this.groupView(g);
+  }
+  async deleteModifierGroup(tenantId: string, id: string) {
+    const before = this.modifierGroups.length;
+    this.modifierGroups = this.modifierGroups.filter(
+      (g) => !(g.tenantId === tenantId && g.id === id));
+    if (this.modifierGroups.length >= before) return false;
+    const deadOptions = new Set(this.modifierOptions
+      .filter((o) => o.tenantId === tenantId && o.groupId === id)
+      .map((o) => o.id));
+    this.modifierOptions = this.modifierOptions.filter(
+      (o) => !deadOptions.has(o.id));
+    this.optionRecipeItems = this.optionRecipeItems.filter(
+      (r) => !(r.tenantId === tenantId && deadOptions.has(r.optionId)));
+    for (const item of this.orderItems)
+      if (item.tenantId === tenantId)
+        for (const m of item.modifiers) {
+          if (m.groupId === id) m.groupId = null;
+          if (m.optionId && deadOptions.has(m.optionId)) m.optionId = null;
+        }
+    return true;
+  }
+  async createModifierOption(
+    tenantId: string, groupId: string, input: ModifierOptionInput,
+  ) {
+    if (!this.modifierGroups.some(
+      (g) => g.tenantId === tenantId && g.id === groupId)) return null;
+    const now = new Date();
+    const option: ModifierOption = {
+      id: randomUUID(), tenantId, groupId, ...input,
+      createdAt: now, updatedAt: now,
+    };
+    this.modifierOptions.push(option);
+    return { ...option };
+  }
+  async updateModifierOption(
+    tenantId: string, id: string, patch: ModifierOptionPatch,
+  ) {
+    const o = this.modifierOptions.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!o) return null;
+    Object.assign(o, cleanPatch(patch), { updatedAt: touch(o.updatedAt) });
+    return { ...o };
+  }
+  async deleteModifierOption(tenantId: string, id: string) {
+    const before = this.modifierOptions.length;
+    this.modifierOptions = this.modifierOptions.filter(
+      (o) => !(o.tenantId === tenantId && o.id === id));
+    if (this.modifierOptions.length >= before) return false;
+    this.optionRecipeItems = this.optionRecipeItems.filter(
+      (r) => !(r.tenantId === tenantId && r.optionId === id));
+    for (const item of this.orderItems)
+      if (item.tenantId === tenantId)
+        for (const m of item.modifiers)
+          if (m.optionId === id) m.optionId = null;
+    return true;
+  }
+
+  private comboDefinitionSync(
+    tenantId: string, productId: string,
+  ): ComboDefinition {
+    const nameOf = (pid: string) => this.products.find(
+      (x) => x.tenantId === tenantId && x.id === pid)?.name ?? "";
+    return {
+      productId,
+      components: this.comboComponents
+        .filter((c) => c.tenantId === tenantId &&
+          c.comboProductId === productId)
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map((c) => ({ ...c, componentName: nameOf(c.componentProductId) })),
+      slots: this.comboSlots
+        .filter((sl) => sl.tenantId === tenantId &&
+          sl.comboProductId === productId)
+        .sort((a, b) => a.sortOrder - b.sortOrder)
+        .map((sl) => ({
+          ...sl,
+          options: this.comboSlotOptions
+            .filter((o) => o.tenantId === tenantId && o.slotId === sl.id)
+            .sort((a, b) => a.sortOrder - b.sortOrder)
+            .map((o) => ({
+              ...o, componentName: nameOf(o.componentProductId),
+            })),
+        })),
+    };
+  }
+  async listComboDefinitions(tenantId: string) {
+    const ids = new Set<string>();
+    for (const c of this.comboComponents)
+      if (c.tenantId === tenantId) ids.add(c.comboProductId);
+    for (const sl of this.comboSlots)
+      if (sl.tenantId === tenantId) ids.add(sl.comboProductId);
+    return [...ids].map((id) => this.comboDefinitionSync(tenantId, id));
+  }
+  async getComboDefinition(tenantId: string, productId: string) {
+    if (!this.products.some(
+      (x) => x.tenantId === tenantId && x.id === productId)) return null;
+    return this.comboDefinitionSync(tenantId, productId);
+  }
+  async replaceComboDefinition(
+    tenantId: string, productId: string, input: ComboDefinitionInput,
+  ) {
+    if (!this.products.some(
+      (x) => x.tenantId === tenantId && x.id === productId)) return null;
+    const componentIds = [
+      ...input.components.map((c) => c.componentProductId),
+      ...input.slots.flatMap((sl) =>
+        sl.options.map((o) => o.componentProductId)),
+    ];
+    for (const cid of componentIds) {
+      if (cid === productId)
+        throw badRequest("Combo não pode conter ele mesmo");
+      if (!this.products.some(
+        (x) => x.tenantId === tenantId && x.id === cid))
+        throw notFound("Produto componente não encontrado");
+    }
+    this.comboComponents = this.comboComponents.filter(
+      (c) => !(c.tenantId === tenantId && c.comboProductId === productId));
+    const deadSlots = new Set(this.comboSlots
+      .filter((sl) => sl.tenantId === tenantId &&
+        sl.comboProductId === productId).map((sl) => sl.id));
+    this.comboSlots = this.comboSlots.filter(
+      (sl) => !deadSlots.has(sl.id));
+    this.comboSlotOptions = this.comboSlotOptions.filter(
+      (o) => !(o.tenantId === tenantId && deadSlots.has(o.slotId)));
+    input.components.forEach((c, index) => {
+      this.comboComponents.push({
+        id: randomUUID(), tenantId, comboProductId: productId,
+        componentProductId: c.componentProductId, componentName: "",
+        quantity: c.quantity, sortOrder: index,
+      });
+    });
+    input.slots.forEach((sl, slotIndex) => {
+      const slot: Omit<ComboSlot, "options"> = {
+        id: randomUUID(), tenantId, comboProductId: productId,
+        name: sl.name, required: sl.required,
+        minSelect: sl.minSelect, maxSelect: sl.maxSelect,
+        sortOrder: slotIndex,
+      };
+      this.comboSlots.push(slot);
+      sl.options.forEach((o, index) => {
+        this.comboSlotOptions.push({
+          id: randomUUID(), tenantId, slotId: slot.id,
+          componentProductId: o.componentProductId, componentName: "",
+          quantity: o.quantity, extraPriceCents: o.extraPriceCents,
+          sortOrder: index,
+        });
+      });
+    });
+    return this.comboDefinitionSync(tenantId, productId);
   }
 
   async listAreas(tenantId: string) {
@@ -676,7 +943,7 @@ export class MemoryStore implements Store {
       items: this.orderItems
         .filter((i) => i.tenantId === order.tenantId && i.orderId === order.id)
         .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
-        .map((i) => ({ ...i })),
+        .map((i) => this.cloneItem(i)),
       payments: this.payments
         .filter((x) => x.tenantId === order.tenantId && x.orderId === order.id)
         .sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime())
@@ -759,7 +1026,10 @@ export class MemoryStore implements Store {
       tableId: input.tableId,
       parentOrderId: input.parentOrderId ?? null,
       participantName: input.participantName ?? null,
-      customerName: input.customerName,
+      customerName: input.customerName, customerPhone: null,
+      loyaltyAccountId: null, couponId: null, couponCode: null,
+      couponDiscountCents: 0, loyaltyPointsRedeemed: 0,
+      loyaltyDiscountCents: 0, loyaltyPointsEarned: 0,
       waiterId: input.waiterId, cashSessionId: null, billRequestedAt: null,
       discountCents: 0, discountPercent: null, serviceFeePercent: 0,
       serviceFeeCents: 0, subtotalCents: 0, totalCents: 0, splitCount: 1,
@@ -770,6 +1040,13 @@ export class MemoryStore implements Store {
     if (input.tableId)
       this.setTableStatusSync(tenantId, input.tableId, "occupied");
     return order;
+  }
+  private cloneItem(item: OrderItem): OrderItem {
+    return {
+      ...item,
+      modifiers: item.modifiers.map((m) => ({ ...m })),
+      components: item.components.map((c) => ({ ...c })),
+    };
   }
   private newItem(
     tenantId: string, orderId: string, input: OrderItemInput,
@@ -784,6 +1061,13 @@ export class MemoryStore implements Store {
       status: delivered ? "delivered" : "pending", source: input.source,
       authorName: input.authorName ?? null,
       authorParticipantId: input.authorParticipantId ?? null,
+      basePriceCents: input.basePriceCents ?? input.unitPriceCents,
+      modifiers: (input.modifiers ?? []).map((m) => ({
+        id: randomUUID(), ...m,
+      })),
+      components: (input.components ?? []).map((c) => ({
+        id: randomUUID(), ...c,
+      })),
       ncm: input.ncm, cfop: input.cfop, csosn: input.csosn,
       createdAt: now, startedAt: null, readyAt: null,
       deliveredAt: delivered ? now : null, cancelledAt: null,
@@ -830,10 +1114,31 @@ export class MemoryStore implements Store {
     if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
     const item = this.newItem(tenantId, orderId, input);
     order.updatedAt = touch(order.updatedAt);
-    return { ...item };
+    return this.cloneItem(item);
   }
 
-  async cancelOrderItem(tenantId: string, orderId: string, itemId: string) {
+  /** Grava o ajuste (0019) na mesma operação que o originou. */
+  private recordAdjustmentSync(
+    tenantId: string, orderId: string, itemId: string | null,
+    kind: OrderAdjustment["kind"], amountCents: number,
+    adjustment: AdjustmentInput | null | undefined, at: Date,
+  ) {
+    if (!adjustment) return;
+    this.orderAdjustments.push({
+      id: randomUUID(), tenantId, orderId, itemId, kind,
+      reasonCode: adjustment.reasonCode,
+      reasonText: adjustment.reasonText,
+      amountCents,
+      authorUserId: adjustment.authorUserId,
+      authorRole: adjustment.authorRole,
+      createdAt: at,
+    });
+  }
+
+  async cancelOrderItem(
+    tenantId: string, orderId: string, itemId: string,
+    adjustment?: AdjustmentInput | null,
+  ) {
     const order = this.findOrder(tenantId, orderId);
     const item = this.orderItems.find((i) => i.tenantId === tenantId &&
       i.orderId === orderId && i.id === itemId);
@@ -845,7 +1150,9 @@ export class MemoryStore implements Store {
     item.status = "cancelled";
     item.cancelledAt = now;
     item.updatedAt = touch(item.updatedAt);
-    return { ...item };
+    this.recordAdjustmentSync(tenantId, orderId, itemId, "item_cancel",
+      item.quantity * item.unitPriceCents, adjustment, now);
+    return this.cloneItem(item);
   }
 
   async transferOrder(tenantId: string, orderId: string, tableId: string) {
@@ -888,13 +1195,9 @@ export class MemoryStore implements Store {
     return this.orderDetail(order);
   }
 
-  async closeOrder(tenantId: string, orderId: string, input: {
-    discountCents: number; discountPercent: number | null;
-    serviceFeePercent: number; serviceFeeCents: number;
-    subtotalCents: number; totalCents: number; splitCount: number;
-    changeCents: number;
-    payments: PaymentInput[];
-  }) {
+  async closeOrder(
+    tenantId: string, orderId: string, input: CloseOrderInput,
+  ) {
     const order = this.findOrder(tenantId, orderId);
     if (!order) return null;
     if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
@@ -917,20 +1220,44 @@ export class MemoryStore implements Store {
    * ligado à comanda). Estoque pode ficar negativo — a venda nunca
    * trava; o alerta estoque_baixo avisa (ver src/alerts.ts).
    */
-  private closeOrderSync(tenantId: string, order: Order, input: {
-    discountCents: number; discountPercent: number | null;
-    serviceFeePercent: number; serviceFeeCents: number;
-    subtotalCents: number; totalCents: number; splitCount: number;
-    changeCents: number;
-    payments: PaymentInput[];
-  }): OrderDetailView {
+  private closeOrderSync(
+    tenantId: string, order: Order, input: CloseOrderInput,
+  ): OrderDetailView {
     if (input.subtotalCents > MAX_CENTS || input.totalCents > MAX_CENTS ||
         input.changeCents > MAX_CENTS)
       throw badRequest(
         "Valor da comanda acima do limite suportado; confira os " +
         "preços e quantidades dos itens");
     const orderId = order.id;
-    const now = new Date();
+    const now = input.benefits?.at ?? new Date();
+    // Benefício informado no fechamento (0018): revalida e grava
+    // na mesma operação; cotação que mudou aborta sem fechar.
+    let benefitSummary: LoyaltyOrderSummary | null = null;
+    if (input.benefits) {
+      const benefits = input.benefits;
+      if ((benefits.couponCode || benefits.redeemPoints > 0) &&
+          (order.couponId || order.loyaltyPointsRedeemed > 0))
+        throw conflict(
+          "Esta comanda já tem cupom/pontos aplicados; feche sem " +
+          "informar outro benefício");
+      if (benefits.phone && order.customerPhone &&
+          benefits.phone !== order.customerPhone &&
+          (order.couponId || order.loyaltyPointsRedeemed > 0))
+        throw conflict(
+          "Telefone diferente do benefício já aplicado na comanda");
+      const quote = this.quoteBenefitsSync(
+        tenantId, benefits,
+        input.benefitBaseCents ?? input.subtotalCents, orderId);
+      if (input.expectedBenefitDiscountCents !== undefined &&
+          quote.totalDiscountCents !==
+            input.expectedBenefitDiscountCents)
+        throw conflict(
+          "O benefício mudou (saldo/limite); confira o desconto " +
+          "e feche de novo",
+          { benefitDiscountCents: quote.totalDiscountCents });
+      benefitSummary = this.applyQuoteToOrderSync(
+        order, benefits, quote, benefits.actorId !== null);
+    }
     for (const p of input.payments) {
       this.payments.push({
         id: randomUUID(), tenantId, orderId, method: p.method,
@@ -953,27 +1280,75 @@ export class MemoryStore implements Store {
       cashSessionId: session?.id ?? null,
       updatedAt: touch(order.updatedAt),
     });
+    if (input.manualDiscount && input.manualDiscount.amountCents > 0)
+      this.recordAdjustmentSync(tenantId, orderId, null,
+        "manual_discount", input.manualDiscount.amountCents,
+        input.manualDiscount, now);
     this.consumeStockSync(tenantId, order, now);
+    // Ganho automático p/ comanda identificada (0018); código de
+    // acesso só é revelado quando a equipe fecha (cliente presente).
+    const earnSummary = this.earnOnCloseSync(
+      order, input.totalCents, now,
+      input.benefits?.actorId != null);
     this.maybeAutoCloseRootSync(order);
     this.refreshTableStatusSync(tenantId, order.tableId);
-    return this.orderDetail(order);
+    const detail = this.orderDetail(order);
+    detail.loyalty = earnSummary ?? benefitSummary;
+    if (detail.loyalty && benefitSummary?.accessCode &&
+        !detail.loyalty.accessCode)
+      detail.loyalty = { ...detail.loyalty,
+        accessCode: benefitSummary.accessCode };
+    return detail;
   }
 
   /** Baixa automática da ficha técnica no fechamento (ver acima). */
   private consumeStockSync(tenantId: string, order: Order, at: Date) {
     const consumption = new Map<string, number>();
-    for (const item of this.orderItems) {
-      if (item.tenantId !== tenantId || item.orderId !== order.id ||
-          item.status === "cancelled" || !item.productId)
-        continue;
+    const addRecipe = (productId: string | null, factor: number) => {
+      if (!productId || factor <= 0) return;
       for (const recipe of this.recipeItems) {
         if (recipe.tenantId !== tenantId ||
-            recipe.productId !== item.productId)
+            recipe.productId !== productId)
           continue;
         consumption.set(
           recipe.ingredientId,
           (consumption.get(recipe.ingredientId) ?? 0) +
-            recipe.quantity * item.quantity);
+            recipe.quantity * factor);
+      }
+    };
+    for (const item of this.orderItems) {
+      if (item.tenantId !== tenantId || item.orderId !== order.id ||
+          item.status === "cancelled")
+        continue;
+      const halves = item.components.filter(
+        (c) => c.kind === "pizza_half");
+      if (halves.length > 0) {
+        // Meio a meio: metade da ficha de cada sabor (inteira com
+        // um sabor só já vem como componente único quantity 1...
+        // ver resolveItemSelection: 2 metades ou nenhuma).
+        for (const half of halves)
+          addRecipe(half.productId, item.quantity * 0.5);
+      } else {
+        addRecipe(item.productId, item.quantity);
+      }
+      // Combo: componentes (fixos + escolhidos) baixam a própria
+      // ficha, multiplicados pela qtd do componente e do item.
+      for (const comp of item.components) {
+        if (comp.kind !== "combo") continue;
+        addRecipe(comp.productId, item.quantity * comp.quantity);
+      }
+      // Adicionais com ficha própria baixam por escolha.
+      for (const mod of item.modifiers) {
+        if (!mod.optionId) continue;
+        for (const recipe of this.optionRecipeItems) {
+          if (recipe.tenantId !== tenantId ||
+              recipe.optionId !== mod.optionId)
+            continue;
+          consumption.set(
+            recipe.ingredientId,
+            (consumption.get(recipe.ingredientId) ?? 0) +
+              recipe.quantity * mod.quantity * item.quantity);
+        }
       }
     }
     for (const [ingredientId, rawQuantity] of consumption) {
@@ -999,18 +1374,101 @@ export class MemoryStore implements Store {
     }
   }
 
-  async cancelOrder(tenantId: string, orderId: string, reason: string | null) {
+  async cancelOrder(
+    tenantId: string, orderId: string, reason: string | null,
+    adjustment?: AdjustmentInput | null,
+  ) {
     const order = this.findOrder(tenantId, orderId);
     if (!order) return null;
     if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
     this.assertNoOpenChildren(order);
-    return this.cancelOrderSync(order, reason);
+    return this.cancelOrderSync(order, reason, adjustment);
+  }
+
+  // Offline-first (0015): espelha a trava UNIQUE do Postgres.
+  async deliverPendingOrderItems(tenantId: string, orderId: string) {
+    const order = this.findOrder(tenantId, orderId);
+    if (!order) return null;
+    if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    const now = new Date();
+    let delivered = 0;
+    for (const item of this.orderItems) {
+      if (item.tenantId === tenantId && item.orderId === orderId &&
+          (item.status === "pending" || item.status === "preparing" ||
+           item.status === "ready")) {
+        item.status = "delivered";
+        item.deliveredAt = now;
+        item.updatedAt = touch(item.updatedAt);
+        delivered += 1;
+      }
+    }
+    if (delivered > 0) order.updatedAt = touch(order.updatedAt);
+    return delivered;
+  }
+
+  async claimClientOperation(input: {
+    tenantId: string; userId: string; clientOperationId: string;
+    kind: ClientOperation["kind"]; payloadHash: string;
+    clientCreatedAt: Date | null;
+  }) {
+    const existing = this.clientOperations.find((o) =>
+      o.tenantId === input.tenantId &&
+      o.clientOperationId === input.clientOperationId);
+    if (existing)
+      return { claimed: false, operation: structuredClone(existing) };
+    const operation: ClientOperation = {
+      id: randomUUID(), tenantId: input.tenantId, userId: input.userId,
+      clientOperationId: input.clientOperationId, kind: input.kind,
+      payloadHash: input.payloadHash, status: "processing",
+      result: null, error: null,
+      clientCreatedAt: input.clientCreatedAt,
+      createdAt: new Date(), completedAt: null,
+    };
+    this.clientOperations.push(operation);
+    return { claimed: true, operation: structuredClone(operation) };
+  }
+
+  async completeClientOperation(
+    tenantId: string, clientOperationId: string,
+    outcome: {
+      status: "applied" | "rejected";
+      result: Record<string, unknown> | null;
+      error: ClientOperation["error"];
+    },
+  ) {
+    const operation = this.clientOperations.find((o) =>
+      o.tenantId === tenantId &&
+      o.clientOperationId === clientOperationId);
+    if (!operation) return null;
+    operation.status = outcome.status;
+    operation.result = outcome.result
+      ? structuredClone(outcome.result) : null;
+    operation.error = outcome.error
+      ? structuredClone(outcome.error) : null;
+    operation.completedAt = new Date();
+    return structuredClone(operation);
+  }
+
+  async getClientOperation(tenantId: string, clientOperationId: string) {
+    const operation = this.clientOperations.find((o) =>
+      o.tenantId === tenantId &&
+      o.clientOperationId === clientOperationId);
+    return operation ? structuredClone(operation) : null;
   }
 
   private cancelOrderSync(
     order: Order, reason: string | null,
+    adjustment?: AdjustmentInput | null,
   ): OrderDetailView {
     const now = new Date();
+    // Valor cancelado: subtotal dos itens ainda não cancelados
+    // (entregue incluso — é o valor da comanda que se perde).
+    const amountCents = this.orderItems
+      .filter((i) => i.tenantId === order.tenantId &&
+        i.orderId === order.id && i.status !== "cancelled")
+      .reduce((sum, i) => sum + i.quantity * i.unitPriceCents, 0);
+    // Cupom volta a valer e pontos resgatados são devolvidos.
+    this.reverseBenefitsSync(order, null, now);
     for (const item of this.orderItems) {
       if (item.tenantId === order.tenantId && item.orderId === order.id &&
           item.status !== "delivered" && item.status !== "cancelled") {
@@ -1022,6 +1480,8 @@ export class MemoryStore implements Store {
     order.status = "cancelled";
     order.cancelledAt = now;
     order.cancelReason = reason;
+    this.recordAdjustmentSync(order.tenantId, order.id, null,
+      "order_cancel", amountCents, adjustment, now);
     order.updatedAt = touch(order.updatedAt);
     this.maybeAutoCloseRootSync(order);
     this.refreshTableStatusSync(order.tenantId, order.tableId);
@@ -1039,7 +1499,7 @@ export class MemoryStore implements Store {
         const order = this.findOrder(tenantId, item.orderId);
         if (!order || order.status !== "open") return [];
         return [{
-          item: { ...item },
+          item: this.cloneItem(item),
           participantName: order.participantName ?? item.authorName,
           tableLabel: order.tableId
             ? this.tables.find((t) => t.tenantId === tenantId &&
@@ -1070,7 +1530,7 @@ export class MemoryStore implements Store {
       throw conflict("Item já entregue ou cancelado não avança");
     }
     item.updatedAt = touch(item.updatedAt);
-    return { ...item };
+    return this.cloneItem(item);
   }
 
   async getCurrentCashSession(tenantId: string) {
@@ -1210,7 +1670,7 @@ export class MemoryStore implements Store {
       order.billRequestedAt ? "bill_requested" : "occupied");
     return {
       order: { ...order },
-      items: created.map((i) => ({ ...i })),
+      items: created.map((i) => this.cloneItem(i)),
     };
   }
 
@@ -1307,9 +1767,14 @@ export class MemoryStore implements Store {
           "fechar a mesa",
           { orderId: order.id, itemIds: pending.map((i) => i.id) });
       const subtotalCents = this.orderView(order).itemsSubtotalCents;
+      // Benefício já aplicado na comanda (cupom/pontos) desconta.
+      const discountCents = Math.min(
+        order.discountCents, subtotalCents);
       const serviceFeeCents = Math.round(
-        subtotalCents * input.serviceFeePercent / 100);
-      const totalCents = subtotalCents + serviceFeeCents;
+        (subtotalCents - discountCents) *
+          input.serviceFeePercent / 100);
+      const totalCents =
+        subtotalCents - discountCents + serviceFeeCents;
       const paidCents = this.payments
         .filter((x) => x.tenantId === tenantId &&
           x.orderId === order.id && x.reversedAt === null)
@@ -1319,15 +1784,15 @@ export class MemoryStore implements Store {
           "Uma comanda da mesa já foi paga acima do total; confira " +
           "antes de fechar a mesa inteira",
           { orderId: order.id, totalCents, paidCents });
-      return { order, subtotalCents, serviceFeeCents, totalCents,
-        remainingCents: totalCents - paidCents };
+      return { order, subtotalCents, discountCents, serviceFeeCents,
+        totalCents, remainingCents: totalCents - paidCents };
     });
     const closed: OrderDetailView[] = [];
     for (const plan of plans) {
       // A raiz pode ter fechado sozinha ao fechar a última filha.
       if (plan.order.status !== "open") continue;
       closed.push(this.closeOrderSync(tenantId, plan.order, {
-        discountCents: 0, discountPercent: null,
+        discountCents: plan.discountCents, discountPercent: null,
         serviceFeePercent: input.serviceFeePercent,
         serviceFeeCents: plan.serviceFeeCents,
         subtotalCents: plan.subtotalCents, totalCents: plan.totalCents,
@@ -2009,6 +2474,9 @@ export class MemoryStore implements Store {
       defaultTheme: "auto", density: "comfortable", serviceFeePercent: 10,
       qrMessage: null, showServiceFee: true, suggestedTipPercent: null,
       menuMode: "collective" as const, pinAutoLockMinutes: 5,
+      pizzaPricingMode: "highest" as const,
+      discountReasonThresholdPercent: 10,
+      discountReasonThresholdCents: null,
       ...existing, ...cleanPatch(patch), updatedAt: now,
     };
     this.tenantSettings.set(tenantId, settings);
@@ -2430,8 +2898,26 @@ export class MemoryStore implements Store {
     const c = this.customers.find(
       (x) => x.tenantId === tenantId && x.id === id);
     if (!c) return null;
+    const oldPhone = c.phone;
     c.name = ANONYMIZED_CUSTOMER_NAME;
     c.phone = anonymizedPhone(c.id);
+    // Fidelidade do mesmo telefone: anonimiza conta e comandas.
+    const account = this.findLoyaltyAccountSync(tenantId, oldPhone);
+    if (account) {
+      account.name = ANONYMIZED_CUSTOMER_NAME;
+      account.phone = anonymizedPhone(account.id);
+      account.birthday = null;
+      account.accessCodeHash = null;
+      account.updatedAt = touch(account.updatedAt);
+    }
+    for (const o of this.orders) {
+      if (o.tenantId === tenantId && o.customerPhone === oldPhone)
+        o.customerPhone = anonymizedPhone(o.id);
+    }
+    for (const r of this.couponRedemptions) {
+      if (r.tenantId === tenantId && r.phone === oldPhone)
+        r.phone = null;
+    }
     c.address = {};
     c.updatedAt = touch(c.updatedAt);
     // Snapshots dos pedidos: endereço/bairro/observação podem
@@ -2444,7 +2930,11 @@ export class MemoryStore implements Store {
         d.updatedAt = touch(d.updatedAt);
         const order = this.orders.find(
           (o) => o.tenantId === tenantId && o.id === d.orderId);
-        if (order) order.customerName = ANONYMIZED_CUSTOMER_NAME;
+        if (order) {
+          order.customerName = ANONYMIZED_CUSTOMER_NAME;
+          if (order.customerPhone === oldPhone)
+            order.customerPhone = anonymizedPhone(order.id);
+        }
       }
     }
     return this.customerView(c);
@@ -2548,12 +3038,22 @@ export class MemoryStore implements Store {
       if (existing)
         return { view: this.deliveryView(existing), created: false };
     }
+    // Benefício do delivery próprio: cota ANTES de criar qualquer
+    // coisa (cupom inválido não deixa pedido órfão).
+    const benefitQuote = input.benefits
+      ? this.quoteBenefitsSync(
+          tenantId, input.benefits,
+          input.benefitBaseCents ?? input.items.reduce(
+            (sum, i) => sum + i.quantity * i.unitPriceCents, 0))
+      : null;
     const customer = input.customer
       ? this.upsertCustomerSync(tenantId, input.customer) : null;
     const order = this.newOrder(tenantId, {
       type: "delivery", tableId: null,
       customerName: customer?.name ?? null, waiterId: null,
     });
+    // Telefone do cliente já identifica p/ ganho de pontos.
+    if (customer) order.customerPhone = customer.phone;
     for (const item of input.items)
       this.newItem(tenantId, order.id, item);
     let code = newDeliveryCode();
@@ -2583,7 +3083,14 @@ export class MemoryStore implements Store {
       createdAt: input.at, updatedAt: input.at,
     };
     this.deliveryOrders.push(deliveryOrder);
-    return { view: this.deliveryView(deliveryOrder), created: true };
+    const view = this.deliveryView(deliveryOrder);
+    if (input.benefits && benefitQuote) {
+      // Canal público nunca recebe o código de acesso.
+      view.loyalty = this.applyQuoteToOrderSync(
+        order, input.benefits, benefitQuote, false);
+      view.order = this.orderDetail(order);
+    }
+    return { view, created: true };
   }
   async listDeliveryOrders(
     tenantId: string, statuses?: DeliveryStatus[],
@@ -2606,7 +3113,10 @@ export class MemoryStore implements Store {
   }
   async transitionDeliveryOrder(
     tenantId: string, id: string,
-    input: { to: DeliveryStatus; reason?: string | null; at: Date },
+    input: {
+      to: DeliveryStatus; reason?: string | null; at: Date;
+      adjustment?: AdjustmentInput | null;
+    },
   ) {
     const d = this.deliveryOrders.find(
       (x) => x.tenantId === tenantId && x.id === id);
@@ -2632,7 +3142,8 @@ export class MemoryStore implements Store {
     const order = this.findOrder(tenantId, d.orderId);
     if (order && order.status === "open") {
       if (input.to === "cancelled") {
-        this.cancelOrderSync(order, input.reason ?? null);
+        this.cancelOrderSync(order, input.reason ?? null,
+          input.adjustment);
       } else if (input.to === "delivered") {
         // Entregou/retirado: itens da comanda viram entregues (KDS).
         for (const item of this.orderItems) {
@@ -2647,14 +3158,17 @@ export class MemoryStore implements Store {
         // Pagar na entrega: caixa fecha na mão pelo PDV.
         if (d.paymentChannel === "online") {
           const subtotal = this.orderView(order).itemsSubtotalCents;
+          const discountCents = Math.min(
+            order.discountCents, subtotal);
+          const totalCents = subtotal - discountCents;
           this.closeOrderSync(tenantId, order, {
-            discountCents: 0, discountPercent: null,
+            discountCents, discountPercent: null,
             serviceFeePercent: 0, serviceFeeCents: 0,
-            subtotalCents: subtotal, totalCents: subtotal,
+            subtotalCents: subtotal, totalCents,
             splitCount: 1, changeCents: 0,
-            payments: subtotal > 0 ? [{
+            payments: totalCents > 0 ? [{
               method: d.paymentMethod ?? "other",
-              amountCents: subtotal, provider: d.channelType,
+              amountCents: totalCents, provider: d.channelType,
               externalId: d.externalId,
             }] : [],
           });
@@ -2719,6 +3233,8 @@ export class MemoryStore implements Store {
     if (!exists) return false;
     if (this.recipeItems.some((r) =>
           r.tenantId === tenantId && r.ingredientId === id) ||
+        this.optionRecipeItems.some((r) =>
+          r.tenantId === tenantId && r.ingredientId === id) ||
         this.stockMovements.some((m) =>
           m.tenantId === tenantId && m.ingredientId === id))
       throw conflict(INGREDIENT_IN_USE_MSG);
@@ -2777,6 +3293,54 @@ export class MemoryStore implements Store {
       });
     }
     return this.recipeView(tenantId, productId);
+  }
+
+  private optionRecipeView(
+    tenantId: string, optionId: string,
+  ): OptionRecipeItemView[] {
+    return this.optionRecipeItems
+      .filter((r) => r.tenantId === tenantId && r.optionId === optionId)
+      .flatMap((r) => {
+        const ingredient = this.ingredients.find(
+          (i) => i.tenantId === tenantId && i.id === r.ingredientId);
+        if (!ingredient) return [];
+        return [{
+          ...r,
+          ingredientName: ingredient.name,
+          unit: ingredient.unit,
+          costMillicentsPerUnit: ingredient.costMillicentsPerUnit,
+          costMillicents: Math.round(
+            r.quantity * ingredient.costMillicentsPerUnit),
+        }];
+      })
+      .sort((a, b) => byName(a.ingredientName, b.ingredientName));
+  }
+  async getOptionRecipe(tenantId: string, optionId: string) {
+    return this.optionRecipeView(tenantId, optionId);
+  }
+  async replaceOptionRecipe(
+    tenantId: string, optionId: string,
+    items: Array<{ ingredientId: string; quantity: number }>,
+  ) {
+    if (!this.modifierOptions.some(
+      (o) => o.tenantId === tenantId && o.id === optionId)) return null;
+    for (const item of items) {
+      if (!this.ingredients.some((i) =>
+          i.tenantId === tenantId && i.id === item.ingredientId))
+        throw notFound("Insumo não encontrado");
+      if (roundQty(item.quantity) <= 0)
+        throw badRequest(
+          "Quantidade da ficha técnica pequena demais (mínimo 0,001)");
+    }
+    this.optionRecipeItems = this.optionRecipeItems.filter(
+      (r) => !(r.tenantId === tenantId && r.optionId === optionId));
+    for (const item of items) {
+      this.optionRecipeItems.push({
+        tenantId, optionId, ingredientId: item.ingredientId,
+        quantity: roundQty(item.quantity),
+      });
+    }
+    return this.optionRecipeView(tenantId, optionId);
   }
 
   async createStockMovement(tenantId: string, input: {
@@ -3204,5 +3768,1043 @@ export class MemoryStore implements Store {
     metadata: Record<string, unknown> = {},
   ) {
     this.auditLog.push({ tenantId, userId, action, metadata, at: new Date() });
+  }
+
+  // ---- Reservas e fila de espera (0017) ----
+
+  async getReservationSettings(tenantId: string) {
+    const found = this.reservationSettings.get(tenantId);
+    return found ? { ...found } : null;
+  }
+
+  async upsertReservationSettings(
+    tenantId: string, patch: ReservationSettingsPatch,
+  ) {
+    const existing = this.reservationSettings.get(tenantId);
+    const now = existing ? touch(existing.updatedAt) : new Date();
+    const settings: ReservationSettings = {
+      ...reservationSettingsDefaults(tenantId),
+      ...existing, ...cleanPatch(patch), updatedAt: now,
+    };
+    this.reservationSettings.set(tenantId, settings);
+    return { ...settings };
+  }
+
+  async setReservationPublicTokenHash(tenantId: string, hash: string) {
+    const settings = await this.upsertReservationSettings(tenantId, {});
+    const stored = this.reservationSettings.get(tenantId)!;
+    stored.publicTokenHash = hash;
+    return { ...stored, updatedAt: settings.updatedAt };
+  }
+
+  async findTenantByReservationPublicTokenHash(hash: string) {
+    for (const settings of this.reservationSettings.values()) {
+      if (settings.publicTokenHash !== hash) continue;
+      const tenant = this.tenants.get(settings.tenantId);
+      if (tenant) return { tenant: { ...tenant }, settings: { ...settings } };
+    }
+    return null;
+  }
+
+  /** Capacidade/duplicidade da janela (mesma regra do PgStore). */
+  private assertReservationCapacity(
+    tenantId: string,
+    candidate: { reservedAt: Date; partySize: number; status: string;
+                 phone: string },
+    capacity: { capacityPeople: number; durationMinutes: number;
+                overrideCapacity?: boolean },
+    excludeId?: string,
+  ) {
+    if (candidate.status !== "pendente" &&
+        candidate.status !== "confirmada")
+      return;
+    const mine = this.reservations.filter(
+      (r) => r.tenantId === tenantId);
+    const duplicate = mine.some((r) =>
+      r.id !== excludeId &&
+      (r.status === "pendente" || r.status === "confirmada") &&
+      r.phone === candidate.phone &&
+      r.reservedAt.getTime() === candidate.reservedAt.getTime());
+    if (duplicate) throw conflict(RESERVATION_DUPLICATE_MSG);
+    if (capacity.overrideCapacity) return;
+    const occupied = occupiedPeopleInWindow(
+      mine, candidate.reservedAt, capacity.durationMinutes, excludeId);
+    if (occupied + candidate.partySize > capacity.capacityPeople)
+      throw conflict(RESERVATION_CAPACITY_MSG, {
+        capacityPeople: capacity.capacityPeople,
+        occupiedPeople: occupied,
+        remainingPeople: Math.max(
+          0, capacity.capacityPeople - occupied),
+      });
+  }
+
+  async createReservation(
+    tenantId: string, input: ReservationInput,
+    capacity: { capacityPeople: number; durationMinutes: number;
+                overrideCapacity?: boolean },
+  ) {
+    // Sem await entre conferir e gravar: atômico no processo.
+    this.assertReservationCapacity(tenantId, input, capacity);
+    const now = new Date();
+    const reservation: Reservation = {
+      id: randomUUID(), tenantId, ...input,
+      orderId: null, seatedAt: null, cancelledAt: null,
+      noShowAt: null, cancelReason: null,
+      createdAt: now, updatedAt: now,
+    };
+    this.reservations.push(reservation);
+    return { ...reservation };
+  }
+
+  async listReservations(tenantId: string, filters: ReservationFilters) {
+    return this.reservations
+      .filter((r) => r.tenantId === tenantId &&
+        (!filters.from || r.reservedAt >= filters.from) &&
+        (!filters.to || r.reservedAt < filters.to) &&
+        (!filters.statuses || filters.statuses.includes(r.status)))
+      .sort((a, b) => a.reservedAt.getTime() - b.reservedAt.getTime() ||
+        a.createdAt.getTime() - b.createdAt.getTime())
+      .map((r) => ({ ...r }));
+  }
+
+  async getReservation(tenantId: string, id: string) {
+    const found = this.reservations.find(
+      (r) => r.tenantId === tenantId && r.id === id);
+    return found ? { ...found } : null;
+  }
+
+  async findReservationByTrackingHash(tenantId: string, hash: string) {
+    const found = this.reservations.find(
+      (r) => r.tenantId === tenantId && r.trackingTokenHash === hash);
+    return found ? { ...found } : null;
+  }
+
+  async updateReservation(
+    tenantId: string, id: string, patch: ReservationPatch,
+    capacity: { capacityPeople: number; durationMinutes: number;
+                overrideCapacity?: boolean },
+  ) {
+    const found = this.reservations.find(
+      (r) => r.tenantId === tenantId && r.id === id);
+    if (!found) return null;
+    const next = { ...found, ...cleanPatch(patch) };
+    // Confirmar pendente (que já segurava lugar) não revalida
+    // capacidade; só mudança de horário/grupo/telefone revalida.
+    const capacityRelevant =
+      next.reservedAt.getTime() !== found.reservedAt.getTime() ||
+      next.partySize !== found.partySize ||
+      next.phone !== found.phone ||
+      ((found.status !== "pendente" &&
+        found.status !== "confirmada") &&
+       (next.status === "pendente" || next.status === "confirmada"));
+    if (capacityRelevant)
+      this.assertReservationCapacity(tenantId, next, capacity, id);
+    Object.assign(found, cleanPatch(patch),
+      { updatedAt: touch(found.updatedAt) });
+    return { ...found };
+  }
+
+  async seatReservation(
+    tenantId: string, id: string,
+    input: { tableId: string; waiterId: string; at: Date },
+  ) {
+    const found = this.reservations.find(
+      (r) => r.tenantId === tenantId && r.id === id);
+    if (!found) return null;
+    if (found.status !== "pendente" && found.status !== "confirmada")
+      throw conflict("Reserva não está ativa para sentar");
+    const existing = this.openOrderOnTable(tenantId, input.tableId);
+    if (existing)
+      throw conflict(OPEN_ORDER_ON_TABLE_MSG, { orderId: existing.id });
+    const order = this.newOrder(tenantId, {
+      type: "table", tableId: input.tableId,
+      customerName: found.customerName, waiterId: input.waiterId,
+    });
+    Object.assign(found, {
+      status: "sentada" as const, tableId: input.tableId,
+      orderId: order.id, seatedAt: input.at,
+      confirmedAt: found.confirmedAt ?? input.at,
+      updatedAt: touch(found.updatedAt),
+    });
+    return {
+      reservation: { ...found }, order: this.orderDetail(order),
+    };
+  }
+
+  async createWaitlistEntry(
+    tenantId: string, input: WaitlistEntryInput,
+  ) {
+    if (input.phone && this.waitlistEntries.some((e) =>
+        e.tenantId === tenantId && e.phone === input.phone &&
+        (e.status === "aguardando" || e.status === "chamado")))
+      throw conflict(WAITLIST_DUPLICATE_MSG);
+    const now = new Date();
+    const entry: WaitlistEntry = {
+      id: randomUUID(), tenantId, ...input, status: "aguardando",
+      tableId: null, orderId: null, calledAt: null, seatedAt: null,
+      cancelledAt: null, createdAt: now, updatedAt: now,
+    };
+    this.waitlistEntries.push(entry);
+    return { ...entry };
+  }
+
+  async listWaitlistEntries(tenantId: string, statuses: WaitlistStatus[]) {
+    return this.waitlistEntries
+      .filter((e) => e.tenantId === tenantId &&
+        statuses.includes(e.status))
+      .sort(byArrival)
+      .map((e) => ({ ...e }));
+  }
+
+  async getWaitlistEntry(tenantId: string, id: string) {
+    const found = this.waitlistEntries.find(
+      (e) => e.tenantId === tenantId && e.id === id);
+    return found ? { ...found } : null;
+  }
+
+  async findWaitlistEntryByTrackingHash(tenantId: string, hash: string) {
+    const found = this.waitlistEntries.find(
+      (e) => e.tenantId === tenantId && e.trackingTokenHash === hash);
+    return found ? { ...found } : null;
+  }
+
+  async updateWaitlistEntry(
+    tenantId: string, id: string, patch: WaitlistEntryPatch,
+  ) {
+    const found = this.waitlistEntries.find(
+      (e) => e.tenantId === tenantId && e.id === id);
+    if (!found) return null;
+    const next = { ...found, ...cleanPatch(patch) };
+    if (next.phone &&
+        (next.status === "aguardando" || next.status === "chamado") &&
+        this.waitlistEntries.some((e) =>
+          e.tenantId === tenantId && e.id !== id &&
+          e.phone === next.phone &&
+          (e.status === "aguardando" || e.status === "chamado")))
+      throw conflict(WAITLIST_DUPLICATE_MSG);
+    Object.assign(found, cleanPatch(patch),
+      { updatedAt: touch(found.updatedAt) });
+    return { ...found };
+  }
+
+  async seatWaitlistEntry(
+    tenantId: string, id: string,
+    input: { tableId: string; waiterId: string; at: Date },
+  ) {
+    const found = this.waitlistEntries.find(
+      (e) => e.tenantId === tenantId && e.id === id);
+    if (!found) return null;
+    if (found.status !== "aguardando" && found.status !== "chamado")
+      throw conflict("Entrada da fila não está ativa para sentar");
+    const existing = this.openOrderOnTable(tenantId, input.tableId);
+    if (existing)
+      throw conflict(OPEN_ORDER_ON_TABLE_MSG, { orderId: existing.id });
+    const order = this.newOrder(tenantId, {
+      type: "table", tableId: input.tableId,
+      customerName: found.customerName, waiterId: input.waiterId,
+    });
+    Object.assign(found, {
+      status: "sentado" as const, tableId: input.tableId,
+      orderId: order.id, seatedAt: input.at,
+      updatedAt: touch(found.updatedAt),
+    });
+    return { entry: { ...found }, order: this.orderDetail(order) };
+  }
+
+  async createGuestNotification(
+    tenantId: string, input: GuestNotificationInput,
+  ) {
+    const notification: GuestNotification = {
+      id: randomUUID(), tenantId, ...input, channel: "simulated",
+      createdAt: new Date(),
+    };
+    this.guestNotifications.push(notification);
+    return { ...notification };
+  }
+
+  async listGuestNotifications(
+    tenantId: string,
+    filters: { reservationId?: string; waitlistEntryId?: string;
+               kind?: GuestNotificationKind; limit?: number },
+  ) {
+    return this.guestNotifications
+      .filter((n) => n.tenantId === tenantId &&
+        (!filters.reservationId ||
+          n.reservationId === filters.reservationId) &&
+        (!filters.waitlistEntryId ||
+          n.waitlistEntryId === filters.waitlistEntryId) &&
+        (!filters.kind || n.kind === filters.kind))
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+      .slice(0, filters.limit ?? 500)
+      .map((n) => ({ ...n }));
+  }
+
+  async recordDueGuestReminders(tenantId: string, now: Date) {
+    let count = 0;
+    for (const n of this.guestNotifications) {
+      if (n.tenantId === tenantId && n.kind === "reminder" &&
+          n.status === "scheduled" && n.scheduledAt &&
+          n.scheduledAt.getTime() <= now.getTime()) {
+        n.status = "recorded";
+        n.recordedAt = now;
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  async cancelScheduledGuestReminders(
+    tenantId: string, reservationId: string,
+  ) {
+    let count = 0;
+    for (const n of this.guestNotifications) {
+      if (n.tenantId === tenantId &&
+          n.reservationId === reservationId &&
+          n.kind === "reminder" && n.status === "scheduled") {
+        n.status = "cancelled";
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  // ---- Fidelidade e cupons (0018) ----
+  // Sem await entre conferir e gravar: cada método roda inteiro de
+  // uma vez (atomicidade do MemoryStore, como reservas).
+
+  private loyaltyConfigSync(tenantId: string): LoyaltyConfig {
+    const stored = this.loyaltySettings.get(tenantId);
+    return stored ? { ...stored } : loyaltySettingsDefaults(tenantId);
+  }
+  private cloneCoupon(c: Coupon): Coupon {
+    return {
+      ...c, channels: [...c.channels],
+      redemptionCount: this.couponRedemptions.filter(
+        (r) => r.tenantId === c.tenantId && r.couponId === c.id &&
+          r.status === "active").length,
+    };
+  }
+  private findLoyaltyAccountSync(tenantId: string, phone: string) {
+    return this.loyaltyAccounts.find(
+      (a) => a.tenantId === tenantId && a.phone === phone) ?? null;
+  }
+  /** Zera lotes vencidos da conta; devolve pontos expirados. */
+  private expireAccountSync(account: LoyaltyAccount, now: Date): number {
+    let expired = 0;
+    for (const m of this.loyaltyMovements) {
+      if (m.tenantId !== account.tenantId ||
+          m.accountId !== account.id || m.remainingPoints <= 0 ||
+          !m.expiresAt || m.expiresAt.getTime() > now.getTime())
+        continue;
+      expired += m.remainingPoints;
+      m.remainingPoints = 0;
+    }
+    if (expired > 0) {
+      account.pointsBalance = Math.max(
+        0, account.pointsBalance - expired);
+      account.updatedAt = touch(account.updatedAt);
+      this.loyaltyMovements.push({
+        id: randomUUID(), tenantId: account.tenantId,
+        accountId: account.id, orderId: null, type: "expiracao",
+        points: -expired, balanceAfter: account.pointsBalance,
+        remainingPoints: 0, expiresAt: null,
+        reason: "Pontos expirados", createdBy: null, createdAt: now,
+      });
+    }
+    return expired;
+  }
+  private creditPointsSync(
+    account: LoyaltyAccount, points: number,
+    input: { type: "ganho" | "ajuste"; orderId: string | null;
+             reason: string | null; actorId: string | null;
+             at: Date },
+  ): LoyaltyMovement {
+    const settings = this.loyaltyConfigSync(account.tenantId);
+    account.pointsBalance += points;
+    account.updatedAt = touch(account.updatedAt);
+    const movement: LoyaltyMovement = {
+      id: randomUUID(), tenantId: account.tenantId,
+      accountId: account.id, orderId: input.orderId, type: input.type,
+      points, balanceAfter: account.pointsBalance,
+      remainingPoints: points,
+      expiresAt: pointsExpiryAt(settings, input.at),
+      reason: input.reason, createdBy: input.actorId,
+      createdAt: input.at,
+    };
+    this.loyaltyMovements.push(movement);
+    return movement;
+  }
+  private debitPointsSync(
+    account: LoyaltyAccount, points: number,
+    input: { type: "resgate" | "ajuste"; orderId: string | null;
+             reason: string | null; actorId: string | null;
+             at: Date },
+  ): LoyaltyMovement {
+    // FIFO: consome os lotes mais antigos primeiro.
+    let remaining = points;
+    const lots = this.loyaltyMovements
+      .map((m, index) => ({ m, index }))
+      .filter(({ m }) => m.tenantId === account.tenantId &&
+        m.accountId === account.id && m.remainingPoints > 0)
+      .sort((a, b) =>
+        a.m.createdAt.getTime() - b.m.createdAt.getTime() ||
+        a.index - b.index)
+      .map(({ m }) => m);
+    for (const lot of lots) {
+      if (remaining <= 0) break;
+      const take = Math.min(lot.remainingPoints, remaining);
+      lot.remainingPoints -= take;
+      remaining -= take;
+    }
+    account.pointsBalance = Math.max(0, account.pointsBalance - points);
+    account.updatedAt = touch(account.updatedAt);
+    const movement: LoyaltyMovement = {
+      id: randomUUID(), tenantId: account.tenantId,
+      accountId: account.id, orderId: input.orderId, type: input.type,
+      points: -points, balanceAfter: account.pointsBalance,
+      remainingPoints: 0, expiresAt: null,
+      reason: input.reason, createdBy: input.actorId,
+      createdAt: input.at,
+    };
+    this.loyaltyMovements.push(movement);
+    return movement;
+  }
+  private upsertLoyaltyAccountSync(
+    tenantId: string,
+    input: { phone: string; name: string | null;
+             birthday: string | null },
+  ): { account: LoyaltyAccount; created: boolean;
+       accessCode: string | null } {
+    const existing = this.findLoyaltyAccountSync(tenantId, input.phone);
+    if (existing) {
+      if (input.name) existing.name = input.name;
+      if (input.birthday) existing.birthday = input.birthday;
+      existing.updatedAt = touch(existing.updatedAt);
+      return { account: existing, created: false, accessCode: null };
+    }
+    const now = new Date();
+    const accessCode = newAccessCode();
+    const account: LoyaltyAccount = {
+      id: randomUUID(), tenantId, phone: input.phone,
+      name: input.name, birthday: input.birthday,
+      pointsBalance: 0, totalSpentCents: 0, purchasesCount: 0,
+      lastPurchaseAt: null,
+      accessCodeHash: hashOpaqueToken(accessCode),
+      createdAt: now, updatedAt: now,
+    };
+    this.loyaltyAccounts.push(account);
+    return { account, created: true, accessCode };
+  }
+  /** Compras anteriores do telefone (primeira compra/anti-abuso). */
+  private priorPurchasesSync(
+    tenantId: string, phone: string, excludeOrderId?: string | null,
+  ): number {
+    const orderIds = new Set<string>();
+    for (const o of this.orders) {
+      if (o.tenantId === tenantId && o.customerPhone === phone &&
+          o.status === "closed" && o.id !== excludeOrderId)
+        orderIds.add(o.id);
+    }
+    for (const d of this.deliveryOrders) {
+      if (d.tenantId !== tenantId || d.status !== "delivered" ||
+          d.orderId === excludeOrderId || !d.customerId)
+        continue;
+      const customer = this.customers.find(
+        (c) => c.tenantId === tenantId && c.id === d.customerId);
+      if (customer?.phone === phone) orderIds.add(d.orderId);
+    }
+    const account = this.findLoyaltyAccountSync(tenantId, phone);
+    return Math.max(orderIds.size, account?.purchasesCount ?? 0);
+  }
+  private quoteBenefitsSync(
+    tenantId: string, benefits: OrderBenefitsInput,
+    baseCents: number, excludeOrderId?: string | null,
+  ): BenefitQuote {
+    const settings = this.loyaltyConfigSync(tenantId);
+    const coupon = benefits.couponCode
+      ? this.coupons.find((c) => c.tenantId === tenantId &&
+          c.code === normalizeCouponCode(benefits.couponCode!)) ?? null
+      : null;
+    const uses = coupon
+      ? this.couponRedemptions.filter((r) =>
+          r.tenantId === tenantId && r.couponId === coupon.id &&
+          r.status === "active" && r.orderId !== excludeOrderId)
+      : [];
+    const account = benefits.phone
+      ? this.findLoyaltyAccountSync(tenantId, benefits.phone) : null;
+    // Saldo da cotação já líquido de lote vencido (expira na leitura).
+    if (account) this.expireAccountSync(account, benefits.at);
+    return evaluateBenefits({
+      settings, benefits, baseCents, coupon,
+      couponUsesTotal: uses.length,
+      couponUsesByPhone: benefits.phone
+        ? uses.filter((r) => r.phone === benefits.phone).length : 0,
+      account: account ? { ...account } : null,
+      priorPurchases: benefits.phone
+        ? this.priorPurchasesSync(
+            tenantId, benefits.phone, excludeOrderId)
+        : 0,
+    });
+  }
+  /**
+   * Grava o benefício cotado na comanda (snapshot, uso do cupom,
+   * débito de pontos, identificação). Quem chama já cotou e
+   * conferiu que não há benefício anterior.
+   */
+  private applyQuoteToOrderSync(
+    order: Order, benefits: OrderBenefitsInput, quote: BenefitQuote,
+    revealAccessCode: boolean,
+  ): LoyaltyOrderSummary {
+    let account: LoyaltyAccount | null = null;
+    let accessCode: string | null = null;
+    if (benefits.phone) {
+      const upserted = this.upsertLoyaltyAccountSync(order.tenantId, {
+        phone: benefits.phone,
+        name: benefits.name ?? order.customerName,
+        birthday: benefits.birthday,
+      });
+      account = upserted.account;
+      if (upserted.created && revealAccessCode)
+        accessCode = upserted.accessCode;
+      order.customerPhone = benefits.phone;
+      order.loyaltyAccountId = account.id;
+      if (benefits.name) order.customerName = benefits.name;
+    }
+    if (quote.coupon) {
+      order.couponId = quote.coupon.id;
+      order.couponCode = quote.coupon.code;
+      order.couponDiscountCents = quote.coupon.discountCents;
+      this.couponRedemptions.push({
+        id: randomUUID(), tenantId: order.tenantId,
+        couponId: quote.coupon.id, orderId: order.id,
+        loyaltyAccountId: account?.id ?? null,
+        phone: benefits.phone, channel: benefits.channel,
+        discountCents: quote.coupon.discountCents, status: "active",
+        createdBy: benefits.actorId, createdAt: benefits.at,
+        reversedAt: null,
+      });
+    }
+    if (quote.redeemPoints > 0) {
+      // evaluateBenefits já exigiu telefone/saldo; conta existe.
+      account = account ??
+        this.findLoyaltyAccountSync(order.tenantId, benefits.phone!)!;
+      this.debitPointsSync(account, quote.redeemPoints, {
+        type: "resgate", orderId: order.id,
+        reason: "Resgate de pontos na comanda",
+        actorId: benefits.actorId, at: benefits.at,
+      });
+      order.loyaltyPointsRedeemed = quote.redeemPoints;
+      order.loyaltyDiscountCents = quote.loyaltyDiscountCents;
+      order.loyaltyAccountId = account.id;
+    }
+    order.discountCents += quote.totalDiscountCents;
+    order.updatedAt = touch(order.updatedAt);
+    return {
+      accountId: account?.id ?? order.loyaltyAccountId,
+      phone: order.customerPhone,
+      couponCode: order.couponCode,
+      couponDiscountCents: order.couponDiscountCents,
+      redeemPoints: order.loyaltyPointsRedeemed,
+      loyaltyDiscountCents: order.loyaltyDiscountCents,
+      pointsEarned: order.loyaltyPointsEarned,
+      pointsBalance: account?.pointsBalance ?? null,
+      accessCode,
+    };
+  }
+  /** Estorna cupom/pontos da comanda (cancelamento ou remoção). */
+  private reverseBenefitsSync(
+    order: Order, actorId: string | null, at: Date,
+  ): void {
+    const redemption = this.couponRedemptions.find((r) =>
+      r.tenantId === order.tenantId && r.orderId === order.id &&
+      r.status === "active");
+    if (redemption) {
+      redemption.status = "reversed";
+      redemption.reversedAt = at;
+    }
+    if (order.loyaltyPointsRedeemed > 0 && order.loyaltyAccountId) {
+      const redeems = this.loyaltyMovements.filter((m) =>
+        m.tenantId === order.tenantId && m.orderId === order.id &&
+        m.type === "resgate").length;
+      const refunds = this.loyaltyMovements.filter((m) =>
+        m.tenantId === order.tenantId && m.orderId === order.id &&
+        m.type === "ajuste" && m.points > 0 &&
+        m.reason === "Estorno de pontos (comanda cancelada/removida)")
+        .length;
+      const alreadyRefunded = refunds >= redeems;
+      const account = this.loyaltyAccounts.find((a) =>
+        a.tenantId === order.tenantId &&
+        a.id === order.loyaltyAccountId);
+      if (account && !alreadyRefunded) {
+        this.expireAccountSync(account, at);
+        this.creditPointsSync(account, order.loyaltyPointsRedeemed, {
+          type: "ajuste", orderId: order.id,
+          reason: "Estorno de pontos (comanda cancelada/removida)",
+          actorId, at,
+        });
+      }
+    }
+  }
+  /**
+   * Ganho automático no fechamento de comanda identificada +
+   * histórico da conta (total/compras/última). Um ganho por
+   * comanda; fechar de novo não credita de novo.
+   */
+  private earnOnCloseSync(
+    order: Order, totalCents: number, at: Date,
+    revealAccessCode: boolean,
+  ): LoyaltyOrderSummary | null {
+    if (!order.customerPhone) return null;
+    const settings = this.loyaltyConfigSync(order.tenantId);
+    const upserted = this.upsertLoyaltyAccountSync(order.tenantId, {
+      phone: order.customerPhone, name: order.customerName,
+      birthday: null,
+    });
+    const account = upserted.account;
+    this.expireAccountSync(account, at);
+    const alreadyEarned = this.loyaltyMovements.some((m) =>
+      m.tenantId === order.tenantId && m.orderId === order.id &&
+      m.type === "ganho");
+    let points = 0;
+    if (!alreadyEarned) {
+      points = earnPointsFor(settings, totalCents);
+      if (points > 0) {
+        this.creditPointsSync(account, points, {
+          type: "ganho", orderId: order.id,
+          reason: "Pontos da compra", actorId: null, at,
+        });
+      }
+      account.totalSpentCents += totalCents;
+      account.purchasesCount += 1;
+      account.lastPurchaseAt = at;
+      account.updatedAt = touch(account.updatedAt);
+      order.loyaltyPointsEarned = points;
+    }
+    order.loyaltyAccountId = account.id;
+    return {
+      accountId: account.id, phone: order.customerPhone,
+      couponCode: order.couponCode,
+      couponDiscountCents: order.couponDiscountCents,
+      redeemPoints: order.loyaltyPointsRedeemed,
+      loyaltyDiscountCents: order.loyaltyDiscountCents,
+      pointsEarned: order.loyaltyPointsEarned,
+      pointsBalance: account.pointsBalance,
+      accessCode: upserted.created && revealAccessCode
+        ? upserted.accessCode : null,
+    };
+  }
+
+  async getLoyaltySettings(tenantId: string) {
+    const stored = this.loyaltySettings.get(tenantId);
+    return stored ? { ...stored } : null;
+  }
+  async upsertLoyaltySettings(
+    tenantId: string, patch: LoyaltySettingsPatch,
+  ) {
+    const current = this.loyaltyConfigSync(tenantId);
+    const next: LoyaltySettings = {
+      ...current, ...cleanPatch(patch), tenantId,
+      updatedAt: new Date(),
+    };
+    this.loyaltySettings.set(tenantId, next);
+    return { ...next };
+  }
+  async setLoyaltyPublicTokenHash(tenantId: string, hash: string) {
+    const current = this.loyaltyConfigSync(tenantId);
+    const next: LoyaltySettings = {
+      ...current, tenantId, publicTokenHash: hash,
+      updatedAt: new Date(),
+    };
+    this.loyaltySettings.set(tenantId, next);
+    return { ...next };
+  }
+  async findTenantByLoyaltyPublicTokenHash(hash: string) {
+    for (const settings of this.loyaltySettings.values()) {
+      if (settings.publicTokenHash !== hash) continue;
+      const tenant = this.tenants.get(settings.tenantId);
+      if (tenant) return { tenant: { ...tenant },
+                           settings: { ...settings } };
+    }
+    return null;
+  }
+
+  async listCoupons(tenantId: string) {
+    return this.coupons
+      .filter((c) => c.tenantId === tenantId)
+      .sort((a, b) => byName(a.code, b.code))
+      .map((c) => this.cloneCoupon(c));
+  }
+  async getCoupon(tenantId: string, id: string) {
+    const coupon = this.coupons.find(
+      (c) => c.tenantId === tenantId && c.id === id);
+    return coupon ? this.cloneCoupon(coupon) : null;
+  }
+  async createCoupon(tenantId: string, input: CouponInput) {
+    const code = normalizeCouponCode(input.code);
+    if (this.coupons.some((c) => c.tenantId === tenantId &&
+        c.code === code))
+      throw conflict(DUPLICATE_COUPON_MSG);
+    const now = new Date();
+    const coupon: Coupon = {
+      id: randomUUID(), tenantId, ...input, code,
+      channels: [...input.channels], redemptionCount: 0,
+      createdAt: now, updatedAt: now,
+    };
+    this.coupons.push(coupon);
+    return this.cloneCoupon(coupon);
+  }
+  async updateCoupon(
+    tenantId: string, id: string, patch: CouponPatch,
+  ) {
+    const coupon = this.coupons.find(
+      (c) => c.tenantId === tenantId && c.id === id);
+    if (!coupon) return null;
+    const clean = cleanPatch(patch);
+    if (clean.code !== undefined) {
+      clean.code = normalizeCouponCode(clean.code);
+      if (this.coupons.some((c) => c.tenantId === tenantId &&
+          c.id !== id && c.code === clean.code))
+        throw conflict(DUPLICATE_COUPON_MSG);
+    }
+    Object.assign(coupon, clean, {
+      ...(clean.channels ? { channels: [...clean.channels] } : {}),
+      updatedAt: touch(coupon.updatedAt),
+    });
+    return this.cloneCoupon(coupon);
+  }
+  async deleteCoupon(tenantId: string, id: string) {
+    const coupon = this.coupons.find(
+      (c) => c.tenantId === tenantId && c.id === id);
+    if (!coupon) return false;
+    if (this.couponRedemptions.some((r) =>
+        r.tenantId === tenantId && r.couponId === id))
+      throw conflict(
+        "Cupom já foi usado; desative-o em vez de excluir");
+    this.coupons = this.coupons.filter(
+      (c) => !(c.tenantId === tenantId && c.id === id));
+    return true;
+  }
+
+  async expireLoyaltyPoints(
+    tenantId: string, now: Date, accountId?: string,
+  ) {
+    let count = 0;
+    for (const account of this.loyaltyAccounts) {
+      if (account.tenantId !== tenantId) continue;
+      if (accountId && account.id !== accountId) continue;
+      if (this.expireAccountSync(account, now) > 0) count += 1;
+    }
+    return count;
+  }
+  async listLoyaltyAccounts(
+    tenantId: string, filters: { q?: string; limit?: number },
+  ) {
+    const now = new Date();
+    const needle = filters.q?.trim().toLowerCase();
+    const digits = needle?.replace(/\D/g, "") ?? "";
+    return this.loyaltyAccounts
+      .filter((a) => a.tenantId === tenantId)
+      .filter((a) => !needle ||
+        (a.name ?? "").toLowerCase().includes(needle) ||
+        (digits.length > 0 && a.phone.includes(digits)))
+      .sort((a, b) =>
+        (b.lastPurchaseAt?.getTime() ?? 0) -
+        (a.lastPurchaseAt?.getTime() ?? 0))
+      .slice(0, filters.limit ?? 200)
+      .map((a) => {
+        this.expireAccountSync(a, now);
+        return { ...a };
+      });
+  }
+  async getLoyaltyAccount(tenantId: string, id: string) {
+    const account = this.loyaltyAccounts.find(
+      (a) => a.tenantId === tenantId && a.id === id);
+    if (!account) return null;
+    this.expireAccountSync(account, new Date());
+    return { ...account };
+  }
+  async getLoyaltyAccountByPhone(tenantId: string, phone: string) {
+    const account = this.findLoyaltyAccountSync(tenantId, phone);
+    if (!account) return null;
+    this.expireAccountSync(account, new Date());
+    return { ...account };
+  }
+  async createLoyaltyAccount(tenantId: string, input: {
+    phone: string; name: string | null; birthday: string | null;
+    accessCodeHash: string;
+  }) {
+    if (this.findLoyaltyAccountSync(tenantId, input.phone))
+      throw conflict(DUPLICATE_LOYALTY_ACCOUNT_MSG);
+    const now = new Date();
+    const account: LoyaltyAccount = {
+      id: randomUUID(), tenantId, phone: input.phone,
+      name: input.name, birthday: input.birthday,
+      pointsBalance: 0, totalSpentCents: 0, purchasesCount: 0,
+      lastPurchaseAt: null, accessCodeHash: input.accessCodeHash,
+      createdAt: now, updatedAt: now,
+    };
+    this.loyaltyAccounts.push(account);
+    return { ...account };
+  }
+  async updateLoyaltyAccount(tenantId: string, id: string, patch: {
+    name?: string | null; birthday?: string | null;
+  }) {
+    const account = this.loyaltyAccounts.find(
+      (a) => a.tenantId === tenantId && a.id === id);
+    if (!account) return null;
+    Object.assign(account, cleanPatch(patch), {
+      updatedAt: touch(account.updatedAt),
+    });
+    return { ...account };
+  }
+  async setLoyaltyAccessCodeHash(
+    tenantId: string, id: string, hash: string,
+  ) {
+    const account = this.loyaltyAccounts.find(
+      (a) => a.tenantId === tenantId && a.id === id);
+    if (!account) return null;
+    account.accessCodeHash = hash;
+    account.updatedAt = touch(account.updatedAt);
+    return { ...account };
+  }
+  async listLoyaltyMovements(
+    tenantId: string, accountId: string, limit = 100,
+  ) {
+    return this.loyaltyMovements
+      .map((m, index) => ({ m, index }))
+      .filter(({ m }) => m.tenantId === tenantId &&
+        m.accountId === accountId)
+      .sort((a, b) =>
+        b.m.createdAt.getTime() - a.m.createdAt.getTime() ||
+        b.index - a.index)
+      .slice(0, limit)
+      .map(({ m }) => ({ ...m }));
+  }
+  async adjustLoyaltyPoints(tenantId: string, accountId: string,
+    input: { points: number; reason: string; actorId: string;
+             at: Date }) {
+    const account = this.loyaltyAccounts.find(
+      (a) => a.tenantId === tenantId && a.id === accountId);
+    if (!account) return null;
+    this.expireAccountSync(account, input.at);
+    if (input.points < 0 &&
+        -input.points > account.pointsBalance)
+      throw conflict(
+        "Ajuste maior que o saldo: saldo nunca fica negativo",
+        { pointsBalance: account.pointsBalance });
+    const movement = input.points > 0
+      ? this.creditPointsSync(account, input.points, {
+          type: "ajuste", orderId: null, reason: input.reason,
+          actorId: input.actorId, at: input.at,
+        })
+      : this.debitPointsSync(account, -input.points, {
+          type: "ajuste", orderId: null, reason: input.reason,
+          actorId: input.actorId, at: input.at,
+        });
+    return { account: { ...account }, movement: { ...movement } };
+  }
+  async listLapsedLoyaltyAccounts(
+    tenantId: string, days: number, now: Date,
+  ) {
+    const cutoff = now.getTime() - days * 24 * 3600 * 1000;
+    return this.loyaltyAccounts
+      .filter((a) => a.tenantId === tenantId &&
+        a.lastPurchaseAt !== null &&
+        a.lastPurchaseAt.getTime() <= cutoff)
+      .sort((a, b) =>
+        a.lastPurchaseAt!.getTime() - b.lastPurchaseAt!.getTime())
+      .map((a) => {
+        this.expireAccountSync(a, now);
+        return { ...a };
+      });
+  }
+
+  async previewOrderBenefits(tenantId: string, input: {
+    benefits: OrderBenefitsInput;
+    baseCents: number;
+    excludeOrderId?: string | null;
+  }) {
+    return this.quoteBenefitsSync(
+      tenantId, input.benefits, input.baseCents,
+      input.excludeOrderId);
+  }
+  async applyOrderBenefits(tenantId: string, orderId: string,
+    input: { benefits: OrderBenefitsInput; baseCents: number }) {
+    const order = this.findOrder(tenantId, orderId);
+    if (!order) return null;
+    if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    if (order.couponId || order.loyaltyPointsRedeemed > 0)
+      throw conflict(
+        "Esta comanda já tem cupom/pontos aplicados; remova antes " +
+        "de aplicar outro");
+    const paidCents = this.payments
+      .filter((x) => x.tenantId === tenantId &&
+        x.orderId === orderId && x.reversedAt === null)
+      .reduce((sum, x) => sum + x.amountCents, 0);
+    if (paidCents > 0)
+      throw conflict(
+        "Comanda já tem pagamento registrado; benefício só antes " +
+        "de pagar");
+    const quote = this.quoteBenefitsSync(
+      tenantId, input.benefits, input.baseCents, orderId);
+    const summary = this.applyQuoteToOrderSync(
+      order, input.benefits, quote,
+      input.benefits.actorId !== null);
+    const detail = this.orderDetail(order);
+    detail.loyalty = summary;
+    return detail;
+  }
+  async removeOrderBenefits(
+    tenantId: string, orderId: string,
+    input: { actorId: string | null; at: Date },
+  ) {
+    const order = this.findOrder(tenantId, orderId);
+    if (!order) return null;
+    if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    const paidCents = this.payments
+      .filter((x) => x.tenantId === tenantId &&
+        x.orderId === orderId && x.reversedAt === null)
+      .reduce((sum, x) => sum + x.amountCents, 0);
+    if (paidCents > 0)
+      throw conflict(
+        "Comanda já tem pagamento registrado; não dá para remover " +
+        "o benefício");
+    this.reverseBenefitsSync(order, input.actorId, input.at);
+    order.discountCents = Math.max(0, order.discountCents -
+      order.couponDiscountCents - order.loyaltyDiscountCents);
+    order.couponId = null;
+    order.couponCode = null;
+    order.couponDiscountCents = 0;
+    order.loyaltyPointsRedeemed = 0;
+    order.loyaltyDiscountCents = 0;
+    order.updatedAt = touch(order.updatedAt);
+    return this.orderDetail(order);
+  }
+  async identifyOrderCustomer(tenantId: string, orderId: string,
+    input: { phone: string; name: string | null;
+             birthday: string | null; revealAccessCode: boolean;
+             at: Date }) {
+    const order = this.findOrder(tenantId, orderId);
+    if (!order) return null;
+    if (order.status !== "open") throw conflict(ORDER_NOT_OPEN_MSG);
+    const upserted = this.upsertLoyaltyAccountSync(tenantId, {
+      phone: input.phone, name: input.name ?? order.customerName,
+      birthday: input.birthday,
+    });
+    order.customerPhone = input.phone;
+    order.loyaltyAccountId = upserted.account.id;
+    if (input.name) order.customerName = input.name;
+    order.updatedAt = touch(order.updatedAt);
+    return {
+      order: this.orderDetail(order),
+      account: { ...upserted.account },
+      accessCode: upserted.created && input.revealAccessCode
+        ? upserted.accessCode : null,
+      created: upserted.created,
+    };
+  }
+
+  // ---- Relatórios do dono + pacote do contador (0019) ----
+  async getReportData(
+    tenantId: string, from: Date, to: Date,
+    fromDate: string, toDate: string,
+  ): Promise<ReportRawData> {
+    const inRange = (d: Date | null) =>
+      d !== null && d >= from && d < to;
+    const orders = this.orders
+      .filter((o) => o.tenantId === tenantId &&
+        ((o.status === "closed" && inRange(o.closedAt)) ||
+         (o.status === "cancelled" && inRange(o.cancelledAt))))
+      .map((order) => {
+        const d = this.deliveryOrders.find(
+          (x) => x.tenantId === tenantId && x.orderId === order.id);
+        return {
+          order: { ...order },
+          tableLabel: order.tableId
+            ? this.tables.find((t) => t.tenantId === tenantId &&
+                t.id === order.tableId)?.label ?? null
+            : null,
+          delivery: d ? {
+            channelType: d.channelType, fulfillment: d.fulfillment,
+            channelFeePercent: d.channelFeePercent,
+            deliveryFeeCents: d.deliveryFeeCents,
+          } : null,
+        };
+      });
+    const orderIds = new Set(orders.map((o) => o.order.id));
+    const items = this.orderItems
+      .filter((i) => i.tenantId === tenantId &&
+        (orderIds.has(i.orderId) ||
+         (i.status === "cancelled" && inRange(i.cancelledAt))))
+      .map((i) => this.cloneItem(i));
+    const ingredientById = new Map(this.ingredients
+      .filter((i) => i.tenantId === tenantId).map((i) => [i.id, i]));
+    const recipeCost = (rows: Array<{
+      ingredientId: string; quantity: number;
+    }>) => rows.length === 0 ? null : rows.reduce((sum, r) => {
+      const ingredient = ingredientById.get(r.ingredientId);
+      return sum + (ingredient
+        ? r.quantity * ingredient.costMillicentsPerUnit : 0);
+    }, 0);
+    const optionRecipeCostMillicents: Record<string, number> = {};
+    for (const optionId of new Set(this.optionRecipeItems
+      .filter((r) => r.tenantId === tenantId).map((r) => r.optionId))) {
+      const cost = recipeCost(this.optionRecipeItems.filter(
+        (r) => r.tenantId === tenantId && r.optionId === optionId));
+      if (cost !== null) optionRecipeCostMillicents[optionId] = cost;
+    }
+    const couponById = new Map(this.coupons
+      .filter((c) => c.tenantId === tenantId).map((c) => [c.id, c]));
+    return {
+      orders,
+      items,
+      payments: this.payments
+        .filter((pay) => pay.tenantId === tenantId &&
+          orderIds.has(pay.orderId))
+        .map((pay) => ({ ...pay })),
+      adjustments: this.orderAdjustments
+        .filter((a) => a.tenantId === tenantId && inRange(a.createdAt))
+        .map((a) => ({ ...a })),
+      members: this.memberships
+        .filter((m) => m.tenantId === tenantId)
+        .map((m) => ({
+          userId: m.userId,
+          name: this.users.get(m.userId)?.name ?? "Membro removido",
+          role: m.role,
+        })),
+      activeTables: this.tables.filter(
+        (t) => t.tenantId === tenantId && t.active).length,
+      products: this.products
+        .filter((prod) => prod.tenantId === tenantId)
+        .map((prod) => ({
+          id: prod.id, name: prod.name, priceCents: prod.priceCents,
+          active: prod.active,
+          recipeCostMillicents: recipeCost(this.recipeItems.filter(
+            (r) => r.tenantId === tenantId &&
+              r.productId === prod.id)),
+        })),
+      optionRecipeCostMillicents,
+      fiscalDocuments: this.fiscalDocuments
+        .filter((d) => d.tenantId === tenantId &&
+          (inRange(d.issuedAt ?? d.createdAt) ||
+           inRange(d.cancelledAt)))
+        .map((d) => structuredClone(d)),
+      financialEntries: this.financialEntries
+        .filter((e) => e.tenantId === tenantId &&
+          e.dueDate >= fromDate && e.dueDate <= toDate)
+        .map((e) => ({ ...e })),
+      stockMovements: this.stockMovements
+        .filter((m) => m.tenantId === tenantId && inRange(m.createdAt))
+        .map((m) => ({ ...m })),
+      ingredients: [...ingredientById.values()].map((i) => ({ ...i })),
+      couponRedemptions: this.couponRedemptions
+        .filter((r) => r.tenantId === tenantId && inRange(r.createdAt))
+        .map((r) => ({
+          ...r, couponCode: couponById.get(r.couponId)?.code ?? null,
+        })),
+      loyaltyMovements: this.loyaltyMovements
+        .filter((m) => m.tenantId === tenantId && inRange(m.createdAt))
+        .map((m) => ({ ...m })),
+    };
   }
 }

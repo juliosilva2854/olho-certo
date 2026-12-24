@@ -529,7 +529,8 @@ test("mesa_ociosa e conta_pedida_sem_pagamento disparam/resolvem", async () => {
   assert.equal(bill.length, 1);
   assert.equal(bill[0].severity, "warning");
   // Cancelar a comanda resolve por evento.
-  await post(app, `${base}/orders/${order.id}/cancel`, owner.auth, {});
+  await post(app, `${base}/orders/${order.id}/cancel`, owner.auth,
+    { reasonCode: "cliente_desistiu" });
   assert.equal(byType(await listAlerts(app, owner),
     "conta_pedida_sem_pagamento").length, 0);
   await app.evaluateAlerts(owner.tenant.id, inMin(6));

@@ -879,6 +879,44 @@ curl -s -X POST localhost:3333/tenants/$TENANT_ID/delivery/public-token \
   -H "Authorization: Bearer $ACCESS_TOKEN"
 ```
 
+## Endpoints (reservas e fila de espera — migration 0017)
+
+Detalhe completo em `docs/reservas-fila.md`. Configurar e girar o
+link público: owner/manager com senha completa; operar:
+owner/manager/cashier/waiter; cozinha sem acesso. Capacidade em
+pessoas por janela `[horário, horário+duração)` contando pendentes
++ confirmadas (pendente segura lugar), conferida atomicamente no
+store (advisory lock por tenant no Postgres); override só de
+gerente. Avisos ao cliente são **simulados** (`guest_notifications`).
+Eventos SSE: `reservation.updated`, `waitlist.updated`. Alerta
+`mesa_vaga` aberto + fila aguardando inclui `waitlistSuggestion`
+em `GET /alerts` (cozinha recebe `null`) e `freeTableAlerts` em
+`GET /waitlist` — chamar continua sendo clique humano.
+
+| Método | Rota | Descrição |
+|---|---|---|
+| GET/PUT | `/tenants/:tenantId/reservations/config` | config (defaults sem linha); PUT owner/manager |
+| GET/POST | `/tenants/:tenantId/reservations/public-token` | estado do link / gerar-girar → `{token, path:/reservar/<token>, exists:true}` |
+| GET | `/tenants/:tenantId/reservations?date=` ou `?from=&to=&status=` | agenda (período máx. 62 dias) |
+| POST | `/tenants/:tenantId/reservations` | anotar reserva (equipe; fora da grade ok) |
+| GET/PATCH | `/tenants/:tenantId/reservations/:id` | detalhe c/ notificações / editar ativa |
+| POST | `/tenants/:tenantId/reservations/:id/confirm\|seat\|no-show\|cancel` | sentar abre comanda na mesa; no-show após tolerância (`force` p/ exceção) |
+| GET | `/tenants/:tenantId/waitlist?includeFinished=true` | `{entries, summary, freeTables, freeTableAlerts}` |
+| POST | `/tenants/:tenantId/waitlist` | adicionar presencial (telefone opcional) |
+| PATCH | `/tenants/:tenantId/waitlist/:id` | editar entrada ativa |
+| POST | `/tenants/:tenantId/waitlist/call-next` | chamar próximo (aceita `tableId` de contexto) |
+| POST | `/tenants/:tenantId/waitlist/:id/call\|requeue\|seat\|cancel` | chamar/rechamar, voltar p/ fila, sentar abrindo comanda, cancelar |
+| GET | `/public/reservations/:token` | casa + config pública + estado da fila |
+| GET | `/public/reservations/:token/availability?date=&partySize=` | slots reais c/ lugares restantes e motivo |
+| POST | `/public/reservations/:token/reservations` | reservar → `201 {reservation, trackingToken, trackingPath}` |
+| GET/POST | `/public/reservations/:token/reservations/:trackingToken[/cancel]` | acompanhar / cancelar pelo link |
+| POST | `/public/reservations/:token/waitlist` | entrar na fila virtual → `201 {entry, trackingToken, trackingPath}` |
+| GET/POST | `/public/reservations/:token/waitlist/:trackingToken[/cancel]` | posição/estimativa/chamado / sair da fila |
+
+Público: token inválido, tenant suspenso e tracking de outra casa
+= `404` genérico; rate-limit por IP+token e 5 criações
+válidas/15 min por IP+telefone; telefone validado (8–15 dígitos).
+
 ## Exemplos
 
 ```bash

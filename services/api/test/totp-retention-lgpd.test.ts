@@ -281,7 +281,11 @@ test("LGPD: exportar e anonimizar cliente de delivery (dono/gerente)", async () 
   const order: Order = {
     id: randomUUID(), tenantId, type: "delivery", status: "closed",
     tableId: null, parentOrderId: null, participantName: null,
-    customerName: "Maria Cliente", waiterId: null, cashSessionId: null,
+    customerName: "Maria Cliente", customerPhone: "11999998888",
+    loyaltyAccountId: null, couponId: null, couponCode: null,
+    couponDiscountCents: 0, loyaltyPointsRedeemed: 0,
+    loyaltyDiscountCents: 0, loyaltyPointsEarned: 0,
+    waiterId: null, cashSessionId: null,
     billRequestedAt: null, discountCents: 0, discountPercent: null,
     serviceFeePercent: 0, serviceFeeCents: 0, subtotalCents: 5000,
     totalCents: 5000, splitCount: 1, changeCents: 0, cancelReason: null,

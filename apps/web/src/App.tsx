@@ -27,6 +27,7 @@ import {
   Brand, Loading, Logo, Modal, TenantAvatar, useDialogFocus, useToast,
 } from "./components";
 import { Icon, type IconName } from "./icons";
+import { SyncIndicator, useOffline } from "./offline/offline-context";
 import { initials } from "./lib";
 import { AuthPage } from "./pages/AuthPage";
 
@@ -43,6 +44,8 @@ const DeliveryPage = lazy(() =>
   import("./pages/DeliveryPage").then((m) => ({ default: m.DeliveryPage })));
 const FinancialPage = lazy(() =>
   import("./pages/FinancialPage").then((m) => ({ default: m.FinancialPage })));
+const ReportsPage = lazy(() =>
+  import("./pages/ReportsPage").then((m) => ({ default: m.ReportsPage })));
 const HomePage = lazy(() =>
   import("./pages/HomePage").then((m) => ({ default: m.HomePage })));
 const IntegrationsPage = lazy(() =>
@@ -54,6 +57,12 @@ const PdvPage = lazy(() =>
   import("./pages/PdvPage").then((m) => ({ default: m.PdvPage })));
 const SalonPage = lazy(() =>
   import("./pages/SalonPage").then((m) => ({ default: m.SalonPage })));
+const ReservationsPage = lazy(() =>
+  import("./pages/ReservationsPage").then(
+    (m) => ({ default: m.ReservationsPage })));
+const LoyaltyPage = lazy(() =>
+  import("./pages/LoyaltyPage").then(
+    (m) => ({ default: m.LoyaltyPage })));
 const SettingsPage = lazy(() =>
   import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
 const StockPage = lazy(() =>
@@ -74,10 +83,13 @@ export type Page =
   | "pdv"
   | "kds"
   | "delivery"
+  | "reservations"
+  | "loyalty"
   | "cameras"
   | "catalog"
   | "stock"
   | "financial"
+  | "reports"
   | "salon"
   | "cash"
   | "team"
@@ -104,6 +116,7 @@ const NAV_GROUPS: NavGroup[] = [
       { page: "pdv", label: "PDV", icon: "pdv", keywords: "mesas comandas pedidos balcão" },
       { page: "kds", label: "KDS", icon: "kds", keywords: "cozinha bar produção pedidos" },
       { page: "delivery", label: "Delivery", icon: "delivery", keywords: "ifood 99food whatsapp entregas motoboy canais pedidos online" },
+      { page: "reservations", label: "Reservas e Fila", icon: "calendar", keywords: "reservas fila de espera agenda mesa vaga chamar próximo no-show" },
       { page: "cameras", label: "Câmeras e Alertas", icon: "camera", keywords: "câmeras alertas ocupação zonas edge mesa vaga salão cheio simulador" },
       { page: "cash", label: "Caixa", icon: "cash", keywords: "turno sangria suprimento fechar" },
     ],
@@ -111,9 +124,11 @@ const NAV_GROUPS: NavGroup[] = [
   {
     label: "Gestão",
     items: [
+      { page: "loyalty", label: "Fidelidade e Cupons", icon: "sparkle", keywords: "fidelidade pontos cupons desconto cliente sumido retorno saldo aniversário" },
       { page: "catalog", label: "Catálogo", icon: "catalog", keywords: "produtos categorias cardápio preços" },
       { page: "stock", label: "Estoque", icon: "box", keywords: "insumos ficha técnica cmv inventário perdas entrada mercadoria" },
       { page: "financial", label: "Financeiro", icon: "wallet", keywords: "dre fluxo de caixa contas pagar receber despesas receita resultado csv" },
+      { page: "reports", label: "Relatórios", icon: "trend", keywords: "relatórios dono curva abc pico heatmap garçom cancelamentos descontos margem mesa giro canais contador pacote zip csv" },
       { page: "salon", label: "Salão", icon: "salon", keywords: "mesas áreas mapa qr" },
       { page: "team", label: "Equipe", icon: "team", keywords: "membros papéis convites" },
       { page: "integrations", label: "Integrações", icon: "integrations", keywords: "pix tef fiscal impressora" },
@@ -152,8 +167,8 @@ export function App() {
       ? NAV_GROUPS.map((group) => ({
           ...group,
           items: group.items.filter((item) =>
-            !["financial", "team", "integrations", "settings"]
-              .includes(item.page)),
+            !["financial", "reports", "team", "integrations",
+              "settings", "loyalty"].includes(item.page)),
         })).filter((group) => group.items.length > 0)
       : NAV_GROUPS,
     [isPinSession],
@@ -224,13 +239,19 @@ export function App() {
   // garçom não entra. Delivery: cozinha não opera (só KDS).
   const stockLocked = activeTenant.role === "waiter";
   const deliveryLocked = activeTenant.role === "kitchen";
+  const reservationsLocked = activeTenant.role === "kitchen";
+  const loyaltyLocked = activeTenant.role === "kitchen";
   const isLockedPage = (pageId: Page) =>
     (isPinSession &&
-      ["financial", "team", "integrations", "settings"].includes(pageId)) ||
+      ["financial", "reports", "team", "integrations", "settings",
+        "loyalty"].includes(pageId)) ||
     (pageId === "cash" && cashLocked) ||
     (pageId === "financial" && managementLocked) ||
+    (pageId === "reports" && managementLocked) ||
     (pageId === "stock" && stockLocked) ||
-    (pageId === "delivery" && deliveryLocked);
+    (pageId === "delivery" && deliveryLocked) ||
+    (pageId === "reservations" && reservationsLocked) ||
+    (pageId === "loyalty" && loyaltyLocked);
   const displayName = settings?.displayName ?? activeTenant.name;
 
   function navBadge(item: NavItem): ReactNode {
@@ -281,10 +302,16 @@ export function App() {
     if (item.page === "cash" && cashLocked) return "Caixa é para dono, gerente e caixa";
     if (item.page === "financial" && managementLocked)
       return "Financeiro é para dono e gerente";
+    if (item.page === "reports" && managementLocked)
+      return "Relatórios são para dono e gerente";
     if (item.page === "stock" && stockLocked)
       return "Estoque não é para o papel garçom";
     if (item.page === "delivery" && deliveryLocked)
       return "Delivery não é para o papel cozinha (sua tela é o KDS)";
+    if (item.page === "reservations" && reservationsLocked)
+      return "Reservas e fila não são para o papel cozinha (sua tela é o KDS)";
+    if (item.page === "loyalty" && loyaltyLocked)
+      return "Fidelidade e cupons não são para o papel cozinha (sua tela é o KDS)";
     if (item.page === "kds" && activeTenant!.role === "kitchen") return "Sua tela principal";
     return sidebarCollapsed ? item.label : undefined;
   }
@@ -454,6 +481,8 @@ export function App() {
           ))}
         </nav>
 
+        <SyncIndicator compact={sidebarCollapsed} />
+
         <UserMenu
           collapsed={sidebarCollapsed}
           onNavigate={goTo}
@@ -472,6 +501,7 @@ export function App() {
             onCreateTenant={() => setCreatingTenant(true)}
             onSelectTenant={selectTenant}
           />
+          <SyncIndicator compact />
           <div className="mobile-user">
             <UserMenu
               compact
@@ -484,7 +514,7 @@ export function App() {
 
         {/* key por tenant: trocar de estabelecimento recarrega as telas. */}
         <main
-          className={`shell-content${page === "pdv" || page === "kds" || page === "delivery" || page === "cameras" ? " shell-content-wide" : ""}`}
+          className={`shell-content${page === "pdv" || page === "kds" || page === "delivery" || page === "cameras" || page === "reservations" ? " shell-content-wide" : ""}`}
           key={activeTenant.id}
         >
           {/* Tenant suspenso: aviso claro no lugar das telas. */}
@@ -497,10 +527,13 @@ export function App() {
               {page === "pdv" && <PdvPage onNavigate={setPage} />}
               {page === "kds" && <KdsPage />}
               {page === "delivery" && <DeliveryPage />}
+              {page === "reservations" && <ReservationsPage />}
+              {page === "loyalty" && <LoyaltyPage />}
               {page === "cameras" && <CamerasPage />}
               {page === "catalog" && <CatalogPage />}
               {page === "stock" && <StockPage />}
               {page === "financial" && <FinancialPage />}
+              {page === "reports" && <ReportsPage />}
               {page === "salon" && <SalonPage />}
               {page === "cash" && <CashPage />}
               {page === "team" && <TeamPage />}
@@ -802,13 +835,38 @@ function UserMenu({
     useAuth();
   const { preferences, savePreferences } = useAppearance();
   const toast = useToast();
+  const offlineState = useOffline();
   const { open, setOpen, ref } = usePopover();
   const [busy, setBusy] = useState(false);
   if (!user) return null;
 
+  function confirmLeaveWithQueue(action: string): boolean {
+    const pending = offlineState.pending.length;
+    const rejected = offlineState.rejected.length;
+    if (pending === 0 && rejected === 0) return true;
+    const parts = [
+      pending > 0
+        ? `${pending} ${pending === 1 ? "operação aguardando" : "operações aguardando"} sincronização`
+        : null,
+      rejected > 0
+        ? `${rejected} ${rejected === 1 ? "operação recusada" : "operações recusadas"} p/ revisar`
+        : null,
+    ].filter(Boolean).join(" e ");
+    return window.confirm(
+      `Há ${parts} neste aparelho. Elas NÃO serão apagadas: ficam ` +
+      `guardadas para este estabelecimento e sincronizam quando ` +
+      `alguém entrar de novo com conexão. ${action} mesmo assim?`);
+  }
+
   async function handleLogout() {
+    if (!confirmLeaveWithQueue("Sair")) return;
     setBusy(true);
     await logout();
+  }
+
+  function handleLock() {
+    if (!confirmLeaveWithQueue("Bloquear")) return;
+    lock();
   }
 
   function handleTheme(theme: ThemeMode) {
@@ -976,7 +1034,7 @@ function UserMenu({
               className="menu-item menu-item-danger"
               onClick={() => {
                 setOpen(false);
-                lock();
+                handleLock();
               }}
             >
               <Icon name="lock" size={19} />

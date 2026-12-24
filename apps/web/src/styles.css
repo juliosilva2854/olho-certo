@@ -9178,3 +9178,662 @@ textarea {
     content-visibility: visible;
   }
 }
+
+/* ---------- Offline-first: indicador e painel de sincronização ---------- */
+
+.sync-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.sync-indicator:hover { border-color: var(--border-strong); }
+.sync-indicator-dot {
+  flex: none;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--success);
+}
+.sync-indicator-offline {
+  background: var(--warning-soft);
+  border-color: var(--warning);
+  color: var(--warning);
+}
+.sync-indicator-offline .sync-indicator-dot { background: var(--warning); }
+.sync-indicator-rejected {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.sync-indicator-rejected .sync-indicator-dot { background: var(--danger); }
+.sidebar .sync-indicator { width: 100%; margin: 4px 0 10px; }
+.sidebar-collapsed .sync-indicator {
+  width: auto;
+  justify-content: center;
+  padding: 8px;
+}
+.sidebar-collapsed .sync-indicator-label { display: none; }
+.mobile-topbar .sync-indicator {
+  min-height: 36px;
+  padding: 6px 10px;
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+
+.sync-panel { display: grid; gap: 18px; }
+.sync-panel h3 { margin: 0 0 8px; }
+.sync-op-list {
+  display: grid;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+}
+.sync-op {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+}
+.sync-op-rejected {
+  border-color: var(--danger);
+  background: var(--danger-soft);
+}
+.sync-op-main { display: grid; gap: 2px; min-width: 0; }
+.sync-op-error { color: var(--danger); font-weight: 600; }
+.sync-limits { margin: 0; padding-left: 20px; display: grid; gap: 4px; }
+
+@media print {
+  .sync-indicator { display: none !important; }
+}
+
+/* ---- Adicionais/opções/combos/pizza (0016) ---- */
+.item-options { display: grid; gap: 14px; }
+.item-options-group {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 12px;
+  margin: 0;
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+.item-options-group legend {
+  font-weight: 700;
+  padding: 0 6px;
+}
+.item-options-hint {
+  color: var(--muted);
+  font-weight: 500;
+  font-size: 0.85rem;
+}
+.item-options-list,
+.item-options-fixed {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.item-option-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface-2);
+  flex-wrap: wrap;
+}
+.item-option-chosen {
+  border-color: var(--accent);
+  background: var(--accent-soft, var(--surface-2));
+}
+.item-options-error {
+  color: var(--warning);
+  font-weight: 700;
+  margin: 0;
+}
+.item-detail-lines {
+  list-style: none;
+  margin: 2px 0 0;
+  padding: 0;
+  display: grid;
+  gap: 1px;
+  color: var(--muted);
+  font-size: 0.88rem;
+}
+.item-detail-lines li::before { content: "+ "; }
+.kds-item-detail {
+  margin: 4px 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 1px;
+  font-weight: 600;
+}
+.catalog-group-options {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+@media (max-width: 640px) {
+  .item-option-row { align-items: flex-start; }
+  .item-options-group { padding: 10px; }
+}
+
+/* ---------- Reservas e fila de espera (0017) ---------- */
+
+.reservations-summary .summary-card strong {
+  font-size: 1.7rem;
+  line-height: 1.1;
+}
+
+.reservations-summary .summary-card strong small {
+  font-size: 0.95rem;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.reservations-summary .summary-card small {
+  color: var(--muted);
+}
+
+.reservations-suggestion {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.reservations-suggestion span {
+  flex: 1;
+  min-width: 220px;
+}
+
+.reservations-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 1100px) {
+  .reservations-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.reservations-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.reservations-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.reservations-panel-head h2 {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+}
+
+.reservations-agenda-controls {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.reservations-agenda-controls input[type="date"] {
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius, 12px);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+
+.reservation-time {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 64px;
+  padding: 8px 6px;
+  border-radius: 14px;
+  background: var(--status-reserved-soft);
+  color: var(--status-reserved);
+  text-align: center;
+}
+
+.reservation-time strong {
+  font-size: 1.12rem;
+  line-height: 1.15;
+}
+
+.reservation-time small {
+  font-size: 0.74rem;
+  font-weight: 650;
+}
+
+.badge-reservation-pendente {
+  background: var(--status-waiting-soft);
+  color: var(--status-waiting);
+}
+
+.badge-reservation-confirmada {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.badge-reservation-sentada {
+  background: var(--status-bill-soft);
+  color: var(--status-bill);
+}
+
+.badge-reservation-no_show {
+  background: var(--danger-soft);
+  color: var(--danger-strong);
+}
+
+[data-theme="dark"] .badge-reservation-no_show {
+  color: var(--danger);
+}
+
+.badge-reservation-cancelada {
+  background: var(--surface-3);
+  color: var(--muted);
+}
+
+/* Fila: posição grande (legível de longe/TV) e chamado em destaque. */
+.waitlist-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.waitlist-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 18px);
+  background: var(--surface);
+  flex-wrap: wrap;
+}
+
+.waitlist-position {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 54px;
+  height: 54px;
+  padding: 0 8px;
+  border-radius: 16px;
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 1.35rem;
+  font-weight: 850;
+}
+
+.waitlist-called {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 18px;
+  border: 2px solid var(--success);
+  border-radius: var(--radius-lg, 18px);
+  background: var(--success-soft);
+  color: var(--text);
+}
+
+.waitlist-called-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 800;
+  color: var(--success);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  font-size: 0.85rem;
+}
+
+.waitlist-called-name {
+  font-size: clamp(1.6rem, 4vw, 2.4rem);
+  line-height: 1.1;
+}
+
+.waitlist-called .item-actions {
+  margin-top: 8px;
+}
+
+.waitlist-finished summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-weight: 650;
+  padding: 6px 0;
+}
+
+.waitlist-suggestion {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--success);
+  font-weight: 650;
+}
+
+/* Sentar: grade de mesas. */
+.seat-table-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 10px;
+}
+
+.seat-table-option {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.seat-table-option small {
+  color: var(--muted);
+}
+
+.seat-table-option:hover {
+  border-color: var(--accent);
+}
+
+.seat-table-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.public-link-qr {
+  width: min(280px, 80vw);
+  height: auto;
+  margin: 0 auto;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+}
+
+/* Público: abas, grade de horários e acompanhamento. */
+.public-reservations-tabs {
+  margin-bottom: 16px;
+}
+
+.public-form-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.slot-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+  gap: 8px;
+}
+
+.slot-option {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  padding: 10px 6px;
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.slot-option strong {
+  font-size: 1.05rem;
+}
+
+.slot-option small {
+  color: var(--muted);
+  font-size: 0.74rem;
+}
+
+.slot-option:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.slot-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  text-decoration: line-through;
+}
+
+.slot-selected {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.public-tracking-big {
+  font-size: clamp(1.7rem, 6vw, 2.5rem);
+  font-weight: 850;
+  line-height: 1.15;
+  margin: 4px 0;
+}
+
+.public-tracking-link {
+  width: 100%;
+  text-align: left;
+}
+
+.waitlist-called-public {
+  border: 2px solid var(--success);
+  background: var(--success-soft);
+}
+
+@media (max-width: 640px) {
+  .waitlist-row .item-actions {
+    width: 100%;
+  }
+
+  .reservation-time {
+    min-width: 56px;
+  }
+}
+
+/* Fidelidade no cardápio QR (0018) */
+.public-loyalty {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.public-loyalty h3 {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* ---------- Relatórios do dono + motivo (0019) ---------- */
+
+.reason-picker {
+  display: grid;
+  gap: 10px;
+}
+.item-cancel-reason {
+  display: grid;
+  gap: 10px;
+  flex: 1 1 100%;
+}
+.discount-reason {
+  display: grid;
+  gap: 6px;
+}
+.reports-filters {
+  gap: 12px;
+}
+.reports-period-inputs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 12px;
+}
+.reports-period-inputs .field {
+  min-width: 170px;
+}
+.reports-previous {
+  margin: 0 0 10px;
+}
+.reports-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.reports-section-head h2 {
+  margin: 0;
+}
+.reports-class-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.change-up {
+  color: var(--success);
+  font-weight: 700;
+}
+.change-down {
+  color: var(--danger);
+  font-weight: 700;
+}
+.abc-badge {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  font-weight: 800;
+}
+.abc-A {
+  background: var(--success-soft);
+  color: var(--success);
+}
+.abc-B {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+.abc-C {
+  background: var(--surface-3);
+  color: var(--muted);
+}
+.reports-bar {
+  display: block;
+  min-width: 90px;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+.reports-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+.abc-fill-A { background: var(--success); }
+.abc-fill-B { background: var(--warning); }
+.abc-fill-C { background: var(--faint); }
+.heatmap-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 16px);
+}
+.heatmap {
+  border-collapse: separate;
+  border-spacing: 3px;
+  width: 100%;
+  min-width: 560px;
+  font-size: 0.95rem;
+}
+.heatmap th,
+.heatmap td {
+  padding: 8px 6px;
+  text-align: center;
+  border-radius: 8px;
+  white-space: nowrap;
+}
+.heatmap thead th,
+.heatmap tbody th,
+.heatmap tfoot th {
+  color: var(--muted);
+  font-weight: 700;
+  background: var(--surface-2);
+}
+.heatmap-cell {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 650;
+  min-width: 44px;
+}
+.heatmap-total {
+  font-weight: 800;
+  background: var(--surface-3);
+}
+/* TV / tela grande: números maiores, leitura de longe. */
+@media (min-width: 1600px) {
+  .heatmap {
+    font-size: 1.1rem;
+  }
+  .heatmap th,
+  .heatmap td {
+    padding: 12px 8px;
+  }
+}
+@media (max-width: 640px) {
+  .reports-period-inputs .field {
+    min-width: 0;
+    flex: 1 1 140px;
+  }
+  .heatmap {
+    min-width: 480px;
+    font-size: 0.85rem;
+  }
+}

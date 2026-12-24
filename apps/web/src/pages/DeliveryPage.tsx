@@ -16,6 +16,7 @@ import {
   Loading,
   Modal,
   ReadOnlyNotice,
+  ReasonPicker,
   SkeletonList,
   Switch,
   useNow,
@@ -57,7 +58,11 @@ import {
   DELIVERY_STATUS_LABELS,
   FULFILLMENT_LABELS,
   canWrite,
+  reasonIsValid,
+  reasonPayload,
+  type AdjustmentReasonCode,
   type Courier,
+  type ReasonInput,
   type DeliveryChannel,
   type DeliveryChannelType,
   type DeliveryCustomer,
@@ -132,6 +137,8 @@ export function DeliveryPage() {
   const [rejecting, setRejecting] = useState<DeliveryOrder | null>(null);
   const [cancelling, setCancelling] = useState<DeliveryOrder | null>(null);
   const [reason, setReason] = useState("");
+  const [reasonCode, setReasonCode] =
+    useState<AdjustmentReasonCode | "">("");
 
   const load = useCallback(async () => {
     if (!tenantId || !canOperate) return;
@@ -178,7 +185,7 @@ export function DeliveryPage() {
   async function runAction(
     order: DeliveryOrder,
     action: "accept" | "reject" | "advance" | "cancel",
-    actionReason?: string,
+    actionReason?: ReasonInput,
   ) {
     if (!tenantId) return;
     setBusyId(order.id);
@@ -462,9 +469,13 @@ export function DeliveryPage() {
             className="form"
             onSubmit={(e: FormEvent) => {
               e.preventDefault();
+              if (!reasonIsValid(reasonCode, reason)) return;
               const order = rejecting;
               setRejecting(null);
-              void runAction(order, "reject", reason.trim() || undefined);
+              void runAction(order, "reject",
+                reasonPayload(reasonCode, reason));
+              setReason("");
+              setReasonCode("");
             }}
           >
             <p className="muted">
@@ -474,15 +485,13 @@ export function DeliveryPage() {
               {formatPrice(rejecting.totalCents)})? O cliente é avisado pelo
               canal.
             </p>
-            <label className="field">
-              <span>Motivo (opcional)</span>
-              <input
-                value={reason}
-                onChange={(e) => setReason(e.target.value)}
-                placeholder="Ex.: cozinha fechando, sem motoboy agora…"
-                autoFocus
-              />
-            </label>
+            <ReasonPicker
+              code={reasonCode}
+              text={reason}
+              onCodeChange={setReasonCode}
+              onTextChange={setReason}
+              label="Motivo da recusa"
+            />
             <div className="modal-actions">
               <button
                 type="button"
@@ -491,7 +500,11 @@ export function DeliveryPage() {
               >
                 Voltar
               </button>
-              <button type="submit" className="button button-danger">
+              <button
+                type="submit"
+                className="button button-danger"
+                disabled={!reasonIsValid(reasonCode, reason)}
+              >
                 Recusar pedido
               </button>
             </div>
@@ -500,19 +513,53 @@ export function DeliveryPage() {
       )}
 
       {cancelling && (
-        <ConfirmDialog
-          title="Cancelar pedido"
-          message={`Cancelar o pedido de ${cancelling.customerName ?? "cliente"} (${formatPrice(cancelling.totalCents)})? Essa ação não tem volta.`}
-          confirmLabel="Cancelar pedido"
-          busyLabel="Cancelando…"
-          busy={busyId === cancelling.id}
-          onConfirm={() => {
-            const order = cancelling;
-            setCancelling(null);
-            void runAction(order, "cancel");
-          }}
-          onClose={() => setCancelling(null)}
-        />
+        <Modal title="Cancelar pedido" onClose={() => setCancelling(null)}>
+          <form
+            className="form"
+            onSubmit={(e: FormEvent) => {
+              e.preventDefault();
+              if (!reasonIsValid(reasonCode, reason)) return;
+              const order = cancelling;
+              setCancelling(null);
+              void runAction(order, "cancel",
+                reasonPayload(reasonCode, reason));
+              setReason("");
+              setReasonCode("");
+            }}
+          >
+            <p className="muted">
+              Cancelar o pedido de{" "}
+              <strong>{cancelling.customerName ?? "cliente"}</strong> (
+              {formatPrice(cancelling.totalCents)})? Essa ação não tem
+              volta e o motivo fica registrado com seu nome.
+            </p>
+            <ReasonPicker
+              code={reasonCode}
+              text={reason}
+              onCodeChange={setReasonCode}
+              onTextChange={setReason}
+              label="Motivo do cancelamento"
+            />
+            <div className="modal-actions">
+              <button
+                type="button"
+                className="button button-ghost"
+                onClick={() => setCancelling(null)}
+              >
+                Voltar
+              </button>
+              <button
+                type="submit"
+                className="button button-danger"
+                disabled={busyId === cancelling.id ||
+                  !reasonIsValid(reasonCode, reason)}
+              >
+                {busyId === cancelling.id
+                  ? "Cancelando…" : "Cancelar pedido"}
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
     </div>
   );

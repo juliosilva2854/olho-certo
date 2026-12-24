@@ -22,7 +22,11 @@ import {
 import { Icon } from "../icons";
 import { copyText, formatPrice, formatPercent, safeImageUrl } from "../lib";
 import {
+  applyPublicMenuBenefits,
   callFromTable,
+  identifyPublicMenuCustomer,
+  previewPublicMenuBenefits,
+  removePublicMenuBenefits,
   createPublicPix,
   getPublicMenu,
   getPublicPix,
@@ -32,19 +36,23 @@ import {
   simulatePublicPixPay,
   submitPublicOrder,
 } from "../resources";
+import { itemDetailLines, productNeedsOptions } from "../item-options-core";
+import {
+  ConfigureProductModal, PublicCartLines, addConfiguredLine,
+  cartTotals, configuredQuantity, plainQuantity, setPlainQuantity,
+  type PublicCartLine,
+} from "../public-cart";
 import type {
+  BenefitPreview,
+  LoyaltyRules,
   MenuMode,
   OrderItemStatus,
   ParticipantMode,
   PaymentIntent,
   PublicMenu,
+  PublicProduct,
   PublicSession,
 } from "../types";
-
-interface CartLine {
-  quantity: number;
-  note: string;
-}
 
 const CALL_COOLDOWN_SECONDS = 20;
 const POLL_MS = 4000;
@@ -99,7 +107,8 @@ export function PublicMenuPage({ token }: { token: string }) {
   const [joining, setJoining] = useState(false);
   const [joinError, setJoinError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
-  const [cart, setCart] = useState<Record<string, CartLine>>({});
+  const [cart, setCart] = useState<PublicCartLine[]>([]);
+  const [configuring, setConfiguring] = useState<PublicProduct | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [sentSummary, setSentSummary] = useState<string | null>(null);
@@ -247,29 +256,17 @@ export function PublicMenuPage({ token }: { token: string }) {
     [menu],
   );
   const cartLines = useMemo(
-    () => Object.entries(cart)
-      .filter(([, line]) => line.quantity > 0)
-      .map(([productId, line]) => ({
-        product: productsById.get(productId), ...line,
-      }))
-      .filter((line) => line.product !== undefined),
+    () => cart
+      .filter((line) => line.quantity > 0 &&
+        productsById.has(line.productId))
+      .map((line) => ({ ...line, product: productsById.get(line.productId)! })),
     [cart, productsById],
   );
-  const cartTotal = cartLines.reduce(
-    (sum, line) => sum + (line.product?.priceCents ?? 0) * line.quantity, 0);
-  const cartCount = cartLines.reduce((sum, line) => sum + line.quantity, 0);
+  const { totalCents: cartTotal, count: cartCount } =
+    cartTotals(cartLines);
 
-  function setQuantity(productId: string, quantity: number) {
-    setCart((current) => ({
-      ...current,
-      [productId]: { note: current[productId]?.note ?? "", quantity },
-    }));
-  }
-  function setNote(productId: string, note: string) {
-    setCart((current) => ({
-      ...current,
-      [productId]: { quantity: current[productId]?.quantity ?? 0, note },
-    }));
+  function setQuantity(product: PublicProduct, quantity: number) {
+    setCart((current) => setPlainQuantity(current, product, quantity));
   }
 
   async function handleJoin() {
@@ -303,7 +300,7 @@ export function PublicMenuPage({ token }: { token: string }) {
     setSession(null);
     setPixIntent(null);
     setBillMessage(null);
-    setCart({});
+    setCart([]);
   }
 
   async function handleSend() {
@@ -314,9 +311,10 @@ export function PublicMenuPage({ token }: { token: string }) {
       const { session: next } = await submitPublicOrder(
         token,
         cartLines.map((line) => ({
-          productId: line.product!.id,
+          productId: line.product.id,
           quantity: line.quantity,
           note: line.note.trim() || undefined,
+          selection: line.selection,
         })),
         participantToken,
       );
@@ -324,7 +322,7 @@ export function PublicMenuPage({ token }: { token: string }) {
       setSentSummary(
         `${cartCount} ${cartCount === 1 ? "item enviado" : "itens enviados"} · ${formatPrice(cartTotal)}`,
       );
-      setCart({});
+      setCart([]);
       sessionRef.current?.scrollIntoView({ behavior: "smooth" });
     } catch (err) {
       setSendError(errorMessage(err));
@@ -668,6 +666,12 @@ export function PublicMenuPage({ token }: { token: string }) {
                         {item.note && <>“{item.note}” · </>}
                         {formatPrice(item.unitPriceCents * item.quantity)}
                       </span>
+                      {itemDetailLines(item).length > 0 && (
+                        <span className="item-meta">
+                          {itemDetailLines(item).join(" · ")}
+                        </span>
+                      )}
+
                     </div>
                     <span
                       className={`badge public-item-status public-item-status-${item.status}`}
@@ -681,6 +685,19 @@ export function PublicMenuPage({ token }: { token: string }) {
 
             <dl className="public-totals">
               <div><dt>Subtotal</dt><dd>{formatPrice(order.subtotalCents)}</dd></div>
+              {(order.discountCents ?? 0) > 0 && (
+                <div>
+                  <dt>
+                    Desconto
+                    {order.loyalty?.couponCode
+                      ? ` (cupom ${order.loyalty.couponCode})` : ""}
+                    {(order.loyalty?.loyaltyPointsRedeemed ?? 0) > 0
+                      ? ` (${order.loyalty?.loyaltyPointsRedeemed} pontos)`
+                      : ""}
+                  </dt>
+                  <dd>− {formatPrice(order.discountCents ?? 0)}</dd>
+                </div>
+              )}
               {order.serviceFeeCents > 0 && (
                 <div>
                   <dt>
@@ -711,6 +728,16 @@ export function PublicMenuPage({ token }: { token: string }) {
                 </div>
               )}
             </dl>
+
+            {menu?.settings?.loyalty && participantToken && (
+              <PublicLoyaltyCard
+                token={token}
+                participantToken={participantToken}
+                session={session}
+                rules={menu.settings.loyalty}
+                onSession={setSession}
+              />
+            )}
 
             {orderClosed ? (
               <div className="public-closed-box">
@@ -904,12 +931,14 @@ export function PublicMenuPage({ token }: { token: string }) {
                     <ProductCard
                       key={product.id}
                       product={product}
-                      quantity={cart[product.id]?.quantity ?? 0}
+                      quantity={plainQuantity(cart, product.id)}
+                      configuredCount={configuredQuantity(cart, product.id)}
                       disabled={!session || orderClosed || orderCancelled}
                       disabledHint={orderClosed || orderCancelled
                         ? "Comanda encerrada"
                         : "Entre na mesa para pedir"}
-                      onQuantity={(q) => setQuantity(product.id, q)}
+                      onQuantity={(q) => setQuantity(product, q)}
+                      onConfigure={() => setConfiguring(product)}
                     />
                   ))}
                 </ul>
@@ -923,12 +952,14 @@ export function PublicMenuPage({ token }: { token: string }) {
                     <ProductCard
                       key={product.id}
                       product={product}
-                      quantity={cart[product.id]?.quantity ?? 0}
+                      quantity={plainQuantity(cart, product.id)}
+                      configuredCount={configuredQuantity(cart, product.id)}
                       disabled={!session || orderClosed || orderCancelled}
                       disabledHint={orderClosed || orderCancelled
                         ? "Comanda encerrada"
                         : "Entre na mesa para pedir"}
-                      onQuantity={(q) => setQuantity(product.id, q)}
+                      onQuantity={(q) => setQuantity(product, q)}
+                      onConfigure={() => setConfiguring(product)}
                     />
                   ))}
                 </ul>
@@ -941,25 +972,11 @@ export function PublicMenuPage({ token }: { token: string }) {
           <section className="card public-cart" ref={cartRef}
             aria-label="Revisar pedido">
             <h2>Revisar antes de enviar</h2>
-            <ul className="public-cart-lines">
-              {cartLines.map((line) => (
-                <li key={line.product!.id}>
-                  <div className="public-cart-line-head">
-                    <span>{line.quantity}× {line.product!.name}</span>
-                    <strong>
-                      {formatPrice(line.product!.priceCents * line.quantity)}
-                    </strong>
-                  </div>
-                  <input
-                    value={line.note}
-                    onChange={(e) => setNote(line.product!.id, e.target.value)}
-                    placeholder="Observação (ex.: sem cebola, ponto da carne)"
-                    aria-label={`Observação para ${line.product!.name}`}
-                    maxLength={500}
-                  />
-                </li>
-              ))}
-            </ul>
+            <PublicCartLines
+              lines={cart}
+              productsById={productsById}
+              onChange={setCart}
+            />
             <div className="public-cart-total">
               <span>Total deste pedido</span>
               <strong>{formatPrice(cartTotal)}</strong>
@@ -989,6 +1006,17 @@ export function PublicMenuPage({ token }: { token: string }) {
           </section>
         )}
       </div>
+
+      {configuring && (
+        <ConfigureProductModal
+          product={configuring}
+          flavors={menu.products}
+          tenantPizzaMode={menu.settings?.pizzaPricingMode}
+          onClose={() => setConfiguring(null)}
+          onAdd={(result, quantity, note) => setCart((current) =>
+            addConfiguredLine(current, configuring, result, quantity, note))}
+        />
+      )}
 
       {cartLines.length > 0 && session && !orderClosed && (
         <footer className="public-footer">
@@ -1022,21 +1050,26 @@ export function PublicMenuPage({ token }: { token: string }) {
 function ProductCard({
   product,
   quantity,
+  configuredCount = 0,
   disabled,
   disabledHint = "Entre na mesa para pedir",
   onQuantity,
+  onConfigure,
 }: {
   product: PublicMenu["products"][number];
   quantity: number;
+  configuredCount?: number;
   disabled: boolean;
   disabledHint?: string;
   onQuantity: (quantity: number) => void;
+  onConfigure?: () => void;
 }) {
+  const needsOptions = productNeedsOptions(product);
   const [imageFailed, setImageFailed] = useState(false);
   const imageSrc = safeImageUrl(product.imageUrl);
   const showImage = Boolean(imageSrc) && !imageFailed;
   return (
-    <li className={quantity > 0
+    <li className={quantity > 0 || configuredCount > 0
       ? "public-product public-product-selected" : "public-product"}>
       {showImage ? (
         <img
@@ -1062,12 +1095,29 @@ function ProductCard({
         {product.description && (
           <span className="item-meta">{product.description}</span>
         )}
-        <span className="price">{formatPrice(product.priceCents)}</span>
+        <span className="price">
+          {formatPrice(product.priceCents)}
+          {needsOptions && (
+            <span className="item-meta">
+              {product.kind === "combo" ? " · combo" :
+                product.kind === "pizza" ? " · inteira ou meio a meio" :
+                " · com adicionais"}
+            </span>
+          )}
+        </span>
       </div>
       {disabled ? (
         <span className="item-meta public-product-hint">
           {disabledHint}
         </span>
+      ) : needsOptions ? (
+        <button
+          type="button" className="button button-secondary"
+          onClick={onConfigure}
+        >
+          Escolher opções
+          {configuredCount > 0 ? ` (${configuredCount} no pedido)` : ""}
+        </button>
       ) : (
         <QtyStepper
           value={quantity}
@@ -1077,5 +1127,287 @@ function ProductCard({
         />
       )}
     </li>
+  );
+}
+
+// Fidelidade no QR (0018): identificar pelo telefone ganha pontos
+// no fechamento; cupom valida no servidor; resgatar pontos exige o
+// código de acesso (ninguém gasta ponto alheio digitando telefone).
+function PublicLoyaltyCard({
+  token, participantToken, session, rules, onSession,
+}: {
+  token: string;
+  participantToken: string;
+  session: PublicSession;
+  rules: LoyaltyRules;
+  onSession: (session: PublicSession) => void;
+}) {
+  const [phone, setPhone] = useState("");
+  const [birthday, setBirthday] = useState("");
+  const [code, setCode] = useState("");
+  const [couponCode, setCouponCode] = useState("");
+  const [redeemPoints, setRedeemPoints] = useState("");
+  const [quote, setQuote] = useState<BenefitPreview | null>(null);
+  const [balance, setBalance] = useState<number | null>(null);
+  const [message, setMessage] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState<string | null>(null);
+
+  const order = session.order;
+  const loyalty = order.loyalty;
+  const applied = Boolean(loyalty?.couponCode) ||
+    (loyalty?.loyaltyPointsRedeemed ?? 0) > 0;
+  const closed = order.status !== "open";
+
+  const input = () => ({
+    phone: phone.trim() || null,
+    birthday: birthday || null,
+    couponCode: couponCode.trim().toUpperCase() || null,
+    redeemPoints: Number.parseInt(redeemPoints, 10) || 0,
+    loyaltyCode: code.trim() || null,
+  });
+
+  async function run(
+    key: string, action: () => Promise<void>,
+  ) {
+    setBusy(key);
+    setError(null);
+    try {
+      await action();
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  if (closed) {
+    if (!loyalty || (!loyalty.identifiedPhoneMasked &&
+        !loyalty.loyaltyPointsEarned && !applied)) return null;
+    return (
+      <div className="alert alert-info" role="status">
+        <Icon name="sparkle" size={18} />{" "}
+        {loyalty.loyaltyPointsEarned > 0
+          ? `Você ganhou ${loyalty.loyaltyPointsEarned} pontos ` +
+            `nesta comanda${loyalty.identifiedPhoneMasked
+              ? ` (telefone ${loyalty.identifiedPhoneMasked})`
+              : ""}.`
+          : "Fidelidade registrada nesta comanda."}
+      </div>
+    );
+  }
+
+  return (
+    <section className="public-loyalty" aria-label="Fidelidade e cupons">
+      <h3>
+        <Icon name="sparkle" size={19} /> Fidelidade e cupons
+      </h3>
+      <p className="muted">
+        {rules.enabled
+          ? `Ganhe ${rules.pointsPerReal} ponto(s) por R$ 1 ` +
+            `identificando seu telefone. Cada ponto vale ` +
+            `${formatPrice(rules.pointValueCents)} no resgate ` +
+            `(mínimo ${rules.minRedeemPoints}).`
+          : "Programa de pontos pausado; cupons continuam valendo."}
+        {session.mode === "collective"
+          ? " Na comanda coletiva, os pontos vão para o telefone " +
+            "identificado aqui."
+          : ""}
+      </p>
+      {loyalty?.identifiedPhoneMasked && (
+        <p role="status">
+          Telefone identificado:{" "}
+          <strong>{loyalty.identifiedPhoneMasked}</strong>
+          {balance !== null ? ` · saldo ${balance} pontos` : ""}
+        </p>
+      )}
+      {applied ? (
+        <div className="alert alert-info" role="status">
+          {loyalty?.couponCode && (
+            <>Cupom <strong>{loyalty.couponCode}</strong> −{" "}
+            {formatPrice(loyalty.couponDiscountCents)}. </>
+          )}
+          {(loyalty?.loyaltyPointsRedeemed ?? 0) > 0 && (
+            <>{loyalty?.loyaltyPointsRedeemed} pontos −{" "}
+            {formatPrice(loyalty?.loyaltyDiscountCents ?? 0)}. </>
+          )}
+          Desconto aplicado nesta comanda.
+          <div>
+            <button
+              type="button"
+              className="button button-small button-ghost"
+              disabled={busy !== null}
+              onClick={() => void run("remove", async () => {
+                const result = await removePublicMenuBenefits(
+                  token, participantToken);
+                onSession(result.session);
+                setQuote(null);
+                setMessage(
+                  "Benefício removido: cupom liberado e pontos " +
+                  "devolvidos.");
+              })}
+            >
+              {busy === "remove" ? "Removendo…"
+                : "Remover benefício"}
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="form-row">
+            <label className="field">
+              <span>Seu telefone (WhatsApp)</span>
+              <input
+                value={phone}
+                onChange={(e) => {
+                  setPhone(e.target.value);
+                  setQuote(null);
+                }}
+                inputMode="tel" autoComplete="tel"
+                placeholder="Ex.: 11 99999-9999"
+              />
+            </label>
+            <label className="field">
+              <span>Aniversário (opcional)</span>
+              <input
+                type="date" value={birthday}
+                onChange={(e) => {
+                  setBirthday(e.target.value);
+                  setQuote(null);
+                }}
+              />
+            </label>
+          </div>
+          <div className="form-row form-row-3">
+            <label className="field">
+              <span>Cupom</span>
+              <input
+                value={couponCode}
+                onChange={(e) => {
+                  setCouponCode(e.target.value.toUpperCase());
+                  setQuote(null);
+                }}
+                placeholder="Ex.: BEMVINDO15"
+              />
+            </label>
+            <label className="field">
+              <span>Resgatar pontos</span>
+              <input
+                type="number" min={0} value={redeemPoints}
+                onChange={(e) => {
+                  setRedeemPoints(e.target.value);
+                  setQuote(null);
+                }}
+                placeholder="0"
+              />
+            </label>
+            <label className="field">
+              <span>Código de acesso</span>
+              <input
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                autoComplete="off" placeholder="p/ resgatar/ver saldo"
+              />
+            </label>
+          </div>
+          {error && (
+            <div className="alert alert-error" role="alert">
+              {error}
+            </div>
+          )}
+          {message && (
+            <p className="public-call-message" role="status">
+              {message}
+            </p>
+          )}
+          {quote && (
+            <dl className="public-totals" aria-live="polite">
+              {quote.quote.coupon && (
+                <div>
+                  <dt>Cupom {quote.quote.coupon.code}</dt>
+                  <dd>
+                    − {formatPrice(quote.quote.coupon.discountCents)}
+                  </dd>
+                </div>
+              )}
+              {quote.quote.redeemPoints > 0 && (
+                <div>
+                  <dt>{quote.quote.redeemPoints} pontos</dt>
+                  <dd>
+                    − {formatPrice(quote.quote.loyaltyDiscountCents)}
+                  </dd>
+                </div>
+              )}
+              <div className="public-totals-grand">
+                <dt>Desconto total</dt>
+                <dd>
+                  − {formatPrice(quote.quote.totalDiscountCents)}
+                </dd>
+              </div>
+            </dl>
+          )}
+          <div className="public-session-actions">
+            <button
+              type="button" className="button button-secondary"
+              disabled={busy !== null || !phone.trim()}
+              onClick={() => void run("identify", async () => {
+                const result = await identifyPublicMenuCustomer(
+                  token, participantToken, {
+                    phone: phone.trim(),
+                    birthday: birthday || null,
+                    loyaltyCode: code.trim() || null,
+                  });
+                onSession(result.session);
+                setBalance(result.pointsBalance);
+                setMessage(result.pointsBalance !== null
+                  ? `Telefone identificado. Saldo: ` +
+                    `${result.pointsBalance} pontos.`
+                  : "Telefone identificado: os pontos desta " +
+                    "comanda vão para você ao fechar.");
+              })}
+            >
+              {busy === "identify" ? "Identificando…"
+                : "Identificar telefone"}
+            </button>
+            <button
+              type="button" className="button button-secondary"
+              disabled={busy !== null ||
+                (!couponCode.trim() &&
+                  !(Number.parseInt(redeemPoints, 10) > 0))}
+              onClick={() => void run("preview", async () => {
+                setQuote(await previewPublicMenuBenefits(
+                  token, participantToken, input()));
+              })}
+            >
+              {busy === "preview" ? "Conferindo…"
+                : "Conferir desconto"}
+            </button>
+            <button
+              type="button" className="button button-primary"
+              disabled={busy !== null ||
+                (!couponCode.trim() &&
+                  !(Number.parseInt(redeemPoints, 10) > 0))}
+              onClick={() => void run("apply", async () => {
+                const result = await applyPublicMenuBenefits(
+                  token, participantToken, input());
+                onSession(result.session);
+                setQuote(null);
+                setCouponCode("");
+                setRedeemPoints("");
+                setMessage("Desconto aplicado na comanda.");
+              })}
+            >
+              {busy === "apply" ? "Aplicando…"
+                : "Aplicar desconto"}
+            </button>
+          </div>
+          <p className="muted small-note">
+            Resgatar pontos pede o código de acesso que a casa te
+            entregou — assim ninguém gasta seus pontos digitando seu
+            telefone.
+          </p>
+        </>
+      )}
+    </section>
   );
 }

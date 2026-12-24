@@ -16,11 +16,20 @@ import {
   Loading,
   Modal,
   QtyStepper,
+  ReasonPicker,
   SuccessCheck,
   useNow,
   useToast,
 } from "../components";
 import { Icon } from "../icons";
+import {
+  ItemOptionsPicker, type SelectionResult,
+} from "../item-options";
+import {
+  itemDetailLines, productNeedsOptions,
+} from "../item-options-core";
+import { useOffline } from "../offline/offline-context";
+import { isOffline } from "../offline/sync";
 import { useAppearance } from "../theme";
 import {
   centsToInput,
@@ -33,6 +42,10 @@ import {
   parsePriceToCents, formatPercent } from "../lib";
 import {
   addOrderItem,
+  applyOrderBenefits,
+  identifyOrderCustomer,
+  previewBenefits,
+  removeOrderBenefits,
   cancelFiscalDocument,
   cancelOrder,
   cancelOrderItem,
@@ -60,6 +73,9 @@ import {
 } from "../resources";
 import {
   FISCAL_DOCUMENT_STATUS_LABELS,
+  reasonIsValid,
+  reasonPayload,
+  type AdjustmentReasonCode,
   FISCAL_DOCUMENT_TYPE_LABELS,
   ORDER_ITEM_STATUS_LABELS,
   ORDER_ITEM_STATUS_ORDER,
@@ -69,6 +85,7 @@ import {
   PRINT_JOB_STATUS_LABELS,
   STATION_LABELS,
   STATUS_LABELS,
+  canApplyBenefits,
   canCloseOrder,
   canWrite,
   orderTitle,
@@ -79,6 +96,7 @@ import {
   type Integration,
   type OrderDetail,
   type PaymentIntent,
+  type BenefitPreview,
   type PaymentMethod,
   type PrintJob,
   type PrintJobKind,
@@ -123,6 +141,8 @@ export function OrderModal({
   onChanged: () => void;
 }) {
   const toast = useToast();
+  const offlineState = useOffline();
+  const offline = isOffline(offlineState);
   const { settings } = useAppearance();
   const now = useNow(5000);
   const [detail, setDetail] = useState<OrderDetail | null>(null);
@@ -137,15 +157,25 @@ export function OrderModal({
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
   const [quantity, setQuantity] = useState(1);
   const [note, setNote] = useState("");
+  // Escolhas de adicionais/combo/pizza do produto selecionado.
+  const [selection, setSelection] = useState<SelectionResult | null>(null);
   const [cancellingItemId, setCancellingItemId] = useState<string | null>(null);
+  const [itemReasonCode, setItemReasonCode] =
+    useState<AdjustmentReasonCode | "">("");
+  const [itemReasonText, setItemReasonText] = useState("");
 
   const [transferTableId, setTransferTableId] = useState("");
   const [cancelOpen, setCancelOpen] = useState(false);
   const [cancelReason, setCancelReason] = useState("");
+  const [cancelReasonCode, setCancelReasonCode] =
+    useState<AdjustmentReasonCode | "">("");
 
   const [closeOpen, setCloseOpen] = useState(false);
   const [discountMode, setDiscountMode] = useState<"percent" | "cents">("percent");
   const [discountValue, setDiscountValue] = useState("");
+  const [discountReasonCode, setDiscountReasonCode] =
+    useState<AdjustmentReasonCode | "">("");
+  const [discountReasonText, setDiscountReasonText] = useState("");
   // Taxa padrão vem das configurações do estabelecimento (showServiceFee
   // desligado começa sem taxa; o operador pode ajustar na hora).
   const [serviceFeeValue, setServiceFeeValue] = useState(() =>
@@ -165,6 +195,19 @@ export function OrderModal({
     );
   }, [settings, closeOpen]);
   const [paymentLines, setPaymentLines] = useState<PaymentLine[]>([]);
+  // Fidelidade e cupons (0018): identificar por telefone, conferir
+  // cupom/pontos no servidor e aplicar na comanda ou no fechamento.
+  const [custPhone, setCustPhone] = useState("");
+  const [custName, setCustName] = useState("");
+  const [custBirthday, setCustBirthday] = useState("");
+  const [couponCode, setCouponCode] = useState("");
+  const [redeemPoints, setRedeemPoints] = useState("");
+  const [benefitQuote, setBenefitQuote] =
+    useState<BenefitPreview | null>(null);
+  const [benefitError, setBenefitError] = useState<string | null>(
+    null);
+  const [newAccessCode, setNewAccessCode] =
+    useState<string | null>(null);
   const [closeError, setCloseError] = useState<string | null>(null);
   const [confirmingClose, setConfirmingClose] = useState(false);
   const nextLineId = useRef(1);
@@ -279,7 +322,15 @@ export function OrderModal({
         discountCents = parsePriceToCents(discountValue) ?? 0;
       }
     }
-    discountCents = Math.min(discountCents, subtotal);
+    const manualDiscountCents = discountCents;
+    const appliedBenefitCents =
+      (detail.couponDiscountCents ?? 0) +
+      (detail.loyaltyDiscountCents ?? 0);
+    const benefitDiscountCents = appliedBenefitCents > 0
+      ? appliedBenefitCents
+      : benefitQuote?.quote.totalDiscountCents ?? 0;
+    discountCents = Math.min(
+      manualDiscountCents + benefitDiscountCents, subtotal);
     const serviceFeePercent = parsePercent(serviceFeeValue) ?? 0;
     const serviceFeeCents = Math.round(
       ((subtotal - discountCents) * serviceFeePercent) / 100,
@@ -296,6 +347,8 @@ export function OrderModal({
     return {
       subtotal,
       discountCents,
+      manualDiscountCents,
+      benefitDiscountCents,
       discountPercent,
       serviceFeePercent,
       serviceFeeCents,
@@ -307,7 +360,7 @@ export function OrderModal({
       remainingCents,
       changeCents,
     };
-  }, [detail, discountMode, discountValue, serviceFeeValue, splitValue, paymentLines]);
+  }, [detail, discountMode, discountValue, serviceFeeValue, splitValue, paymentLines, benefitQuote]);
 
   // ---- Fase 4: derivados e sincronização do pagamento eletrônico ----
   const pixIntegration = integrations?.find((i) => i.type === "pix");
@@ -461,14 +514,25 @@ export function OrderModal({
 
   function handleAddItem() {
     if (!selectedProduct) return;
+    if (productNeedsOptions(selectedProduct) && selection?.error) {
+      toast("error", selection.error);
+      return;
+    }
     const product = selectedProduct;
     void run("add-item", async () => {
-      await addOrderItem(tenantId, orderId, {
+      const item = await addOrderItem(tenantId, orderId, {
         productId: product.id,
         quantity,
         note: note.trim() || undefined,
+        selection: selection?.selection,
+        estimatedUnitPriceCents: selection?.unitPriceCents,
+        selectionSummary: selection?.summary || undefined,
       });
-      toast("success", `${quantity}× ${product.name} lançado.`);
+      toast("success", item.id.startsWith("local-item:")
+        ? `${quantity}× ${product.name} lançado offline — ` +
+          "sincroniza quando a conexão voltar. Avise a praça " +
+          "verbalmente: o KDS só recebe na sincronização."
+        : `${quantity}× ${product.name} lançado.`);
       setQuantity(1);
       setNote("");
       await loadDetail();
@@ -477,9 +541,16 @@ export function OrderModal({
   }
 
   function handleCancelItem(itemId: string) {
+    if (!reasonIsValid(itemReasonCode, itemReasonText)) {
+      toast("error", "Escolha o motivo do cancelamento do item.");
+      return;
+    }
     void run(`cancel-item-${itemId}`, async () => {
-      await cancelOrderItem(tenantId, orderId, itemId);
+      await cancelOrderItem(tenantId, orderId, itemId,
+        reasonPayload(itemReasonCode, itemReasonText));
       setCancellingItemId(null);
+      setItemReasonCode("");
+      setItemReasonText("");
       toast("success", "Item cancelado.");
       await loadDetail();
       onChanged();
@@ -501,19 +572,41 @@ export function OrderModal({
     void run("request-bill", async () => {
       const updated = await requestBill(tenantId, orderId);
       setDetail(updated);
-      toast("success", "Conta pedida. A mesa fica marcada em azul no PDV.");
+      toast("success",
+        (updated as { pendingSync?: boolean }).pendingSync
+          ? "Conta pedida offline — sincroniza quando a conexão voltar."
+          : "Conta pedida. A mesa fica marcada em azul no PDV.");
       onChanged();
     });
   }
 
   function handleCancelOrder() {
+    if (!reasonIsValid(cancelReasonCode, cancelReason)) {
+      toast("error", "Escolha o motivo do cancelamento da comanda.");
+      return;
+    }
     void run("cancel-order", async () => {
-      await cancelOrder(tenantId, orderId, cancelReason.trim() || undefined);
+      await cancelOrder(tenantId, orderId,
+        reasonPayload(cancelReasonCode, cancelReason));
       toast("success", "Comanda cancelada.");
       onChanged();
       onClose();
     });
   }
+
+  // Desconto manual acima do limite configurado exige motivo (0019);
+  // o servidor impõe de novo, aqui só orienta antes de enviar.
+  const discountThresholdPercent =
+    settings?.discountReasonThresholdPercent ?? 10;
+  const discountThresholdCents =
+    settings?.discountReasonThresholdCents ?? null;
+  const discountNeedsReason = Boolean(preview &&
+    preview.manualDiscountCents > 0 &&
+    ((preview.subtotal > 0 &&
+        preview.manualDiscountCents / preview.subtotal * 100 >
+          discountThresholdPercent) ||
+      (discountThresholdCents !== null &&
+        preview.manualDiscountCents > discountThresholdCents)));
 
   // Teto do eletrônico: total final da prévia (desconto/taxa) menos o já
   // pago — passar disso é o "excesso eletrônico" que o fechamento recusa.
@@ -538,7 +631,7 @@ export function OrderModal({
       const remaining = Math.max(0, preview.totalCents - detail!.paidCents);
       if (remaining > 0) {
         setPaymentLines([
-          { id: nextLineId.current++, method: "pix", amount: centsToInput(remaining) },
+          { id: nextLineId.current++, method: offline ? "cash" : "pix", amount: centsToInput(remaining) },
         ]);
       }
     }
@@ -667,6 +760,95 @@ export function OrderModal({
     );
   }
 
+  const appliedBenefitCents =
+    (detail.couponDiscountCents ?? 0) +
+    (detail.loyaltyDiscountCents ?? 0);
+  const hasAppliedBenefit = appliedBenefitCents > 0 ||
+    Boolean(detail.couponCode);
+  const benefitInput = () => ({
+    phone: custPhone.trim() || detail.customerPhone || null,
+    name: custName.trim() || null,
+    birthday: custBirthday || null,
+    couponCode: couponCode.trim().toUpperCase() || null,
+    redeemPoints: Number.parseInt(redeemPoints, 10) || 0,
+  });
+  function clearBenefitQuote() {
+    setBenefitQuote(null);
+    setBenefitError(null);
+  }
+  function handlePreviewBenefits() {
+    setBenefitError(null);
+    void run("benefit-preview", async () => {
+      try {
+        const quote = await previewBenefits(tenantId, {
+          orderId, ...benefitInput(),
+        });
+        setBenefitQuote(quote);
+      } catch (err) {
+        setBenefitQuote(null);
+        setBenefitError(errorMessage(err));
+      }
+    });
+  }
+  function handleApplyBenefits() {
+    setBenefitError(null);
+    void run("benefit-apply", async () => {
+      try {
+        const updated = await applyOrderBenefits(
+          tenantId, orderId, benefitInput());
+        setDetail(updated);
+        setBenefitQuote(null);
+        setCouponCode("");
+        setRedeemPoints("");
+        toast("success",
+          "Benefício aplicado na comanda: desconto de " +
+          `${formatPrice((updated.couponDiscountCents ?? 0) +
+            (updated.loyaltyDiscountCents ?? 0))}.`);
+        onChanged();
+      } catch (err) {
+        setBenefitError(errorMessage(err));
+      }
+    });
+  }
+  function handleRemoveBenefits() {
+    void run("benefit-remove", async () => {
+      const updated = await removeOrderBenefits(tenantId, orderId);
+      setDetail(updated);
+      clearBenefitQuote();
+      toast("success",
+        "Benefício removido: cupom liberado e pontos devolvidos.");
+      onChanged();
+    });
+  }
+  function handleIdentifyCustomer() {
+    if (!custPhone.trim()) {
+      setBenefitError("Informe o telefone do cliente.");
+      return;
+    }
+    setBenefitError(null);
+    void run("identify", async () => {
+      try {
+        const result = await identifyOrderCustomer(
+          tenantId, orderId, {
+            phone: custPhone.trim(),
+            name: custName.trim() || null,
+            birthday: custBirthday || null,
+          });
+        setDetail(result.order);
+        if (result.accessCode)
+          setNewAccessCode(result.accessCode);
+        toast("success", result.created
+          ? "Cliente cadastrado na fidelidade e identificado " +
+            "nesta comanda."
+          : "Cliente identificado: os pontos desta comanda vão " +
+            "para o telefone informado.");
+        onChanged();
+      } catch (err) {
+        setBenefitError(errorMessage(err));
+      }
+    });
+  }
+
   function handleClose() {
     if (!preview) return;
     if (discountValue.trim()) {
@@ -690,6 +872,29 @@ export function OrderModal({
         `Ainda faltam ${formatPrice(preview.remainingCents)} para fechar a conta.`,
       );
     }
+    if (discountNeedsReason &&
+        !reasonIsValid(discountReasonCode, discountReasonText)) {
+      return setCloseError(
+        "Desconto acima do limite configurado " +
+        `(${formatPercent(discountThresholdPercent)} do subtotal` +
+        (discountThresholdCents !== null
+          ? ` ou ${formatPrice(discountThresholdCents)}` : "") +
+        ") exige motivo: escolha um da lista ou explique.");
+    }
+    if (preview.manualDiscountCents +
+        preview.benefitDiscountCents > preview.subtotal) {
+      return setCloseError(
+        "Descontos somados passam do subtotal; reduza o desconto " +
+        "manual ou os pontos.");
+    }
+    if (!hasAppliedBenefit &&
+        (couponCode.trim() ||
+          (Number.parseInt(redeemPoints, 10) || 0) > 0) &&
+        !benefitQuote) {
+      return setCloseError(
+        "Confira o cupom/pontos no servidor antes de fechar " +
+        "(botão “Conferir cupom/pontos” na seção Fidelidade).");
+    }
     if (detail!.paidCents > preview.totalCents) {
       return setCloseError(
         "Excesso eletrônico: o já pago passa do total final. Ajuste desconto/taxa ou estorne parte do pagamento.",
@@ -703,22 +908,62 @@ export function OrderModal({
             ? preview.discountPercent
             : undefined,
         discountCents:
-          discountMode === "cents" && preview.discountCents > 0
-            ? preview.discountCents
+          discountMode === "cents" &&
+            preview.manualDiscountCents > 0
+            ? preview.manualDiscountCents
             : undefined,
+        ...(preview.manualDiscountCents > 0 &&
+            reasonIsValid(discountReasonCode, discountReasonText)
+          ? {
+              ...(discountReasonCode
+                ? { discountReasonCode } : {}),
+              ...(discountReasonText.trim()
+                ? { discountReasonText: discountReasonText.trim() }
+                : {}),
+            }
+          : {}),
         serviceFeePercent: preview.serviceFeePercent,
         splitCount: preview.splitCount,
         payments,
+        ...(custPhone.trim()
+          ? { customerPhone: custPhone.trim() } : {}),
+        ...(custName.trim()
+          ? { customerName: custName.trim() } : {}),
+        ...(custBirthday
+          ? { customerBirthday: custBirthday } : {}),
+        ...(!hasAppliedBenefit && couponCode.trim()
+          ? { couponCode: couponCode.trim().toUpperCase() } : {}),
+        ...(!hasAppliedBenefit &&
+            (Number.parseInt(redeemPoints, 10) || 0) > 0
+          ? { redeemPoints: Number.parseInt(redeemPoints, 10) }
+          : {}),
       });
       setClosedResult(closed);
       setDetail(closed);
-      toast("success", `Comanda de ${title} fechada: ${formatPrice(closed.totalCents)}.`);
+      toast("success",
+        (closed as { pendingSync?: boolean }).pendingSync
+          ? `Comanda de ${title} fechada offline: ` +
+            `${formatPrice(closed.totalCents)} em dinheiro/manual. ` +
+            "Sincroniza quando a conexão voltar."
+          : `Comanda de ${title} fechada: ${formatPrice(closed.totalCents)}.`);
       onChanged();
     });
   }
 
   return (
     <Modal title={`Comanda · ${title}`} onClose={onClose} xl>
+      {(offline ||
+        (detail as { pendingSync?: boolean }).pendingSync) && (
+        <p className="alert alert-warning" role="status">
+          {offline
+            ? "Sem conexão: lançar item, pedir conta e fechar em " +
+              "dinheiro/manual entram na fila deste aparelho. Pix, " +
+              "cartão, fiscal, impressão e transferência precisam de " +
+              "conexão."
+            : "Há operações desta comanda aguardando sincronização " +
+              "neste aparelho."}
+        </p>
+      )}
       <div className="order-meta">
         <span>
           Aberta às {formatTime(detail.openedAt)} · há{" "}
@@ -744,6 +989,18 @@ export function OrderModal({
             {closedResult.discountCents > 0 && (
               <div><dt>Desconto</dt><dd>− {formatPrice(closedResult.discountCents)}</dd></div>
             )}
+            {closedResult.couponCode && (
+              <div><dt>Cupom {closedResult.couponCode}</dt><dd>− {formatPrice(closedResult.couponDiscountCents ?? 0)}</dd></div>
+            )}
+            {(closedResult.loyaltyPointsRedeemed ?? 0) > 0 && (
+              <div><dt>{closedResult.loyaltyPointsRedeemed} pontos resgatados</dt><dd>− {formatPrice(closedResult.loyaltyDiscountCents ?? 0)}</dd></div>
+            )}
+            {(closedResult.loyalty?.pointsEarned ?? 0) > 0 && (
+              <div><dt>Pontos ganhos</dt><dd>+ {closedResult.loyalty?.pointsEarned}{closedResult.loyalty?.pointsBalance !== null && closedResult.loyalty?.pointsBalance !== undefined ? ` (saldo ${closedResult.loyalty.pointsBalance})` : ""}</dd></div>
+            )}
+            {closedResult.loyalty?.accessCode && (
+              <div><dt>Código de acesso do cliente</dt><dd><strong>{closedResult.loyalty.accessCode}</strong></dd></div>
+            )}
             {closedResult.serviceFeeCents > 0 && (
               <div>
                 <dt>Taxa de serviço{closedResult.serviceFeePercent ? ` (${formatPercent(closedResult.serviceFeePercent)})` : ""}</dt>
@@ -762,6 +1019,12 @@ export function OrderModal({
               </div>
             )}
           </dl>
+          {(closedResult as { pendingSync?: boolean }).pendingSync && (
+            <p className="alert alert-warning" role="status">
+              Fechamento aguardando sincronização: nota fiscal e
+              impressão só depois que ele chegar ao servidor.
+            </p>
+          )}
           <ClosedOrderExtras
             tenantId={tenantId}
             orderId={orderId}
@@ -818,6 +1081,13 @@ export function OrderModal({
                                 </span>
                               )}
                             </span>
+                            {itemDetailLines(item).length > 0 && (
+                              <ul className="item-detail-lines">
+                                {itemDetailLines(item).map((line) => (
+                                  <li key={line}>{line}</li>
+                                ))}
+                              </ul>
+                            )}
                             {item.note && <span className="order-item-note">“{item.note}”</span>}
                           </div>
                           <span className="price">
@@ -825,22 +1095,33 @@ export function OrderModal({
                           </span>
                           {isOpen && canOperate && item.status === "pending" &&
                             (cancellingItemId === item.id ? (
-                              <span className="item-actions">
-                                <button
-                                  type="button"
-                                  className="button button-small button-danger"
-                                  disabled={busy !== null}
-                                  onClick={() => handleCancelItem(item.id)}
-                                >
-                                  {busy === `cancel-item-${item.id}` ? "Cancelando…" : "Confirmar"}
-                                </button>
-                                <button
-                                  type="button"
-                                  className="button button-small button-ghost"
-                                  onClick={() => setCancellingItemId(null)}
-                                >
-                                  Voltar
-                                </button>
+                              <span className="item-cancel-reason">
+                                <ReasonPicker
+                                  code={itemReasonCode}
+                                  text={itemReasonText}
+                                  onCodeChange={setItemReasonCode}
+                                  onTextChange={setItemReasonText}
+                                  label="Motivo do cancelamento"
+                                />
+                                <span className="item-actions">
+                                  <button
+                                    type="button"
+                                    className="button button-small button-danger"
+                                    disabled={busy !== null ||
+                                      !reasonIsValid(itemReasonCode,
+                                        itemReasonText)}
+                                    onClick={() => handleCancelItem(item.id)}
+                                  >
+                                    {busy === `cancel-item-${item.id}` ? "Cancelando…" : "Confirmar"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="button button-small button-ghost"
+                                    onClick={() => setCancellingItemId(null)}
+                                  >
+                                    Voltar
+                                  </button>
+                                </span>
                               </span>
                             ) : (
                               <button
@@ -860,7 +1141,19 @@ export function OrderModal({
 
             <dl className="totals-list">
               <div><dt>Subtotal</dt><dd>{formatPrice(detail.subtotalCents)}</dd></div>
-              {detail.discountCents > 0 && (
+              {(detail.manualDiscountCents ?? 0) > 0 && (
+                <div><dt>Desconto manual</dt><dd>− {formatPrice(detail.manualDiscountCents ?? 0)}</dd></div>
+              )}
+              {detail.couponCode && (
+                <div><dt>Cupom {detail.couponCode}</dt><dd>− {formatPrice(detail.couponDiscountCents ?? 0)}</dd></div>
+              )}
+              {(detail.loyaltyPointsRedeemed ?? 0) > 0 && (
+                <div><dt>{detail.loyaltyPointsRedeemed} pontos resgatados</dt><dd>− {formatPrice(detail.loyaltyDiscountCents ?? 0)}</dd></div>
+              )}
+              {detail.discountCents > 0 &&
+                !(detail.manualDiscountCents ?? 0) &&
+                !detail.couponCode &&
+                !(detail.loyaltyPointsRedeemed ?? 0) && (
                 <div><dt>Desconto</dt><dd>− {formatPrice(detail.discountCents)}</dd></div>
               )}
               {detail.serviceFeeCents > 0 && (
@@ -964,7 +1257,10 @@ export function OrderModal({
                   <button
                     type="button"
                     className="button button-secondary"
-                    disabled={!transferTableId || busy !== null}
+                    disabled={!transferTableId || busy !== null || offline}
+                    title={offline
+                      ? "Transferir mesa precisa de conexão"
+                      : undefined}
                     onClick={handleTransfer}
                   >
                     {busy === "transfer" ? "Transferindo…" : "Transferir"}
@@ -984,11 +1280,13 @@ export function OrderModal({
                   <button
                     type="button"
                     className="button button-ghost button-text-danger"
-                    disabled={!canCancel || busy !== null}
+                    disabled={!canCancel || busy !== null || offline}
                     title={
-                      canCancel
-                        ? undefined
-                        : "Só dono e gerente podem cancelar uma comanda."
+                      offline
+                        ? "Cancelar comanda precisa de conexão"
+                        : canCancel
+                          ? undefined
+                          : "Só dono e gerente podem cancelar uma comanda."
                     }
                     onClick={() => setCancelOpen((v) => !v)}
                   >
@@ -1006,15 +1304,13 @@ export function OrderModal({
                       Cancelar a comanda de <strong>{title}</strong>? Os itens saem do
                       KDS e a mesa é liberada. Essa ação não tem volta.
                     </p>
-                    <label className="field">
-                      <span>Motivo (opcional)</span>
-                      <input
-                        value={cancelReason}
-                        onChange={(e) => setCancelReason(e.target.value)}
-                        placeholder="Ex.: cliente desistiu"
-                        maxLength={500}
-                      />
-                    </label>
+                    <ReasonPicker
+                      code={cancelReasonCode}
+                      text={cancelReason}
+                      onCodeChange={setCancelReasonCode}
+                      onTextChange={setCancelReason}
+                      label="Motivo do cancelamento"
+                    />
                     <div className="modal-actions">
                       <button
                         type="button"
@@ -1028,7 +1324,8 @@ export function OrderModal({
                         type="button"
                         className="button button-danger"
                         onClick={handleCancelOrder}
-                        disabled={busy !== null}
+                        disabled={busy !== null ||
+                          !reasonIsValid(cancelReasonCode, cancelReason)}
                       >
                         {busy === "cancel-order" ? "Cancelando…" : "Sim, cancelar comanda"}
                       </button>
@@ -1100,7 +1397,13 @@ export function OrderModal({
                         >
                           <span className="item-main">
                             <strong>{product.name}</strong>
-                            <span className="item-meta">{STATION_LABELS[product.station]}</span>
+                            <span className="item-meta">
+                              {STATION_LABELS[product.station]}
+                              {product.kind === "combo" ? " · Combo" : ""}
+                              {product.kind === "pizza" ? " · Pizza" : ""}
+                              {(product.modifierGroups?.length ?? 0) > 0
+                                ? " · com opções" : ""}
+                            </span>
                           </span>
                           <span className="price">{formatPrice(product.priceCents)}</span>
                         </button>
@@ -1122,6 +1425,17 @@ export function OrderModal({
                       label="quantidade"
                     />
                   </div>
+                  {selectedProduct &&
+                    productNeedsOptions(selectedProduct) && (
+                    <ItemOptionsPicker
+                      key={selectedProduct.id}
+                      product={selectedProduct}
+                      flavors={products}
+                      tenantPizzaMode={
+                        settings?.pizzaPricingMode ?? "highest"}
+                      onChange={setSelection}
+                    />
+                  )}
                   <label className="field">
                     <span>Observação (opcional)</span>
                     <input
@@ -1134,16 +1448,248 @@ export function OrderModal({
                   <button
                     type="button"
                     className="button button-primary button-block"
-                    disabled={!selectedProduct || busy !== null}
+                    disabled={!selectedProduct || busy !== null ||
+                      (productNeedsOptions(selectedProduct) &&
+                        Boolean(selection?.error))}
                     onClick={handleAddItem}
                   >
                     {busy === "add-item"
                       ? "Lançando…"
                       : selectedProduct
-                        ? `Lançar ${quantity}× · ${formatPrice(selectedProduct.priceCents * quantity)}`
+                        ? `Lançar ${quantity}× · ${formatPrice((selection?.unitPriceCents ?? selectedProduct.priceCents) * quantity)}`
                         : "Lançar item"}
                   </button>
                 </div>
+
+                {isOpen && canApplyBenefits(role) && (
+                  <>
+                    <h3 className="order-section-title">
+                      Fidelidade e cupons
+                    </h3>
+                    <div className="close-panel">
+                      {detail.customerPhone && (
+                        <p className="muted small-note" role="status">
+                          Cliente identificado:{" "}
+                          {detail.customerName
+                            ? `${detail.customerName} · ` : ""}
+                          {detail.customerPhone} — os pontos desta
+                          comanda vão para esse telefone ao fechar.
+                        </p>
+                      )}
+                      {hasAppliedBenefit ? (
+                        <div className="alert alert-info" role="status">
+                          {detail.couponCode && (
+                            <>Cupom <strong>{detail.couponCode}</strong>
+                            {" "}− {formatPrice(
+                              detail.couponDiscountCents ?? 0)}. </>
+                          )}
+                          {(detail.loyaltyPointsRedeemed ?? 0) > 0 && (
+                            <>{detail.loyaltyPointsRedeemed} pontos
+                            resgatados − {formatPrice(
+                              detail.loyaltyDiscountCents ?? 0)}. </>
+                          )}
+                          Desconto já aplicado nesta comanda.
+                          <div>
+                            <button
+                              type="button"
+                              className="button button-small button-ghost"
+                              disabled={busy !== null || offline}
+                              onClick={handleRemoveBenefits}
+                            >
+                              {busy === "benefit-remove"
+                                ? "Removendo…"
+                                : "Remover benefício (libera cupom e devolve pontos)"}
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <>
+                          <div className="form-row">
+                            <label className="field">
+                              <span>Telefone do cliente</span>
+                              <input
+                                value={custPhone}
+                                onChange={(e) => {
+                                  setCustPhone(e.target.value);
+                                  clearBenefitQuote();
+                                }}
+                                inputMode="tel"
+                                placeholder="Ex.: 11 99999-9999"
+                              />
+                              <small>
+                                ganha pontos ao fechar; exigido p/
+                                resgatar e p/ cupons com limite por
+                                cliente
+                              </small>
+                            </label>
+                            <label className="field">
+                              <span>Nome (opcional)</span>
+                              <input
+                                value={custName}
+                                onChange={(e) =>
+                                  setCustName(e.target.value)}
+                                maxLength={120}
+                              />
+                            </label>
+                          </div>
+                          <div className="form-row form-row-3">
+                            <label className="field">
+                              <span>Aniversário (opcional)</span>
+                              <input
+                                type="date" value={custBirthday}
+                                onChange={(e) => {
+                                  setCustBirthday(e.target.value);
+                                  clearBenefitQuote();
+                                }}
+                              />
+                            </label>
+                            <label className="field">
+                              <span>Cupom</span>
+                              <input
+                                value={couponCode}
+                                onChange={(e) => {
+                                  setCouponCode(
+                                    e.target.value.toUpperCase());
+                                  clearBenefitQuote();
+                                }}
+                                placeholder="Ex.: BEMVINDO15"
+                                disabled={offline}
+                              />
+                            </label>
+                            <label className="field">
+                              <span>Resgatar pontos</span>
+                              <input
+                                type="number" min={0}
+                                value={redeemPoints}
+                                onChange={(e) => {
+                                  setRedeemPoints(e.target.value);
+                                  clearBenefitQuote();
+                                }}
+                                placeholder="0"
+                                disabled={offline}
+                              />
+                            </label>
+                          </div>
+                          {offline && (
+                            <p className="alert alert-warning" role="status">
+                              Sem conexão: cupom e resgate de pontos
+                              não validam offline (saldo, limites e
+                              validade são conferidos no servidor).
+                              O telefone pode ser informado — os
+                              pontos de ganho entram na sincronização.
+                            </p>
+                          )}
+                          {benefitError && (
+                            <div className="alert alert-error" role="alert">
+                              {benefitError}
+                            </div>
+                          )}
+                          {benefitQuote && (
+                            <dl className="totals-list" aria-live="polite">
+                              {benefitQuote.quote.coupon && (
+                                <div>
+                                  <dt>
+                                    Cupom {benefitQuote.quote.coupon.code}
+                                  </dt>
+                                  <dd>
+                                    − {formatPrice(
+                                      benefitQuote.quote.coupon
+                                        .discountCents)}
+                                  </dd>
+                                </div>
+                              )}
+                              {benefitQuote.quote.redeemPoints > 0 && (
+                                <div>
+                                  <dt>
+                                    {benefitQuote.quote.redeemPoints}{" "}
+                                    pontos
+                                  </dt>
+                                  <dd>
+                                    − {formatPrice(
+                                      benefitQuote.quote
+                                        .loyaltyDiscountCents)}
+                                  </dd>
+                                </div>
+                              )}
+                              {benefitQuote.quote.account && (
+                                <div>
+                                  <dt>Saldo do cliente</dt>
+                                  <dd>
+                                    {benefitQuote.quote.account
+                                      .pointsBalance} pontos
+                                  </dd>
+                                </div>
+                              )}
+                              {benefitQuote.pointsToEarnEstimate !==
+                                  undefined && (
+                                <div>
+                                  <dt>Ganha ao fechar (estimativa)</dt>
+                                  <dd>
+                                    {benefitQuote.pointsToEarnEstimate}{" "}
+                                    pontos
+                                  </dd>
+                                </div>
+                              )}
+                            </dl>
+                          )}
+                          {newAccessCode && (
+                            <div className="alert alert-info" role="status">
+                              Cliente novo na fidelidade: entregue o
+                              código de acesso{" "}
+                              <strong>{newAccessCode}</strong> (senha
+                              p/ consultar saldo e resgatar no
+                              QR/delivery). Ele não aparece de novo.
+                            </div>
+                          )}
+                          <div className="item-actions">
+                            <button
+                              type="button"
+                              className="button button-secondary"
+                              disabled={busy !== null || offline ||
+                                (!custPhone.trim() &&
+                                  !detail.customerPhone &&
+                                  !couponCode.trim())}
+                              onClick={handlePreviewBenefits}
+                            >
+                              {busy === "benefit-preview"
+                                ? "Conferindo…"
+                                : "Conferir cupom/pontos"}
+                            </button>
+                            <button
+                              type="button"
+                              className="button button-secondary"
+                              disabled={busy !== null || offline ||
+                                (!couponCode.trim() &&
+                                  !(Number.parseInt(
+                                    redeemPoints, 10) > 0))}
+                              onClick={handleApplyBenefits}
+                            >
+                              {busy === "benefit-apply"
+                                ? "Aplicando…"
+                                : "Aplicar na comanda"}
+                            </button>
+                            <button
+                              type="button"
+                              className="button button-ghost"
+                              disabled={busy !== null || offline ||
+                                !custPhone.trim()}
+                              onClick={handleIdentifyCustomer}
+                            >
+                              {busy === "identify"
+                                ? "Identificando…"
+                                : "Identificar cliente"}
+                            </button>
+                          </div>
+                          <p className="muted small-note">
+                            Aplicar agora grava o desconto na comanda
+                            (garçom também pode); ou confira e feche
+                            direto — o benefício entra no fechamento.
+                          </p>
+                        </>
+                      )}
+                    </div>
+                  </>
+                )}
 
                 <h3 className="order-section-title">Fechamento</h3>
                 {!canClose ? (
@@ -1167,8 +1713,14 @@ export function OrderModal({
                           {undelivered === 1
                             ? "1 item ainda não foi entregue."
                             : `${undelivered} itens ainda não foram entregues.`}{" "}
-                          Entregue ou cancele no KDS antes de fechar — o servidor
-                          recusa o fechamento com item pendente.
+                          {offline
+                            ? "Fechando offline em dinheiro/manual, os " +
+                              "itens são marcados entregues na " +
+                              "sincronização — confira se já foram " +
+                              "servidos."
+                            : "Entregue ou cancele no KDS antes de " +
+                              "fechar — o servidor recusa o fechamento " +
+                              "com item pendente."}
                         </div>
                       )}
                       <div className="form-row">
@@ -1215,6 +1767,31 @@ export function OrderModal({
                           </small>
                         </label>
                       </div>
+                      {preview.manualDiscountCents > 0 && (
+                        <div className="discount-reason">
+                          <ReasonPicker
+                            code={discountReasonCode}
+                            text={discountReasonText}
+                            onCodeChange={setDiscountReasonCode}
+                            onTextChange={setDiscountReasonText}
+                            label="Motivo do desconto"
+                            required={discountNeedsReason}
+                          />
+                          <small className="muted">
+                            {discountNeedsReason
+                              ? "Desconto acima do limite configurado " +
+                                `(${formatPercent(discountThresholdPercent)}` +
+                                " do subtotal" +
+                                (discountThresholdCents !== null
+                                  ? ` ou ${formatPrice(discountThresholdCents)}`
+                                  : "") +
+                                "): o motivo é obrigatório e fica " +
+                                "registrado com seu nome."
+                              : "Abaixo do limite o motivo é opcional, " +
+                                "mas ajuda o relatório do dono."}
+                          </small>
+                        </div>
+                      )}
                       <label className="field">
                         <span>Dividir entre quantas pessoas?</span>
                         <input
@@ -1322,11 +1899,13 @@ export function OrderModal({
                                 <button
                                   type="button"
                                   className="button button-secondary"
-                                  disabled={busy !== null || Boolean(activePixIntent)}
+                                  disabled={busy !== null || offline || Boolean(activePixIntent)}
                                   title={
-                                    activePixIntent
-                                      ? "Já há um Pix aguardando pagamento abaixo"
-                                      : undefined
+                                    offline
+                                      ? "Pix precisa de conexão"
+                                      : activePixIntent
+                                        ? "Já há um Pix aguardando pagamento abaixo"
+                                        : undefined
                                   }
                                   onClick={handleGeneratePix}
                                 >
@@ -1339,7 +1918,10 @@ export function OrderModal({
                                 <button
                                   type="button"
                                   className="button button-secondary"
-                                  disabled={busy !== null}
+                                  disabled={busy !== null || offline}
+                                  title={offline
+                                    ? "Cartão (TEF) precisa de conexão"
+                                    : undefined}
                                   onClick={handleTef}
                                 >
                                   {busy === "tef"
@@ -1538,8 +2120,16 @@ export function OrderModal({
                               aria-label="Método de pagamento"
                             >
                               {PAYMENT_METHODS.map((method) => (
-                                <option key={method} value={method}>
+                                <option
+                                  key={method}
+                                  value={method}
+                                  disabled={offline &&
+                                    (method === "pix" || method === "card")}
+                                >
                                   {PAYMENT_METHOD_LABELS[method]}
+                                  {offline &&
+                                  (method === "pix" || method === "card")
+                                    ? " (precisa de conexão)" : ""}
                                 </option>
                               ))}
                             </select>
@@ -1653,12 +2243,12 @@ export function OrderModal({
                             className="button button-primary"
                             disabled={
                               busy !== null ||
-                              undelivered > 0 ||
+                              (undelivered > 0 && !offline) ||
                               preview.remainingCents > 0 ||
                               detail.paidCents > preview.totalCents
                             }
                             title={
-                              undelivered > 0
+                              undelivered > 0 && !offline
                                 ? "Entregue todos os itens antes de fechar."
                                 : preview.remainingCents > 0
                                   ? "Complete os pagamentos para fechar."
@@ -1708,15 +2298,23 @@ export function OrderModal({
               </>
             )}
             {!isOpen && detail.status === "closed" && (
-              <ClosedOrderExtras
-                tenantId={tenantId}
-                orderId={orderId}
-                role={role}
-                integrations={integrations}
-                integrationsError={integrationsError}
-                onRetryIntegrations={() => void loadIntegrations()}
-                refreshKey={refreshKey}
-              />
+              <>
+                {(detail as { pendingSync?: boolean }).pendingSync && (
+                  <p className="alert alert-warning" role="status">
+                    Fechamento aguardando sincronização: nota fiscal e
+                    impressão só depois que ele chegar ao servidor.
+                  </p>
+                )}
+                <ClosedOrderExtras
+                  tenantId={tenantId}
+                  orderId={orderId}
+                  role={role}
+                  integrations={integrations}
+                  integrationsError={integrationsError}
+                  onRetryIntegrations={() => void loadIntegrations()}
+                  refreshKey={refreshKey}
+                />
+              </>
             )}
             {!isOpen && detail.status === "cancelled" && (
               <div className="alert alert-info">

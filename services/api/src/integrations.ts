@@ -655,6 +655,37 @@ export interface TicketItemLike {
   station?: string;
   status?: string;
   unitPriceCents?: number;
+  /** Adicionais escolhidos (0016), p/ praça e conta. */
+  modifiers?: Array<{
+    groupName: string; optionName: string;
+    priceCents: number; quantity: number;
+  }>;
+  /** Componentes do combo / metades da pizza (0016). */
+  components?: Array<{
+    kind: string; slotName: string | null; productName: string;
+    quantity: number; extraPriceCents: number; note: string;
+  }>;
+}
+
+/** Linhas de detalhe do item: metades/componentes e adicionais. */
+function itemDetailLines(item: TicketItemLike, withPrices: boolean) {
+  const lines: string[] = [];
+  for (const comp of item.components ?? []) {
+    const label = comp.kind === "pizza_half"
+      ? `1/2 ${comp.productName}`
+      : `${comp.quantity}x ${comp.productName}` +
+        (comp.slotName ? ` (${comp.slotName})` : "");
+    lines.push(`   + ${label}` +
+      (withPrices && comp.extraPriceCents > 0
+        ? ` ${formatBRL(comp.extraPriceCents)}` : ""));
+    if (comp.note) lines.push(`     obs: ${comp.note}`);
+  }
+  for (const mod of item.modifiers ?? []) {
+    lines.push(`   + ${mod.quantity}x ${mod.optionName}` +
+      (withPrices && mod.priceCents > 0
+        ? ` ${formatBRL(mod.priceCents * mod.quantity)}` : ""));
+  }
+  return lines;
 }
 
 const orderHeading = (order: TicketOrderLike) =>
@@ -682,6 +713,8 @@ export function formatStationTicketText(input: {
   ];
   for (const item of input.items) {
     lines.push(fitLine(`${item.quantity}x ${item.productName}`, width));
+    for (const line of itemDetailLines(item, false))
+      lines.push(fitLine(line, width));
     if (item.note) lines.push(fitLine(`   obs: ${item.note}`, width));
   }
   if (input.items.length === 0) lines.push("(sem itens nesta praca)");
@@ -718,6 +751,8 @@ export function formatBillText(input: {
   for (const item of input.items) {
     const total = (item.unitPriceCents ?? 0) * item.quantity;
     lines.push(moneyLine(`${item.quantity}x ${item.productName}`, total));
+    for (const line of itemDetailLines(item, true))
+      lines.push(fitLine(line, width));
   }
   lines.push(separator(width));
   lines.push(moneyLine("Subtotal", input.subtotalCents));

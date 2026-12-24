@@ -6,6 +6,7 @@ import { App } from "./App";
 import { AuthProvider } from "./auth";
 import { Brand, EmptyState, Loading, ToastProvider } from "./components";
 import { AppearanceProvider } from "./theme";
+import { OfflineProvider } from "./offline/offline-context";
 import { warmPublicBaseUrl } from "./public-url";
 // Páginas públicas sob demanda: o cliente do QR não baixa o PDV
 // inteiro, e a equipe não baixa o cardápio público no login.
@@ -26,10 +27,41 @@ const PublicTrackingPage = lazy(() =>
 const PublicMenuPage = lazy(() =>
   import("./pages/PublicMenuPage").then(
     (m) => ({ default: m.PublicMenuPage })));
+const PublicReservationsPage = lazy(() =>
+  import("./pages/PublicReservationsPage").then(
+    (m) => ({ default: m.PublicReservationsPage })));
+const PublicLoyaltyPage = lazy(() =>
+  import("./pages/PublicLoyaltyPage").then(
+    (m) => ({ default: m.PublicLoyaltyPage })));
 import "./styles.css";
 
 // Resolve cedo a base dos links p/ outro dispositivo (IP LAN/domínio).
 warmPublicBaseUrl();
+
+// PWA offline-first: service worker só no build de produção (no dev
+// ele guardaria asset velho do Vite). Exige contexto seguro (HTTPS
+// ou localhost); em http na rede local o registro simplesmente não
+// acontece e a fila IndexedDB segue funcionando com a aba aberta.
+// Ver docs/offline-pwa.md.
+if (import.meta.env.PROD && "serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("/sw.js").then((registration) => {
+      registration.addEventListener("updatefound", () => {
+        const worker = registration.installing;
+        if (!worker) return;
+        worker.addEventListener("statechange", () => {
+          if (worker.state === "installed" &&
+              navigator.serviceWorker.controller)
+            window.dispatchEvent(
+              new CustomEvent("olho-certo:pwa-update"));
+        });
+      });
+    }).catch(() => {
+      // Sem SW (http na LAN, navegador antigo): o app funciona
+      // online e a fila offline continua valendo na aba aberta.
+    });
+  });
+}
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Elemento #root não encontrado");
@@ -39,6 +71,10 @@ if (!root) throw new Error("Elemento #root não encontrado");
 // - /delivery/:token — delivery próprio da loja (sem login).
 // - /delivery/:token/orders/:trackingToken — acompanhamento do pedido.
 // - /acompanhar/:codigo — link antigo, sem os tokens: explica e orienta.
+// - /reservar/:token — reserva + fila da porta (sem login).
+// - /reservar/:token/acompanhar/:tracking — acompanhamento da reserva.
+// - /reservar/:token/fila/:tracking — acompanhamento na fila.
+// - /fidelidade/:token — saldo de pontos (telefone + código).
 // - /convite/:token — convite de equipe (login/cadastro embutido).
 // - /auth/google — retorno do login com Google (?ticket/?error).
 // - /redefinir-senha/:token — link do "esqueci minha senha". A API monta
@@ -53,6 +89,18 @@ const publicDeliveryTrackingMatch = pathname.match(
 );
 const publicDeliveryMatch = pathname.match(/^\/delivery\/([^/]+)\/?$/);
 const publicTrackingMatch = pathname.match(/^\/acompanhar\/([^/]+)\/?$/);
+const publicReservationTrackingMatch = pathname.match(
+  /^\/reservar\/([^/]+)\/acompanhar\/([^/]+)\/?$/,
+);
+const publicWaitlistTrackingMatch = pathname.match(
+  /^\/reservar\/([^/]+)\/fila\/([^/]+)\/?$/,
+);
+const publicReservationsMatch = pathname.match(
+  /^\/reservar\/([^/]+)\/?$/,
+);
+const publicLoyaltyMatch = pathname.match(
+  /^\/fidelidade\/([^/]+)\/?$/,
+);
 const inviteMatch = pathname.match(/^\/convite\/([^/]+)\/?$/);
 const googleCallbackMatch = pathname.match(/^\/auth\/google\/?$/);
 const resetMatch =
@@ -64,7 +112,10 @@ const resetMatch =
 const isKnownRoute =
   pathname === "/" ||
   publicMenuMatch || publicDeliveryTrackingMatch || publicDeliveryMatch ||
-  publicTrackingMatch || inviteMatch || googleCallbackMatch ||
+  publicTrackingMatch || publicReservationTrackingMatch ||
+  publicWaitlistTrackingMatch || publicReservationsMatch ||
+  publicLoyaltyMatch ||
+  inviteMatch || googleCallbackMatch ||
   resetMatch?.[1];
 
 function NotFoundPage() {
@@ -106,6 +157,30 @@ createRoot(root).render(
         <PublicDeliveryPage token={decodeURIComponent(publicDeliveryMatch[1])} />
       ) : publicTrackingMatch?.[1] ? (
         <PublicTrackingPage />
+      ) : publicReservationTrackingMatch?.[1] &&
+          publicReservationTrackingMatch[2] ? (
+        <PublicReservationsPage
+          token={decodeURIComponent(publicReservationTrackingMatch[1])}
+          initialReservationTracking={decodeURIComponent(
+            publicReservationTrackingMatch[2],
+          )}
+        />
+      ) : publicWaitlistTrackingMatch?.[1] &&
+          publicWaitlistTrackingMatch[2] ? (
+        <PublicReservationsPage
+          token={decodeURIComponent(publicWaitlistTrackingMatch[1])}
+          initialWaitlistTracking={decodeURIComponent(
+            publicWaitlistTrackingMatch[2],
+          )}
+        />
+      ) : publicReservationsMatch?.[1] ? (
+        <PublicReservationsPage
+          token={decodeURIComponent(publicReservationsMatch[1])}
+        />
+      ) : publicLoyaltyMatch?.[1] ? (
+        <PublicLoyaltyPage
+          token={decodeURIComponent(publicLoyaltyMatch[1])}
+        />
       ) : (
         <AuthProvider>
           <AppearanceProvider>
@@ -116,11 +191,13 @@ createRoot(root).render(
             ) : resetMatch?.[1] ? (
               <ResetPasswordPage token={decodeURIComponent(resetMatch[1])} />
             ) : (
-              <AlertsProvider>
-                <DeliveryProvider>
-                  <App />
-                </DeliveryProvider>
-              </AlertsProvider>
+              <OfflineProvider>
+                <AlertsProvider>
+                  <DeliveryProvider>
+                    <App />
+                  </DeliveryProvider>
+                </AlertsProvider>
+              </OfflineProvider>
             )}
           </AppearanceProvider>
         </AuthProvider>

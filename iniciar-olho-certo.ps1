@@ -10,7 +10,13 @@
 #   2. pergunta se quer atualizar o codigo (git pull), se for repo git
 #   3. cria services\api\.env na primeira vez e pede o e-mail do admin
 #   4. roda npm install na API e no web, se faltar node_modules
-#   5. sobe o banco (docker compose up -d db) e espera ele ficar pronto
+#   5. confere o Docker (daemon), detecta outra copia/programa na
+#      porta 5432 (pergunta antes de parar container antigo, sem
+#      apagar volume), sobe o banco (docker compose up -d db) e
+#      espera ele ficar pronto por TCP real + healthcheck (o
+#      'docker compose exec pg_isready' ja falhou no PS 5.1 com o
+#      Postgres pronto; ele virou so diagnostico, mostrado uma vez).
+#      Se o banco falhar, mostra docker compose ps + logs e pausa.
 #   6. carrega o .env e roda as migrations (npm run migrate)
 #   7. sobe API (3333), web do cliente (5173) e painel master
 #      (5174, plataforma separada) em SEGUNDO PLANO, sem janela
@@ -144,6 +150,427 @@ function Invoke-Compose {
         & docker-compose @Argumentos | Out-Host
     }
     $script:UltimoExitCompose = $LASTEXITCODE
+}
+
+# ------------------------------------------- diagnostico do banco
+# A sonda antiga (docker compose exec -T db pg_isready) ja falhou em
+# maquina real com o Postgres pronto e aceitando conexoes: o exec no
+# PowerShell 5.1 nao e confiavel como unica prova de prontidao.
+# Agora quem decide e: resposta real do Postgres numa conexao TCP
+# em 127.0.0.1:<porta> e/ou o healthcheck via docker inspect.
+# O pg_isready via exec roda uma unica vez, so como diagnostico,
+# e o erro dele e mostrado na tela.
+$script:ParouContainerAntigo = $false
+$script:SondaExecTestada = $false
+$script:ErroSondaExec = ""
+$script:ErroDockerPs = $false
+
+function Invoke-ComposeCapturar {
+    param([string[]]$Argumentos)
+    if ($script:UsaPluginCompose) {
+        $saida = & docker compose @Argumentos 2>$null
+    } else {
+        $saida = & docker-compose @Argumentos 2>$null
+    }
+    $script:UltimoExitCompose = $LASTEXITCODE
+    if ($null -eq $saida) { return "" }
+    return (($saida | ForEach-Object { "$_" }) -join "`r`n")
+}
+
+function Test-DockerDaemon {
+    & docker info 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+}
+
+function Garantir-DockerDaemon {
+    if (Test-DockerDaemon) { return }
+    Write-Host ""
+    Write-Host "O Docker nao esta respondendo (daemon parado)." -ForegroundColor Yellow
+    Write-Host "Abra o Docker Desktop e espere ele ficar pronto (icone verde/"
+    Write-Host "estavel na bandeja do Windows). Sem ele o banco nao sobe."
+    for ($tentativa = 0; $tentativa -lt 10; $tentativa++) {
+        if (-not (Perguntar-SimNao "Ja abriu o Docker Desktop e ele ficou pronto? Tentar de novo?" $true)) {
+            Write-Host "Ok, nada foi iniciado. Abra o Docker Desktop e rode o iniciador de novo."
+            Pausar
+            exit 1
+        }
+        if (Test-DockerDaemon) {
+            Write-Host "Docker respondendo. Continuando..." -ForegroundColor Green
+            return
+        }
+        Write-Host "Ainda nao respondeu. Espere o Docker Desktop terminar de abrir." -ForegroundColor Yellow
+    }
+    Erro-E-Sair "O Docker continua sem responder. Feche e abra o Docker Desktop, espere ficar pronto e rode o iniciador de novo."
+}
+
+function Get-InfoContainer {
+    param([string]$Id)
+    if ([string]::IsNullOrWhiteSpace($Id)) { return $null }
+    $saida = & docker inspect $Id 2>$null
+    if ($LASTEXITCODE -ne 0 -or $null -eq $saida) { return $null }
+    try {
+        $lista = (($saida | ForEach-Object { "$_" }) -join "`n") |
+            ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    $c = @($lista)[0]
+    if ($null -eq $c) { return $null }
+    $rotulos = $null
+    $imagem = ""
+    if ($c.Config) {
+        $rotulos = $c.Config.Labels
+        $imagem = "$($c.Config.Image)"
+    }
+    $pegarRotulo = {
+        param([string]$Nome)
+        if ($rotulos -and $rotulos.PSObject.Properties[$Nome]) {
+            return "$($rotulos.PSObject.Properties[$Nome].Value)"
+        }
+        return ""
+    }
+    $status = ""
+    $reiniciando = $false
+    $codigoSaida = 0
+    $health = ""
+    if ($c.State) {
+        $status = "$($c.State.Status)"
+        $reiniciando = [bool]$c.State.Restarting
+        $codigoSaida = [int]$c.State.ExitCode
+        if ($c.State.Health) { $health = "$($c.State.Health.Status)" }
+    }
+    return [pscustomobject]@{
+        Id           = "$($c.Id)"
+        Nome         = ("$($c.Name)").TrimStart("/")
+        Imagem       = $imagem
+        Status       = $status
+        Restarting   = $reiniciando
+        RestartCount = [int]$c.RestartCount
+        ExitCode     = $codigoSaida
+        Health       = $health
+        Projeto      = (& $pegarRotulo "com.docker.compose.project")
+        Pasta        = (& $pegarRotulo "com.docker.compose.project.working_dir")
+        Servico      = (& $pegarRotulo "com.docker.compose.service")
+    }
+}
+
+function Get-ContainerProprioId {
+    $saida = Invoke-ComposeCapturar @("ps", "-q", "db")
+    foreach ($linha in ($saida -split "`r?`n")) {
+        $linha = $linha.Trim()
+        if ($linha -match '^[0-9a-fA-F]{12,64}$') { return $linha }
+    }
+    return ""
+}
+
+function Test-MesmoContainer {
+    param([string]$A, [string]$B)
+    if ([string]::IsNullOrWhiteSpace($A) -or
+        [string]::IsNullOrWhiteSpace($B)) { return $false }
+    return ($A.StartsWith($B, [System.StringComparison]::OrdinalIgnoreCase) -or
+        $B.StartsWith($A, [System.StringComparison]::OrdinalIgnoreCase))
+}
+
+function Test-PastaIgualRaiz {
+    param([string]$Pasta)
+    if ([string]::IsNullOrWhiteSpace($Pasta)) { return $false }
+    $normalizada = $Pasta.Replace("/", "\").TrimEnd("\")
+    $raiz = $root.Replace("/", "\").TrimEnd("\")
+    return ($normalizada -ieq $raiz)
+}
+
+function Get-ContainersNaPorta {
+    param([int]$Porta)
+    $script:ErroDockerPs = $false
+    $saida = & docker ps --format "{{.ID}}|{{.Names}}|{{.Ports}}" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        $script:ErroDockerPs = $true
+        return @()
+    }
+    $achados = @()
+    foreach ($linha in @($saida)) {
+        $partes = "$linha" -split '\|', 3
+        if ($partes.Count -lt 3) { continue }
+        # Porta do host exata: "127.0.0.1:5432->5432/tcp" casa,
+        # "127.0.0.1:15432->..." nao casa.
+        if ($partes[2] -match "(^|[^0-9])$Porta->") {
+            $info = Get-InfoContainer $partes[0].Trim()
+            if ($info) {
+                $achados += $info
+            } else {
+                $achados += [pscustomobject]@{
+                    Id = $partes[0].Trim(); Nome = $partes[1].Trim()
+                    Imagem = ""; Status = "running"; Restarting = $false
+                    RestartCount = 0; ExitCode = 0; Health = ""
+                    Projeto = ""; Pasta = ""; Servico = ""
+                }
+            }
+        }
+    }
+    return $achados
+}
+
+function Get-ProcessoNaPorta {
+    param([int]$Porta)
+    $pidDono = 0
+    try {
+        $conexao = Get-NetTCPConnection -LocalPort $Porta -State Listen `
+            -ErrorAction Stop | Select-Object -First 1
+        if ($conexao) { $pidDono = [int]$conexao.OwningProcess }
+    } catch {
+        # Sem Get-NetTCPConnection utilizavel: tenta o netstat abaixo.
+    }
+    if ($pidDono -le 0) {
+        try {
+            foreach ($linha in (& netstat.exe -ano 2>$null)) {
+                if ("$linha" -match "[:.]$Porta\s+\S+\s+LISTENING\s+(\d+)") {
+                    $pidDono = [int]$matches[1]
+                    break
+                }
+            }
+        } catch { }
+    }
+    if ($pidDono -le 0) { return $null }
+    $nome = ""
+    $caminho = ""
+    $proc = Get-Process -Id $pidDono -ErrorAction SilentlyContinue
+    if ($proc) {
+        $nome = $proc.ProcessName
+        try { $caminho = "$($proc.Path)" } catch { }
+    }
+    $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $pidDono" `
+        -ErrorAction SilentlyContinue
+    if ($cim) {
+        if (-not $nome) { $nome = "$($cim.Name)" }
+        if (-not $caminho) { $caminho = "$($cim.ExecutablePath)" }
+    }
+    return [pscustomobject]@{
+        Pid = $pidDono; Nome = $nome; Caminho = $caminho
+    }
+}
+
+function Test-PostgresTcp {
+    param([int]$Porta)
+    # Fala o protocolo do Postgres: manda um SSLRequest e espera o
+    # byte de resposta ('S' aceita SSL, 'N' sem SSL). So um Postgres
+    # de verdade e pronto responde isso; o proxy do Docker com o
+    # backend caido, um Postgres ainda subindo (responde erro) ou
+    # outro programa na porta nao passam neste teste.
+    $cliente = New-Object System.Net.Sockets.TcpClient
+    try {
+        $async = $cliente.BeginConnect("127.0.0.1", $Porta, $null, $null)
+        if (-not $async.AsyncWaitHandle.WaitOne(1500)) { return $false }
+        $cliente.EndConnect($async)
+        $fluxo = $cliente.GetStream()
+        $fluxo.ReadTimeout = 1500
+        $fluxo.WriteTimeout = 1500
+        # SSLRequest: tamanho 8 + codigo 80877103, big-endian.
+        $pedido = [byte[]](0, 0, 0, 8, 4, 210, 22, 47)
+        $fluxo.Write($pedido, 0, $pedido.Length)
+        $fluxo.Flush()
+        $resposta = $fluxo.ReadByte()
+        return ($resposta -eq 83 -or $resposta -eq 78)
+    } catch {
+        return $false
+    } finally {
+        $cliente.Close()
+    }
+}
+
+function Test-PgIsReadyExec {
+    param([string]$Usuario, [string]$Banco)
+    # Sonda antiga, agora so diagnostico: roda no maximo uma vez e
+    # guarda o erro para ser mostrado. Nunca decide a prontidao.
+    if ($script:SondaExecTestada) {
+        return ($script:ErroSondaExec -eq "")
+    }
+    $script:SondaExecTestada = $true
+    $arquivoErro = Join-Path ([System.IO.Path]::GetTempPath()) `
+        ("olho-certo-pg-isready-" + [guid]::NewGuid().ToString("N") + ".log")
+    try {
+        if ($script:UsaPluginCompose) {
+            $saida = & docker compose exec -T db pg_isready `
+                -U $Usuario -d $Banco 2>$arquivoErro
+        } else {
+            $saida = & docker-compose exec -T db pg_isready `
+                -U $Usuario -d $Banco 2>$arquivoErro
+        }
+        $codigo = $LASTEXITCODE
+        if ($codigo -ne 0) {
+            $detalhe = ""
+            if (Test-Path $arquivoErro) {
+                $detalhe = Get-Content $arquivoErro -Raw `
+                    -ErrorAction SilentlyContinue
+            }
+            if ([string]::IsNullOrWhiteSpace("$detalhe") -and $saida) {
+                $detalhe = ($saida | ForEach-Object { "$_" }) -join " "
+            }
+            $detalhe = ("$detalhe" -replace '\s+', ' ').Trim()
+            if ($detalhe.Length -gt 300) {
+                $detalhe = $detalhe.Substring(0, 300) + "..."
+            }
+            if ($detalhe) {
+                $script:ErroSondaExec = "codigo $codigo - $detalhe"
+            } else {
+                $script:ErroSondaExec = "codigo $codigo, sem mensagem"
+            }
+            return $false
+        }
+        return $true
+    } catch {
+        $script:ErroSondaExec = $_.Exception.Message
+        return $false
+    } finally {
+        Remove-Item $arquivoErro -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Mostrar-DiagnosticoBanco {
+    Write-Host ""
+    Write-Host "--- diagnostico automatico do banco ---" -ForegroundColor Yellow
+    if ($script:ErroSondaExec) {
+        Write-Host "Sonda 'docker compose exec -T db pg_isready' falhou: $($script:ErroSondaExec)"
+        Write-Host "(Ela e so diagnostico; a prontidao e medida por TCP/health.)"
+        Write-Host ""
+    }
+    Write-Host "> docker compose ps"
+    $ps = Invoke-ComposeCapturar @("ps")
+    if ([string]::IsNullOrWhiteSpace($ps)) {
+        Write-Host "(sem saida - o Docker Desktop esta aberto e pronto?)"
+    } else {
+        $ps -split "`r?`n" | ForEach-Object { Write-Host $_ }
+    }
+    Write-Host ""
+    Write-Host "> docker compose logs --tail 40 db"
+    $logs = Invoke-ComposeCapturar @("logs", "--tail", "40", "db")
+    if ([string]::IsNullOrWhiteSpace($logs)) {
+        Write-Host "(sem logs do container do banco)"
+    } else {
+        $logs -split "`r?`n" | ForEach-Object { Write-Host $_ }
+    }
+    Write-Host "--- fim do diagnostico ---" -ForegroundColor Yellow
+}
+
+function Falhar-Banco {
+    param([string]$Mensagem, [string[]]$Dicas = @())
+    Write-Host ""
+    Write-Host "ERRO: $Mensagem" -ForegroundColor Red
+    Mostrar-DiagnosticoBanco
+    if ($Dicas.Count -gt 0) {
+        Write-Host ""
+        Write-Host "O que fazer:" -ForegroundColor Yellow
+        foreach ($dica in $Dicas) { Write-Host "  - $dica" }
+    }
+    Write-Host ""
+    Write-Host "Nada foi aberto. Corrija o item acima e rode o iniciador de novo."
+    Pausar
+    exit 1
+}
+
+function Resolver-ConflitoPortaBanco {
+    param([int]$Porta)
+    # Retorna $true se a porta esta livre ou e do container DESTA
+    # copia. Container de outra copia: mostra quem e e pergunta
+    # antes de parar (parar nao apaga dados nem volume). Programa
+    # fora do Docker: identifica e orienta, sem encerrar nada.
+    $proprioId = Get-ContainerProprioId
+    $candidatos = @(Get-ContainersNaPorta $Porta)
+    if ($script:ErroDockerPs) {
+        Write-Host "Nao consegui listar os containers (docker ps falhou)." -ForegroundColor Red
+        Write-Host "Confira se o Docker Desktop esta aberto e pronto e tente de novo."
+        return $false
+    }
+    foreach ($cand in $candidatos) {
+        $ehProprio = $false
+        if ($proprioId -and (Test-MesmoContainer $cand.Id $proprioId)) {
+            $ehProprio = $true
+        }
+        if ($cand.Pasta -and (Test-PastaIgualRaiz $cand.Pasta)) {
+            $ehProprio = $true
+        }
+        if ($ehProprio) { continue }
+        Write-Host ""
+        Write-Host "A porta $Porta (banco) ja esta ocupada por OUTRO container:" -ForegroundColor Yellow
+        Write-Host "  Container: $($cand.Nome)"
+        if ($cand.Imagem) { Write-Host "  Imagem:    $($cand.Imagem)" }
+        if ($cand.Projeto) { Write-Host "  Projeto:   $($cand.Projeto)" }
+        if ($cand.Pasta) {
+            Write-Host "  Pasta:     $($cand.Pasta)"
+        } else {
+            Write-Host "  Pasta:     (nao identificada; nao e esta copia: $root)"
+        }
+        Write-Host "Isso costuma ser uma copia antiga do Olho Certo (outra pasta,"
+        Write-Host "ex.: um ZIP anterior) com o banco ainda ligado. Duas copias nao"
+        Write-Host "conseguem usar a porta $Porta ao mesmo tempo."
+        Write-Host "Parar esse container NAO apaga dados nem volume: ele pode ser"
+        Write-Host "religado depois com 'docker start $($cand.Nome)' ou pelo"
+        Write-Host "iniciador daquela outra pasta."
+        if (-not (Perguntar-SimNao "Parar o container antigo '$($cand.Nome)' agora para liberar a porta?" $false)) {
+            Write-Host "Sem parar o antigo, esta copia nao consegue subir o banco." -ForegroundColor Yellow
+            Write-Host "Quando quiser, pare ele manualmente com:"
+            Write-Host "  docker stop $($cand.Nome)"
+            Write-Host "(so parar; nao use 'docker compose down -v' na outra pasta,"
+            Write-Host "pois o -v apaga o volume com os dados daquela copia.)"
+            return $false
+        }
+        Write-Host "Parando $($cand.Nome) (sem apagar nada)..."
+        & docker stop $cand.Id 2>$null | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "O Docker nao conseguiu parar '$($cand.Nome)'." -ForegroundColor Red
+            Write-Host "Tente manualmente: docker stop $($cand.Nome)"
+            return $false
+        }
+        $script:ParouContainerAntigo = $true
+        Write-Host "Container antigo parado; dados e volume preservados." -ForegroundColor Green
+    }
+    # Ainda sobrou alguem na porta? Container proprio = tudo certo.
+    $restantes = @(Get-ContainersNaPorta $Porta)
+    $temProprio = $false
+    foreach ($cand in $restantes) {
+        $ehProprio = $false
+        if ($proprioId -and (Test-MesmoContainer $cand.Id $proprioId)) {
+            $ehProprio = $true
+        }
+        if ($cand.Pasta -and (Test-PastaIgualRaiz $cand.Pasta)) {
+            $ehProprio = $true
+        }
+        if ($ehProprio) {
+            $temProprio = $true
+        } else {
+            Write-Host "A porta $Porta continua ocupada pelo container '$($cand.Nome)'." -ForegroundColor Red
+            return $false
+        }
+    }
+    if ($temProprio) { return $true }
+    $processo = Get-ProcessoNaPorta $Porta
+    $ocupada = Test-PortaEmUso $Porta
+    if (-not $ocupada -and $processo -and $candidatos.Count -eq 0 -and
+        $processo.Nome -notmatch '(?i)docker|wsl|vpnkit') {
+        $ocupada = $true
+    }
+    if (-not $ocupada) { return $true }
+    Write-Host ""
+    Write-Host "A porta $Porta (banco) esta ocupada por um programa fora do Docker:" -ForegroundColor Yellow
+    if ($processo) {
+        Write-Host "  Processo: $($processo.Nome) (PID $($processo.Pid))"
+        if ($processo.Caminho) { Write-Host "  Caminho:  $($processo.Caminho)" }
+    } else {
+        Write-Host "  (nao consegui identificar o processo dono da porta)"
+    }
+    if ($processo -and $processo.Nome -match '(?i)postgres') {
+        Write-Host "Parece um PostgreSQL instalado direto no Windows. Pare o servico"
+        Write-Host "dele (Win+R, services.msc, servico 'postgresql...', Parar) ou"
+        Write-Host "mude a porta dele; depois rode o iniciador de novo."
+    } elseif ($processo -and $processo.Nome -match '(?i)docker|wsl|vpnkit') {
+        Write-Host "Parece o proxy do Docker Desktop travado sem container atras."
+        Write-Host "Reinicie o Docker Desktop (icone na bandeja, Restart) e tente de novo."
+    } else {
+        Write-Host "Feche esse programa (ou mude a porta dele) e rode o iniciador"
+        Write-Host "de novo. Nao vou encerrar programa de outra pessoa sozinho."
+    }
+    Write-Host "Se esse Postgres fora do Docker for de proposito, ajuste a porta"
+    Write-Host "no docker-compose.yml e na DATABASE_URL do services\api\.env juntos."
+    return $false
 }
 
 # ------------------------------------------------- a pasta esta certa?
@@ -335,11 +762,7 @@ foreach ($alvo in @(
 
 # ------------------------------------------------------------- o banco
 Write-Host ""
-Write-Host "Subindo o banco de dados (Docker)..."
-Invoke-Compose @("up", "-d", "db")
-if ($script:UltimoExitCompose -ne 0) {
-    Erro-E-Sair "O Docker nao subiu o banco. Abra o Docker Desktop, espere ele ficar verde/pronto e rode o iniciador de novo."
-}
+Garantir-DockerDaemon
 
 # Usuario/banco/porta a partir da DATABASE_URL do .env (padrao do compose)
 $dbUsuario = "pdv"
@@ -352,21 +775,133 @@ if ($env:DATABASE_URL -match '^postgres(?:ql)?://([^:]+):[^@]*@([^:/]+)(?::(\d+)
     if ($matches[4] -match '^[A-Za-z0-9_-]+$') { $dbNome = $matches[4] }
 }
 
-Write-Host "Esperando o banco ficar pronto (porta $dbPorta)..."
-$bancoPronto = $false
-for ($i = 0; $i -lt 45; $i++) {
-    if ($script:UsaPluginCompose) {
-        & docker compose exec -T db pg_isready -U $dbUsuario -d $dbNome 2>$null | Out-Null
-    } else {
-        & docker-compose exec -T db pg_isready -U $dbUsuario -d $dbNome 2>$null | Out-Null
+# Outra copia do projeto (ou outro programa) na porta do banco?
+# Resolve ANTES de subir: sem isso o compose falha com 'port is
+# already allocated' ou, pior, a API conversa com o banco errado.
+if (-not (Resolver-ConflitoPortaBanco $dbPorta)) {
+    Write-Host ""
+    Write-Host "Banco nao iniciado por causa do conflito na porta $dbPorta (acima)."
+    Pausar
+    exit 1
+}
+
+Write-Host "Subindo o banco de dados (Docker)..."
+Invoke-Compose @("up", "-d", "db")
+if ($script:UltimoExitCompose -ne 0) {
+    # Corrida rara: alguem pegou a porta entre a checagem e o up.
+    # Reconfere (perguntando antes de parar qualquer container) e,
+    # se liberou agora, tenta subir uma segunda vez.
+    $parouAntes = $script:ParouContainerAntigo
+    $liberou = Resolver-ConflitoPortaBanco $dbPorta
+    if ($liberou -and $script:ParouContainerAntigo -and -not $parouAntes) {
+        Write-Host "Tentando subir o banco de novo..."
+        Invoke-Compose @("up", "-d", "db")
     }
-    if ($LASTEXITCODE -eq 0) { $bancoPronto = $true; break }
+}
+if ($script:UltimoExitCompose -ne 0) {
+    if (-not (Test-DockerDaemon)) {
+        Falhar-Banco "O Docker parou de responder ao subir o banco." @(
+            "Abra o Docker Desktop, espere ele ficar pronto (icone estavel na bandeja) e rode o iniciador de novo.")
+    }
+    Falhar-Banco "O Docker nao subiu o banco (veja o erro do compose acima)." @(
+        "Se o erro acima fala 'port is already allocated', outra copia ou programa esta na porta ${dbPorta}: pare ele (sem apagar volume) e tente de novo.",
+        "Se fala de download de imagem/rede, confira a internet e tente de novo.",
+        "Confira nos logs acima se o container morreu ao iniciar.")
+}
+
+# Prontidao de verdade, sem depender do exec: TCP falando o
+# protocolo do Postgres em 127.0.0.1:<porta> e/ou healthcheck do
+# container (docker inspect). Durante a espera, container morto ou
+# reiniciando em loop falha cedo com os logs, sem 90s de espera cega.
+Write-Host "Esperando o banco ficar pronto (127.0.0.1:$dbPorta)..."
+$bancoPronto = $false
+$comoFicouPronto = ""
+$idBanco = ""
+$restartInicial = $null
+$vezesReiniciando = 0
+$vezesTcpOk = 0
+$falhasInspect = 0
+for ($i = 0; $i -lt 45; $i++) {
+    if (-not $idBanco) { $idBanco = Get-ContainerProprioId }
+    $info = $null
+    if ($idBanco) { $info = Get-InfoContainer $idBanco }
+    if ($info) {
+        $falhasInspect = 0
+        if ($null -eq $restartInicial) {
+            $restartInicial = $info.RestartCount
+        }
+        if ($info.Status -eq "exited" -or $info.Status -eq "dead") {
+            Falhar-Banco "O container do banco parou sozinho (estado: $($info.Status), codigo de saida: $($info.ExitCode)). Nao adianta esperar os 90 segundos." @(
+                "Leia o fim dos logs acima: e la que o Postgres diz o motivo (senha, volume ou permissao, por exemplo).",
+                "Nao apague o volume para 'resolver': isso apaga os dados. Se nao entender o log, guarde um print dele.")
+        }
+        $deltaRestart = $info.RestartCount - $restartInicial
+        if ($info.Restarting) {
+            $vezesReiniciando++
+        } elseif ($deltaRestart -eq 0) {
+            $vezesReiniciando = 0
+        }
+        if ($deltaRestart -ge 3 -or $vezesReiniciando -ge 3) {
+            Falhar-Banco "O container do banco esta reiniciando em loop (reinicios: $($info.RestartCount))." @(
+                "Leia o fim dos logs acima para achar o motivo da queda repetida.",
+                "Nao apague o volume para 'resolver': isso apaga os dados.")
+        }
+    } elseif ($idBanco) {
+        $falhasInspect++
+        if ($falhasInspect -ge 3) {
+            if (-not (Test-DockerDaemon)) {
+                Falhar-Banco "O Docker parou de responder durante a espera do banco." @(
+                    "Abra o Docker Desktop, espere ele ficar pronto e rode o iniciador de novo.")
+            }
+            Falhar-Banco "O container do banco sumiu durante a espera (o docker inspect nao acha mais ele)." @(
+                "Veja o 'docker compose ps' acima e rode o iniciador de novo.")
+        }
+    }
+    $tcpOk = Test-PostgresTcp $dbPorta
+    if ($tcpOk) { $vezesTcpOk++ } else { $vezesTcpOk = 0 }
+    $healthOk = ($info -and $info.Health -eq "healthy")
+    # TCP respondendo o protocolo ja prova que da para conectar;
+    # o healthcheck confirma. Se o health demorar/divergir, 3 TCPs
+    # seguidos (uns 6s) tambem aceitam, para nao repetir a espera
+    # cega quando so a sonda esta quebrada.
+    if ($tcpOk -and ($healthOk -or -not $info -or -not $info.Health -or
+            $vezesTcpOk -ge 3)) {
+        $bancoPronto = $true
+        $comoFicouPronto = "TCP 127.0.0.1:$dbPorta respondendo"
+        if ($healthOk) { $comoFicouPronto += " + healthcheck healthy" }
+        break
+    }
+    if ($healthOk -and (Test-PortaEmUso $dbPorta)) {
+        $bancoPronto = $true
+        $comoFicouPronto = "healthcheck healthy + porta $dbPorta aberta"
+        break
+    }
+    if ($i -gt 0 -and ($i % 8) -eq 0) {
+        $estado = "desconhecido"
+        $health = "sem healthcheck"
+        if ($info) {
+            $estado = $info.Status
+            if ($info.Health) { $health = $info.Health }
+        }
+        $tcpTexto = "sem resposta"
+        if ($tcpOk) { $tcpTexto = "responde" }
+        Write-Host "  ...ainda esperando ($($i * 2)s; container: $estado; health: $health; TCP: $tcpTexto)"
+    }
     Start-Sleep -Seconds 2
 }
 if (-not $bancoPronto) {
-    Erro-E-Sair "O banco nao ficou pronto em 90 segundos. Veja o que houve com: docker compose logs db  (rode na pasta do projeto). Depois rode o iniciador de novo."
+    [void](Test-PgIsReadyExec $dbUsuario $dbNome)
+    Falhar-Banco "O banco nao ficou pronto em 90 segundos (TCP 127.0.0.1:$dbPorta sem resposta de Postgres e/ou healthcheck sem ficar 'healthy')." @(
+        "Veja o 'docker compose ps' e os logs acima: container 'exited'/'restarting' ou erro no log indica o motivo.",
+        "Se o log diz 'ready to accept connections' mas o TCP nao responde, confira se outra copia/programa pegou a porta $dbPorta e reinicie o Docker Desktop.",
+        "Nao apague o volume para 'resolver': isso apaga os dados.")
 }
-Write-Host "Banco pronto." -ForegroundColor Green
+# A sonda antiga roda uma vez, so para diagnostico: se ela falhar
+# com o banco respondendo de verdade, avisa e segue normalmente.
+if (-not (Test-PgIsReadyExec $dbUsuario $dbNome)) {
+    Write-Host "Aviso: a sonda antiga 'docker compose exec -T db pg_isready' falhou ($($script:ErroSondaExec)), mas o banco respondeu de verdade ($comoFicouPronto). Seguindo normalmente." -ForegroundColor Yellow
+}
+Write-Host "Banco pronto ($comoFicouPronto)." -ForegroundColor Green
 
 # ------------------------------------------------------------ migrations
 Write-Host ""
@@ -498,6 +1033,18 @@ if ((-not $webJaNoAr) -and (Test-PortaEmUso $webPorta)) {
 }
 if ((-not $adminJaNoAr) -and (Test-PortaEmUso $adminPorta)) {
     Erro-E-Sair "A porta $adminPorta esta ocupada, mas $adminUrl nao responde. Rode o parar-olho-certo.bat (ou feche o programa da porta $adminPorta) e tente de novo. Nada foi aberto."
+}
+
+# Icones PNG do PWA nao ficam no Git: gera a partir do desenho do logo
+# (Node puro, sem dependencia). O iniciador chama o vite direto, sem
+# passar pelo npm, entao o predev do web nao rodaria sozinho aqui.
+# Icone que ja existe e mantido; apagar os PNGs forca regenerar.
+Push-Location $webDir
+& node "scripts\gerar-icones.mjs"
+$exitIcones = $LASTEXITCODE
+Pop-Location
+if ($exitIcones -ne 0) {
+    Erro-E-Sair "Nao consegui gerar os icones do PWA (apps\web\scripts\gerar-icones.mjs). Veja o erro acima e rode o iniciador de novo."
 }
 
 $procApi = $null

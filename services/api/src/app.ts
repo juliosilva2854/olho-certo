@@ -1,5 +1,5 @@
 import Fastify, { type FastifyInstance, type FastifyRequest } from "fastify";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 
 // Mensagens de validação em português (details do 400 vão p/ a tela).
@@ -26,7 +26,18 @@ import {
 } from "./billing.js";
 import { EventBus } from "./events.js";
 import { evaluateAlerts, mergeAlertRules } from "./alerts.js";
+import {
+  SimulatedGuestNotifier, availabilitySlots, byArrival,
+  dateWithinAdvance, estimatedWaitMinutes, newGuestCode,
+  reservationSettingsDefaults, reservationTimeProblem,
+  waitlistPositions, zonedDateTimeUtc,
+  type ReservationConfig,
+} from "./reservations.js";
 import { isValidTimeZone } from "./analytics.js";
+import {
+  earnPointsFor, loyaltySettingsDefaults, newAccessCode,
+  newReturnCouponCode, normalizeCouponCode, type LoyaltyConfig,
+} from "./loyalty.js";
 import {
   deliveryFeeForNeighborhood, isDeliveryOpen, nextDeliveryStatus,
   normalizePhone,
@@ -36,6 +47,11 @@ import {
   computeDre, computeSalesByChannel, financePeriod, zonedDateStr,
   type FinancePeriod,
 } from "./finance.js";
+import {
+  REPORT_CSV_KINDS, buildAccountantPackage, buildReportCsv,
+  buildZip, computeOwnerReports, previousPeriodOf,
+  type ReportCsvKind,
+} from "./reports.js";
 import { LogEmailAdapter, type EmailAdapter } from "./email.js";
 import {
   GoogleAuthError, GoogleIdTokenVerifier, buildGoogleAuthorizeUrl,
@@ -61,9 +77,13 @@ import {
   DELIVERY_STATUSES, DENSITIES, FISCAL_DOCUMENT_TYPES, INGREDIENT_UNITS,
   MAX_CENTS, STOCK_MOVEMENT_TYPES, SUBSCRIPTION_STATUSES,
   INTEGRATION_TYPES, ITEM_STATUSES, MENU_MODES,
+  PIZZA_PRICING_MODES, PRODUCT_KINDS,
   ORDER_STATUSES, ORDER_TYPES, PAYMENT_METHODS, PRINT_JOB_KINDS,
   PRINT_JOB_STATUSES, ROLES, STATIONS, TABLE_SHAPES,
   TABLE_STATUSES, TENANT_STATUSES, THEME_PREFERENCES,
+  ACTIVE_WAITLIST_STATUSES, RESERVATION_STATUSES, WAITLIST_STATUSES,
+  BENEFIT_CHANNELS, ADJUSTMENT_REASON_CODES,
+  ADJUSTMENT_REASON_LABELS, ORDER_NOT_OPEN_MSG,
   tenantSettingsDefaults, userPreferencesDefaults,
   type AdminTenantPatch, type Area, type CashMovement, type CashSession,
   type Category, type DashboardRange, type MemberInvite,
@@ -84,10 +104,18 @@ import {
   type DeliveryChannelType, type DeliveryOrderView, type DeliveryStatus,
   type FinancialEntry, type Ingredient, type IngredientUnit,
   type OrderItemInput, type RecipeItemView, type StockMovement,
+  type ComboDefinition, type ModifierGroup, type ModifierOption,
+  type PizzaPricingMode, type ProductKind,
   type StockMovementType,
   type BillingMethod, type InvoiceStatus, type Plan, type PlanFeature,
   type PlatformAuditEntry, type Subscription, type SubscriptionInvoice,
   type SubscriptionStatus, type TenantNote,
+  type GuestNotification, type Reservation, type ReservationSettings,
+  type ReservationStatus, type WaitlistEntry, type WaitlistStatus,
+  type BenefitChannel, type BenefitQuote, type Coupon,
+  type LoyaltyAccount, type LoyaltyMovement, type LoyaltySettings,
+  type OrderBenefitsInput, type AdjustmentInput,
+  type AdjustmentReasonCode,
 } from "./store.js";
 
 /**
@@ -281,6 +309,10 @@ const publicImageUrlSchema = (field: string) =>
     .nullable().optional();
 const imageUrlSchema = publicImageUrlSchema("imageUrl");
 const menuModeSchema = z.enum(MENU_MODES as [MenuMode, ...MenuMode[]]);
+const productKindSchema = z.enum(
+  PRODUCT_KINDS as [ProductKind, ...ProductKind[]]);
+const pizzaPricingModeSchema = z.enum(
+  PIZZA_PRICING_MODES as [PizzaPricingMode, ...PizzaPricingMode[]]);
 const createProductSchema = z.object({
   name: productNameSchema,
   description: z.string().trim().max(2000).nullable().optional(),
@@ -291,6 +323,8 @@ const createProductSchema = z.object({
   active: z.boolean().optional(),
   imageUrl: imageUrlSchema,
   ncm: ncmSchema, cfop: cfopSchema, csosn: csosnSchema,
+  kind: productKindSchema.optional(),
+  pizzaPricingMode: pizzaPricingModeSchema.nullable().optional(),
 });
 const patchProductSchema = nonEmptyPatch({
   name: productNameSchema.optional(),
@@ -301,6 +335,8 @@ const patchProductSchema = nonEmptyPatch({
   active: z.boolean().optional(),
   imageUrl: imageUrlSchema,
   ncm: ncmSchema, cfop: cfopSchema, csosn: csosnSchema,
+  kind: productKindSchema.optional(),
+  pizzaPricingMode: pizzaPricingModeSchema.nullable().optional(),
 });
 const listProductsQuerySchema = z.object({
   categoryId: uuidSchema.optional(),
@@ -364,15 +400,56 @@ const listOrdersQuerySchema = z.object({
   status: z.enum(ORDER_STATUSES as ["open", "closed", "cancelled"])
     .optional(),
 });
+/** Escolhas do item (0016): só ids/qtd — preço é do servidor. */
+const itemSelectionSchema = z.object({
+  modifiers: z.array(z.object({
+    optionId: uuidSchema,
+    quantity: z.number().int().min(1).max(99).optional(),
+  }).strict()).max(50).optional(),
+  comboChoices: z.array(z.object({
+    slotId: uuidSchema,
+    productId: uuidSchema,
+    quantity: z.number().int().min(1).max(99).optional(),
+  }).strict()).max(50).optional(),
+  pizza: z.object({
+    secondFlavorProductId: uuidSchema,
+    firstNote: z.string().trim().max(500).nullable().optional(),
+    secondNote: z.string().trim().max(500).nullable().optional(),
+  }).strict().nullable().optional(),
+}).strict();
+type ItemSelection = z.infer<typeof itemSelectionSchema>;
 const addItemSchema = z.object({
   productId: uuidSchema,
   quantity: quantitySchema,
   note: noteSchema,
+  selection: itemSelectionSchema.optional(),
 });
 const transferOrderSchema = z.object({ tableId: uuidSchema });
+// Motivo de cancelamento/desconto (0019): código da lista e/ou
+// texto livre. `reason` é o campo legado (texto livre) e continua
+// aceito. A exigência (quando é obrigatório) é da rota, que conhece
+// o limite configurado e o estado da comanda/item.
+const reasonCodeSchema = z.enum(
+  ADJUSTMENT_REASON_CODES as
+    [AdjustmentReasonCode, ...AdjustmentReasonCode[]]);
 const closeOrderSchema = z.object({
   discountPercent: percentSchema.nullable().optional(),
   discountCents: moneyCentsSchema.nullable().optional(),
+  // Motivo do desconto MANUAL (0019): obrigatório acima do limite
+  // configurado nas configurações; opcional abaixo dele.
+  discountReasonCode: reasonCodeSchema.nullable().optional(),
+  discountReasonText: z.string().trim().max(500).nullable().optional(),
+  // Fidelidade (0018): telefone identifica p/ ganhar pontos;
+  // cupom/resgate são validados no servidor no fechamento.
+  customerPhone: z.string().trim().min(8).max(20)
+    .nullable().optional(),
+  customerName: z.string().trim().min(1).max(120)
+    .nullable().optional(),
+  customerBirthday: z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
+    .nullable().optional(),
+  couponCode: z.string().trim().min(3).max(40)
+    .nullable().optional(),
+  redeemPoints: z.number().int().min(0).max(10_000_000).optional(),
   serviceFeePercent: percentSchema.nullable().optional(),
   splitCount: z.number().int().min(1).max(100).optional(),
   payments: z.array(z.object({
@@ -385,9 +462,95 @@ const closeOrderSchema = z.object({
     authCode: z.string().trim().min(1).max(60).nullable().optional(),
   })).max(20).optional(),
 });
+const reasonFields = {
+  reasonCode: reasonCodeSchema.nullable().optional(),
+  reasonText: z.string().trim().max(500).nullable().optional(),
+};
 const cancelOrderSchema = z.object({
   reason: z.string().trim().max(500).nullable().optional(),
+  ...reasonFields,
 });
+const cancelItemSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+  ...reasonFields,
+});
+
+// ---- Offline-first (0015): sincronização da fila local do PDV ----
+// Só as operações que funcionam sem conexão: abrir comanda
+// (mesa/balcão), lançar item, pedir conta e fechar com pagamento
+// em dinheiro/manual ("other"). Pix/TEF/fiscal/delivery externo/
+// câmera NÃO entram: exigem provedor/rede e são recusados aqui.
+const syncOrderRefSchema = z.object({
+  // Comanda que já existia no servidor…
+  orderId: uuidSchema.optional(),
+  // …ou comanda aberta offline, referenciada pela operação de
+  // abertura dela (o servidor resolve pelo resultado gravado).
+  orderClientOperationId: uuidSchema.optional(),
+}).refine(
+  (v) => Boolean(v.orderId) !== Boolean(v.orderClientOperationId),
+  "Informe orderId ou orderClientOperationId (um dos dois)");
+const syncOperationSchema = z.object({
+  clientOperationId: uuidSchema,
+  kind: z.enum([
+    "order.create", "order.add_item",
+    "order.request_bill", "order.close",
+  ]),
+  // Validado por kind na execução (payload inválido rejeita só
+  // aquela operação, não o lote inteiro).
+  payload: z.record(z.string(), z.unknown()),
+  clientCreatedAt: z.iso.datetime({ offset: true })
+    .nullable().optional(),
+  /** Quem lançou offline (pode diferir de quem sincroniza). */
+  createdByUserId: uuidSchema.nullable().optional(),
+}).strict();
+const syncBatchSchema = z.object({
+  operations: z.array(syncOperationSchema).min(1).max(100),
+}).strict();
+const syncCreateOrderSchema = z.object({
+  type: z.enum(["table", "counter"]),
+  tableId: uuidSchema.nullable().optional(),
+  customerName: z.string().trim().min(1).max(120).nullable().optional(),
+}).strict();
+const syncAddItemSchema = syncOrderRefSchema.extend({
+  productId: uuidSchema,
+  quantity: quantitySchema,
+  note: noteSchema,
+  // Escolhas feitas offline: servidor valida e precifica na
+  // sincronização (preço pode ter mudado; vale o do catálogo).
+  selection: itemSelectionSchema.optional(),
+}).strict();
+const syncRequestBillSchema = syncOrderRefSchema.extend({
+  splitCount: z.number().int().min(1).max(100).optional(),
+}).strict();
+const syncCloseOrderSchema = syncOrderRefSchema.extend({
+  discountPercent: percentSchema.nullable().optional(),
+  discountCents: moneyCentsSchema.nullable().optional(),
+  discountReasonCode: reasonCodeSchema.nullable().optional(),
+  discountReasonText: z.string().trim().max(500).nullable().optional(),
+  // Telefone offline só identifica p/ ganhar pontos na
+  // sincronização; cupom/resgate offline NÃO valida (0018): se
+  // vierem, a operação é rejeitada com aviso p/ revisão.
+  customerPhone: z.string().trim().min(8).max(20)
+    .nullable().optional(),
+  customerName: z.string().trim().min(1).max(120)
+    .nullable().optional(),
+  couponCode: z.string().trim().min(3).max(40)
+    .nullable().optional(),
+  redeemPoints: z.number().int().min(0).max(10_000_000).optional(),
+  serviceFeePercent: percentSchema.nullable().optional(),
+  splitCount: z.number().int().min(1).max(100).optional(),
+  // Offline só dinheiro/manual: pix/card aqui é rejeitado.
+  payments: z.array(z.object({
+    method: z.enum(["cash", "other"]),
+    amountCents: z.number().int().min(1).max(2_147_483_647),
+  }).strict()).max(20).optional(),
+  /**
+   * O operador fechou offline com itens ainda não entregues no
+   * sistema (cliente pagou e saiu durante a queda): ao sincronizar,
+   * os itens são marcados entregues antes de fechar, com auditoria.
+   */
+  deliverPendingItems: z.boolean().optional(),
+}).strict();
 const kdsQuerySchema = z.object({
   station: stationSchema.optional(),
   status: z.string().trim().max(100).optional(),
@@ -410,6 +573,7 @@ const publicOrderSchema = z.object({
     productId: uuidSchema,
     quantity: quantitySchema,
     note: noteSchema,
+    selection: itemSelectionSchema.optional(),
   })).min(1).max(50),
 });
 const publicCallSchema = z.object({
@@ -653,6 +817,12 @@ const putTenantSettingsSchema = z.object({
     .nullable().optional(),
   menuMode: menuModeSchema.optional(),
   pinAutoLockMinutes: z.number().int().min(0).max(60).optional(),
+  pizzaPricingMode: pizzaPricingModeSchema.optional(),
+  // Limite do desconto manual que exige motivo (0019).
+  discountReasonThresholdPercent: z.number().finite().min(0).max(100)
+    .optional(),
+  discountReasonThresholdCents: z.number().int().min(0)
+    .max(2_147_483_647).nullable().optional(),
 }).strict();
 const putUserPreferencesSchema = z.object({
   theme: themeSchema.optional(),
@@ -752,6 +922,18 @@ const iso = (d: Date | null) => (d ? d.toISOString() : null);
 const publicOrderItem = (i: OrderItem) => ({
   id: i.id, orderId: i.orderId, productId: i.productId,
   productName: i.productName, unitPriceCents: i.unitPriceCents,
+  basePriceCents: i.basePriceCents,
+  modifiers: i.modifiers.map((m) => ({
+    id: m.id, optionId: m.optionId, groupId: m.groupId,
+    groupName: m.groupName, optionName: m.optionName,
+    priceCents: m.priceCents, quantity: m.quantity,
+  })),
+  components: i.components.map((c) => ({
+    id: c.id, kind: c.kind, slotId: c.slotId, slotName: c.slotName,
+    productId: c.productId, productName: c.productName,
+    quantity: c.quantity, unitPriceCents: c.unitPriceCents,
+    extraPriceCents: c.extraPriceCents, note: c.note,
+  })),
   quantity: i.quantity, note: i.note, station: i.station,
   status: i.status, source: i.source, authorName: i.authorName,
   ncm: i.ncm, cfop: i.cfop, csosn: i.csosn,
@@ -818,15 +1000,19 @@ const publicOrderSummary = (v: OrderView) => ({
   customerName: v.order.customerName, waiterId: v.order.waiterId,
   openedAt: v.order.openedAt.toISOString(), closedAt: iso(v.order.closedAt),
   itemCount: v.itemCount,
+  // Aberta com benefício aplicado: total já vem com o desconto.
   totalCents: v.order.status === "closed"
-    ? v.order.totalCents : v.itemsSubtotalCents,
+    ? v.order.totalCents
+    : Math.max(0, v.itemsSubtotalCents - v.order.discountCents),
   billRequestedAt: iso(v.order.billRequestedAt),
 });
 const publicOrderDetail = (v: OrderDetailView) => {
   const o = v.order;
   const subtotalCents = o.status === "closed"
     ? o.subtotalCents : v.itemsSubtotalCents;
-  const totalCents = o.status === "closed" ? o.totalCents : subtotalCents;
+  const totalCents = o.status === "closed"
+    ? o.totalCents
+    : Math.max(0, subtotalCents - o.discountCents);
   // Pagamento estornado (reversedAt) não conta como pago.
   const paidCents = v.payments
     .filter((p) => p.reversedAt === null)
@@ -836,6 +1022,16 @@ const publicOrderDetail = (v: OrderDetailView) => {
     items: v.items.map(publicOrderItem),
     payments: v.payments.map(publicPayment),
     discountCents: o.discountCents, discountPercent: o.discountPercent,
+    // Snapshot de fidelidade/cupom (0018); manual é o restante.
+    customerPhone: o.customerPhone,
+    couponCode: o.couponCode,
+    couponDiscountCents: o.couponDiscountCents,
+    loyaltyPointsRedeemed: o.loyaltyPointsRedeemed,
+    loyaltyDiscountCents: o.loyaltyDiscountCents,
+    loyaltyPointsEarned: o.loyaltyPointsEarned,
+    manualDiscountCents: Math.max(0, o.discountCents -
+      o.couponDiscountCents - o.loyaltyDiscountCents),
+    ...(v.loyalty ? { loyalty: v.loyalty } : {}),
     serviceFeePercent: o.serviceFeePercent,
     serviceFeeCents: o.serviceFeeCents,
     subtotalCents, totalCents, paidCents,
@@ -893,6 +1089,11 @@ const publicTenantSettings = (
   suggestedTipPercent: s.suggestedTipPercent,
   menuMode: s.menuMode,
   pinAutoLockMinutes: s.pinAutoLockMinutes ?? 5,
+  pizzaPricingMode: s.pizzaPricingMode ?? "highest",
+  discountReasonThresholdPercent:
+    s.discountReasonThresholdPercent ?? 10,
+  discountReasonThresholdCents:
+    s.discountReasonThresholdCents ?? null,
 });
 const publicUserPreferences = (
   p: Omit<UserPreferences, "updatedAt">,
@@ -911,8 +1112,51 @@ const publicProduct = (p: Product) => ({
   description: p.description, priceCents: p.priceCents, station: p.station,
   active: p.active, imageUrl: p.imageUrl,
   ncm: p.ncm, cfop: p.cfop, csosn: p.csosn,
+  kind: p.kind, pizzaPricingMode: p.pizzaPricingMode,
   createdAt: p.createdAt.toISOString(), updatedAt: p.updatedAt.toISOString(),
 });
+const publicModifierOption = (o: ModifierOption) => ({
+  id: o.id, groupId: o.groupId, name: o.name,
+  priceCents: o.priceCents, sortOrder: o.sortOrder, active: o.active,
+  createdAt: o.createdAt.toISOString(), updatedAt: o.updatedAt.toISOString(),
+});
+const publicModifierGroup = (g: ModifierGroup) => ({
+  id: g.id, name: g.name, required: g.required,
+  minSelect: g.minSelect, maxSelect: g.maxSelect,
+  sortOrder: g.sortOrder, active: g.active,
+  productIds: g.productIds, categoryIds: g.categoryIds,
+  options: g.options.map(publicModifierOption),
+  createdAt: g.createdAt.toISOString(), updatedAt: g.updatedAt.toISOString(),
+});
+/** Grupo como o lançamento enxerga (só opções ativas). */
+const publicEffectiveGroup = (g: ModifierGroup) => ({
+  id: g.id, name: g.name, required: g.required,
+  minSelect: g.minSelect, maxSelect: g.maxSelect,
+  sortOrder: g.sortOrder,
+  options: g.options.filter((o) => o.active).map((o) => ({
+    id: o.id, name: o.name, priceCents: o.priceCents,
+    sortOrder: o.sortOrder,
+  })),
+});
+const publicComboDefinition = (d: ComboDefinition | null) => d === null
+  ? null : {
+    productId: d.productId,
+    components: d.components.map((c) => ({
+      id: c.id, componentProductId: c.componentProductId,
+      componentName: c.componentName, quantity: c.quantity,
+      sortOrder: c.sortOrder,
+    })),
+    slots: d.slots.map((sl) => ({
+      id: sl.id, name: sl.name, required: sl.required,
+      minSelect: sl.minSelect, maxSelect: sl.maxSelect,
+      sortOrder: sl.sortOrder,
+      options: sl.options.map((o) => ({
+        id: o.id, componentProductId: o.componentProductId,
+        componentName: o.componentName, quantity: o.quantity,
+        extraPriceCents: o.extraPriceCents, sortOrder: o.sortOrder,
+      })),
+    })),
+  };
 const publicArea = (a: Area) => ({
   id: a.id, name: a.name, sortOrder: a.sortOrder, tableCount: a.tableCount,
   createdAt: a.createdAt.toISOString(), updatedAt: a.updatedAt.toISOString(),
@@ -1039,6 +1283,8 @@ const advanceDeliverySchema = z.object({
 }).strict();
 const cancelDeliverySchema = z.object({
   reason: z.string().trim().max(500).nullable().optional(),
+  reasonCode: reasonCodeSchema.nullable().optional(),
+  reasonText: z.string().trim().max(500).nullable().optional(),
 }).strict();
 const channelItemSchema = z.object({
   externalId: z.string().trim().min(1).max(200).optional(),
@@ -1078,6 +1324,14 @@ const simulatorDeliverySchema = z.object({
 const publicDeliveryOrderSchema = z.object({
   name: nameSchema,
   phone: phoneSchema,
+  // Fidelidade (0018): resgate exige o código de acesso do cliente.
+  couponCode: z.string().trim().min(3).max(40)
+    .nullable().optional(),
+  redeemPoints: z.number().int().min(0).max(10_000_000).optional(),
+  loyaltyCode: z.string().trim().min(4).max(20)
+    .nullable().optional(),
+  birthday: z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
+    .nullable().optional(),
   fulfillment: z.enum(["delivery", "pickup"]).optional(),
   address: addressSchema.optional(),
   paymentMethod: paymentMethodSchema.optional(),
@@ -1086,6 +1340,7 @@ const publicDeliveryOrderSchema = z.object({
     productId: uuidSchema,
     quantity: quantitySchema,
     note: noteSchema,
+    selection: itemSelectionSchema.optional(),
   }).strict()).min(1).max(50),
 }).strict();
 
@@ -1132,6 +1387,55 @@ const putRecipeSchema = z.object({
     ingredientId: uuidSchema,
     quantity: z.number().finite().positive().max(1_000_000_000),
   }).strict()).max(100),
+}).strict();
+// ---- Adicionais/opções/combos (0016): gestão owner/manager ----
+const selectCountSchema = z.number().int().min(0).max(99);
+const modifierGroupShape = {
+  name: z.string().trim().min(1).max(80),
+  required: z.boolean().optional(),
+  minSelect: selectCountSchema.optional(),
+  maxSelect: z.number().int().min(1).max(99).nullable().optional(),
+  sortOrder: sortOrderSchema.optional(),
+  active: z.boolean().optional(),
+  productIds: z.array(uuidSchema).max(500).optional(),
+  categoryIds: z.array(uuidSchema).max(500).optional(),
+};
+const createModifierGroupSchema = z.object(modifierGroupShape).strict();
+const patchModifierGroupSchema = z.object({
+  ...modifierGroupShape,
+  name: modifierGroupShape.name.optional(),
+}).strict().refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const modifierOptionShape = {
+  name: z.string().trim().min(1).max(120),
+  priceCents: moneyCentsSchema.optional(),
+  sortOrder: sortOrderSchema.optional(),
+  active: z.boolean().optional(),
+};
+const createModifierOptionSchema = z.object(modifierOptionShape).strict();
+const patchModifierOptionSchema = z.object({
+  ...modifierOptionShape,
+  name: modifierOptionShape.name.optional(),
+}).strict().refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const putComboSchema = z.object({
+  components: z.array(z.object({
+    componentProductId: uuidSchema,
+    quantity: z.number().int().min(1).max(99).optional(),
+  }).strict()).max(50).optional(),
+  slots: z.array(z.object({
+    name: z.string().trim().min(1).max(80),
+    required: z.boolean().optional(),
+    minSelect: selectCountSchema.optional(),
+    maxSelect: z.number().int().min(1).max(99).nullable().optional(),
+    options: z.array(z.object({
+      componentProductId: uuidSchema,
+      quantity: z.number().int().min(1).max(99).optional(),
+      extraPriceCents: moneyCentsSchema.optional(),
+    }).strict()).min(1).max(50),
+  }).strict()).max(20).optional(),
 }).strict();
 const listStockMovementsQuerySchema = z.object({
   ingredientId: uuidSchema.optional(),
@@ -1188,6 +1492,375 @@ const financePeriodQuerySchema = z.object({
     .refine(isValidTimeZone, "Fuso horário inválido").optional(),
 });
 
+// ---- Reservas e fila de espera (migration 0017, item 3) ----
+// Configurar: owner/manager. Operar: owner/manager/cashier/waiter
+// (ORDER_STAFF). Cozinha sem acesso (403). Link público por token
+// opaco (hash no banco) p/ reservar e entrar na fila da porta;
+// acompanhamento por tracking token próprio. Avisos ao cliente são
+// do adaptador SIMULADO (guest_notifications), nunca envio real.
+const partySizeSchema = z.number().int().min(1).max(500);
+const guestNotesSchema = z.string().trim().max(500).optional();
+const reservedAtSchema = z.string().trim().min(10).max(40)
+  .refine((v) => !Number.isNaN(Date.parse(v)), "Data/hora inválida")
+  .transform((v) => new Date(v));
+const reservationStatusSchema = z.enum(
+  RESERVATION_STATUSES as [ReservationStatus, ...ReservationStatus[]]);
+const waitlistStatusSchema = z.enum(
+  WAITLIST_STATUSES as [WaitlistStatus, ...WaitlistStatus[]]);
+const putReservationConfigSchema = z.object({
+  reservationsEnabled: z.boolean().optional(),
+  waitlistEnabled: z.boolean().optional(),
+  autoConfirm: z.boolean().optional(),
+  capacityPeople: z.number().int().min(1).max(10_000).optional(),
+  slotMinutes: z.number().int().min(5).max(240).optional(),
+  opensAt: hhmmSchema.optional(),
+  closesAt: hhmmSchema.optional(),
+  timezone: z.string().trim().min(1).max(64)
+    .refine(isValidTimeZone, "Fuso horário inválido").optional(),
+  minAdvanceMinutes: z.number().int().min(0).max(10_080).optional(),
+  maxAdvanceDays: z.number().int().min(1).max(365).optional(),
+  durationMinutes: z.number().int().min(15).max(720).optional(),
+  toleranceMinutes: z.number().int().min(0).max(240).optional(),
+  maxPartySize: partySizeSchema.optional(),
+  reminderMinutesBefore: z.number().int().min(0).max(10_080).optional(),
+  waitlistAvgTurnMinutes: z.number().int().min(5).max(720).optional(),
+}).strict().refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const createReservationSchema = z.object({
+  name: nameSchema,
+  phone: phoneSchema,
+  partySize: partySizeSchema,
+  reservedAt: reservedAtSchema,
+  notes: guestNotesSchema,
+  tableId: uuidSchema.nullable().optional(),
+  status: z.enum(["pendente", "confirmada"]).optional(),
+  // Furar a capacidade da janela: só owner/manager (checado na rota).
+  overrideCapacity: z.boolean().optional(),
+}).strict();
+const patchReservationSchema = z.object({
+  name: nameSchema.optional(),
+  phone: phoneSchema.optional(),
+  partySize: partySizeSchema.optional(),
+  reservedAt: reservedAtSchema.optional(),
+  notes: guestNotesSchema,
+  tableId: uuidSchema.nullable().optional(),
+  overrideCapacity: z.boolean().optional(),
+}).strict().refine(
+  (obj) => Object.entries(obj).some(
+    ([k, v]) => k !== "overrideCapacity" && v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const listReservationsQuerySchema = z.object({
+  date: dateStrSchema.optional(),
+  from: dateStrSchema.optional(),
+  to: dateStrSchema.optional(),
+  status: z.enum(["pendente", "confirmada", "sentada", "no_show",
+                  "cancelada", "all"]).optional(),
+}).strict();
+const seatGuestSchema = z.object({
+  tableId: uuidSchema.optional(),
+}).strict();
+const cancelGuestSchema = z.object({
+  reason: z.string().trim().max(500).nullable().optional(),
+}).strict();
+const noShowSchema = z.object({
+  force: z.boolean().optional(),
+}).strict();
+const createWaitlistSchema = z.object({
+  name: nameSchema,
+  phone: phoneSchema.nullable().optional(),
+  partySize: partySizeSchema,
+  notes: guestNotesSchema,
+}).strict();
+const patchWaitlistSchema = z.object({
+  name: nameSchema.optional(),
+  phone: phoneSchema.nullable().optional(),
+  partySize: partySizeSchema.optional(),
+  notes: guestNotesSchema,
+}).strict().refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const listWaitlistQuerySchema = z.object({
+  includeFinished: z.enum(["true", "false"]).optional(),
+}).strict();
+const callNextSchema = z.object({
+  // Mesa que vagou (ex.: alerta mesa_vaga): contexto p/ auditoria;
+  // quem senta onde é decisão da equipe no passo seguinte.
+  tableId: uuidSchema.optional(),
+}).strict();
+const publicReservationSchema = z.object({
+  name: nameSchema,
+  phone: phoneSchema,
+  partySize: partySizeSchema,
+  reservedAt: reservedAtSchema,
+  notes: guestNotesSchema,
+}).strict();
+const publicWaitlistSchema = z.object({
+  name: nameSchema,
+  phone: phoneSchema,
+  partySize: partySizeSchema,
+  notes: guestNotesSchema,
+}).strict();
+const availabilityQuerySchema = z.object({
+  date: dateStrSchema,
+  partySize: z.coerce.number().int().min(1).max(500).optional(),
+}).strict();
+
+// ---- Fidelidade e cupons (migration 0018, item 4) ----
+// Gerir (config/cupons/clientes/ajuste/sumidos/link): owner/manager
+// com senha completa. Aplicar (preview/benefício na comanda):
+// owner/manager/cashier/waiter. Cozinha sem acesso (403). Saldo só
+// com telefone + código de acesso (link público) — nunca só telefone.
+const birthdaySchema = dateStrSchema.refine((value) => {
+  const year = Number(value.slice(0, 4));
+  return year >= 1900 && year <= new Date().getFullYear();
+}, "Aniversário inválido");
+const couponCodeSchema = z.string().trim().min(3).max(40)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/,
+    "Código do cupom só pode ter letras, números, hífen e underline");
+const benefitChannelSchema = z.enum(
+  BENEFIT_CHANNELS as [BenefitChannel, ...BenefitChannel[]]);
+const putLoyaltyConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  pointsPerReal: z.number().finite().min(0.01).max(1000).optional(),
+  pointValueCents: z.number().int().min(1).max(100_000).optional(),
+  minRedeemPoints: z.number().int().min(1).max(10_000_000).optional(),
+  pointsExpiryDays: z.number().int().min(1).max(3650)
+    .nullable().optional(),
+  allowCombineCouponPoints: z.boolean().optional(),
+}).strict().refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const couponFieldsSchema = {
+  code: couponCodeSchema,
+  description: z.string().trim().max(500).optional(),
+  discountType: z.enum(["percent", "fixed"]),
+  discountValue: z.number().finite().positive().max(2_147_483_647),
+  minOrderCents: moneyCentsSchema.optional(),
+  startsAt: reservedAtSchema.nullable().optional(),
+  endsAt: reservedAtSchema.nullable().optional(),
+  totalLimit: z.number().int().min(1).max(10_000_000)
+    .nullable().optional(),
+  perCustomerLimit: z.number().int().min(1).max(10_000_000)
+    .nullable().optional(),
+  firstPurchaseOnly: z.boolean().optional(),
+  birthdayOnly: z.boolean().optional(),
+  birthdayWindow: z.enum(["day", "month"]).optional(),
+  channels: z.array(benefitChannelSchema).min(1).max(3).optional(),
+  restrictedPhone: phoneSchema.nullable().optional(),
+  active: z.boolean().optional(),
+};
+function checkCouponValues(
+  value: { discountType?: string; discountValue?: number;
+           startsAt?: Date | null; endsAt?: Date | null },
+  ctx: z.RefinementCtx,
+) {
+  if (value.discountType === "percent" &&
+      value.discountValue !== undefined &&
+      value.discountValue > 100)
+    ctx.addIssue({ code: "custom", path: ["discountValue"],
+      message: "Cupom percentual vai até 100%" });
+  if (value.startsAt && value.endsAt &&
+      value.endsAt <= value.startsAt)
+    ctx.addIssue({ code: "custom", path: ["endsAt"],
+      message: "Validade final precisa ser depois do início" });
+}
+const createCouponSchema = z.object(couponFieldsSchema).strict()
+  .superRefine(checkCouponValues);
+const patchCouponSchema = z.object({
+  ...couponFieldsSchema,
+  code: couponCodeSchema.optional(),
+  discountType: z.enum(["percent", "fixed"]).optional(),
+  discountValue: z.number().finite().positive()
+    .max(2_147_483_647).optional(),
+}).strict().superRefine(checkCouponValues).refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const createLoyaltyAccountSchema = z.object({
+  phone: phoneSchema,
+  name: nameSchema.nullable().optional(),
+  birthday: birthdaySchema.nullable().optional(),
+}).strict();
+const patchLoyaltyAccountSchema = z.object({
+  name: nameSchema.nullable().optional(),
+  birthday: birthdaySchema.nullable().optional(),
+}).strict().refine(
+  (obj) => Object.values(obj).some((v) => v !== undefined),
+  { message: "Informe ao menos um campo para atualizar" });
+const adjustPointsSchema = z.object({
+  points: z.number().int().min(-10_000_000).max(10_000_000)
+    .refine((v) => v !== 0, "Informe quantos pontos ajustar"),
+  reason: z.string().trim().min(3).max(500),
+}).strict();
+const listLoyaltyAccountsQuerySchema = z.object({
+  q: z.string().trim().max(200).optional(),
+}).strict();
+const lapsedQuerySchema = z.object({
+  days: z.coerce.number().int().min(1).max(3650).optional(),
+}).strict();
+const returnCouponSchema = z.object({
+  discountType: z.enum(["percent", "fixed"]).optional(),
+  discountValue: z.number().finite().positive()
+    .max(2_147_483_647).optional(),
+  minOrderCents: moneyCentsSchema.optional(),
+  validDays: z.number().int().min(1).max(365).optional(),
+  channels: z.array(benefitChannelSchema).min(1).max(3).optional(),
+}).strict().superRefine(checkCouponValues);
+const benefitRequestSchema = z.object({
+  phone: phoneSchema.nullable().optional(),
+  name: nameSchema.nullable().optional(),
+  birthday: birthdaySchema.nullable().optional(),
+  couponCode: couponCodeSchema.nullable().optional(),
+  redeemPoints: z.number().int().min(0).max(10_000_000).optional(),
+}).strict();
+const previewBenefitsSchema = benefitRequestSchema.extend({
+  orderId: uuidSchema.optional(),
+  subtotalCents: moneyCentsSchema.optional(),
+  channel: benefitChannelSchema.optional(),
+}).strict();
+const identifyCustomerSchema = z.object({
+  phone: phoneSchema,
+  name: nameSchema.nullable().optional(),
+  birthday: birthdaySchema.nullable().optional(),
+}).strict();
+const publicBalanceSchema = z.object({
+  phone: phoneSchema,
+  code: z.string().trim().min(4).max(20),
+}).strict();
+const publicBenefitSchema = benefitRequestSchema.extend({
+  // Código de acesso: obrigatório p/ resgatar pontos no público.
+  loyaltyCode: z.string().trim().min(4).max(20)
+    .nullable().optional(),
+}).strict();
+
+/** Config sem hash do token; hasPublicToken diz se o link existe. */
+const publicLoyaltyConfig = (s: LoyaltyConfig) => ({
+  enabled: s.enabled,
+  pointsPerReal: s.pointsPerReal,
+  pointValueCents: s.pointValueCents,
+  minRedeemPoints: s.minRedeemPoints,
+  pointsExpiryDays: s.pointsExpiryDays,
+  allowCombineCouponPoints: s.allowCombineCouponPoints,
+  hasPublicToken: Boolean(s.publicTokenHash),
+});
+/** Subconjunto público das regras (cardápio/delivery/link de saldo). */
+const publicLoyaltyRules = (s: LoyaltyConfig) => ({
+  enabled: s.enabled,
+  pointsPerReal: s.pointsPerReal,
+  pointValueCents: s.pointValueCents,
+  minRedeemPoints: s.minRedeemPoints,
+  pointsExpiryDays: s.pointsExpiryDays,
+  allowCombineCouponPoints: s.allowCombineCouponPoints,
+});
+const publicCoupon = (c: Coupon) => ({
+  id: c.id, code: c.code, description: c.description,
+  discountType: c.discountType, discountValue: c.discountValue,
+  minOrderCents: c.minOrderCents,
+  startsAt: iso(c.startsAt), endsAt: iso(c.endsAt),
+  totalLimit: c.totalLimit, perCustomerLimit: c.perCustomerLimit,
+  firstPurchaseOnly: c.firstPurchaseOnly,
+  birthdayOnly: c.birthdayOnly, birthdayWindow: c.birthdayWindow,
+  channels: c.channels, restrictedPhone: c.restrictedPhone,
+  active: c.active, redemptionCount: c.redemptionCount,
+  createdAt: c.createdAt.toISOString(),
+  updatedAt: c.updatedAt.toISOString(),
+});
+const publicLoyaltyAccount = (a: LoyaltyAccount) => ({
+  id: a.id, phone: a.phone, name: a.name, birthday: a.birthday,
+  pointsBalance: a.pointsBalance,
+  totalSpentCents: a.totalSpentCents,
+  purchasesCount: a.purchasesCount,
+  lastPurchaseAt: iso(a.lastPurchaseAt),
+  hasAccessCode: Boolean(a.accessCodeHash),
+  createdAt: a.createdAt.toISOString(),
+  updatedAt: a.updatedAt.toISOString(),
+});
+const publicLoyaltyMovement = (m: LoyaltyMovement) => ({
+  id: m.id, accountId: m.accountId, orderId: m.orderId,
+  type: m.type, points: m.points, balanceAfter: m.balanceAfter,
+  remainingPoints: m.remainingPoints,
+  expiresAt: iso(m.expiresAt), reason: m.reason,
+  createdBy: m.createdBy, createdAt: m.createdAt.toISOString(),
+});
+const publicBenefitQuote = (q: BenefitQuote) => ({
+  coupon: q.coupon,
+  redeemPoints: q.redeemPoints,
+  loyaltyDiscountCents: q.loyaltyDiscountCents,
+  totalDiscountCents: q.totalDiscountCents,
+  account: q.account,
+});
+
+/** Config sem o hash do token; hasPublicToken diz se o link existe. */
+const publicReservationConfig = (s: ReservationConfig) => ({
+  reservationsEnabled: s.reservationsEnabled,
+  waitlistEnabled: s.waitlistEnabled,
+  autoConfirm: s.autoConfirm,
+  capacityPeople: s.capacityPeople,
+  slotMinutes: s.slotMinutes,
+  opensAt: s.opensAt,
+  closesAt: s.closesAt,
+  timezone: s.timezone,
+  minAdvanceMinutes: s.minAdvanceMinutes,
+  maxAdvanceDays: s.maxAdvanceDays,
+  durationMinutes: s.durationMinutes,
+  toleranceMinutes: s.toleranceMinutes,
+  maxPartySize: s.maxPartySize,
+  reminderMinutesBefore: s.reminderMinutesBefore,
+  waitlistAvgTurnMinutes: s.waitlistAvgTurnMinutes,
+  hasPublicToken: Boolean(s.publicTokenHash),
+});
+const publicGuestNotification = (n: GuestNotification) => ({
+  id: n.id, kind: n.kind, channel: n.channel, status: n.status,
+  simulated: true, message: n.message,
+  scheduledAt: iso(n.scheduledAt), recordedAt: iso(n.recordedAt),
+  createdAt: n.createdAt.toISOString(),
+});
+interface ReservationViewCtx {
+  tableLabel: string | null;
+  now: Date;
+  toleranceMinutes: number;
+  reminder: GuestNotification | null;
+}
+const publicReservation = (r: Reservation, ctx: ReservationViewCtx) => ({
+  id: r.id, code: r.code, status: r.status,
+  customerName: r.customerName, phone: r.phone,
+  partySize: r.partySize,
+  reservedAt: r.reservedAt.toISOString(),
+  tableId: r.tableId, tableLabel: ctx.tableLabel, orderId: r.orderId,
+  notes: r.notes, source: r.source,
+  // Atrasado: horário + tolerância já passaram e ninguém sentou.
+  late: (r.status === "pendente" || r.status === "confirmada") &&
+    ctx.now.getTime() >
+      r.reservedAt.getTime() + ctx.toleranceMinutes * 60_000,
+  reminder: ctx.reminder ? {
+    status: ctx.reminder.status, simulated: true,
+    scheduledAt: iso(ctx.reminder.scheduledAt),
+    recordedAt: iso(ctx.reminder.recordedAt),
+  } : null,
+  confirmedAt: iso(r.confirmedAt), seatedAt: iso(r.seatedAt),
+  cancelledAt: iso(r.cancelledAt), noShowAt: iso(r.noShowAt),
+  cancelReason: r.cancelReason,
+  createdAt: r.createdAt.toISOString(),
+  updatedAt: r.updatedAt.toISOString(),
+});
+interface WaitlistViewCtx {
+  tableLabel: string | null;
+  position: number | null;
+  estimatedWaitMinutes: number | null;
+}
+const publicWaitlistEntry = (e: WaitlistEntry, ctx: WaitlistViewCtx) => ({
+  id: e.id, code: e.code, status: e.status,
+  customerName: e.customerName, phone: e.phone,
+  partySize: e.partySize, notes: e.notes, source: e.source,
+  position: ctx.position,
+  estimatedWaitMinutes: ctx.estimatedWaitMinutes,
+  tableId: e.tableId, tableLabel: ctx.tableLabel, orderId: e.orderId,
+  calledAt: iso(e.calledAt), seatedAt: iso(e.seatedAt),
+  cancelledAt: iso(e.cancelledAt),
+  createdAt: e.createdAt.toISOString(),
+  updatedAt: e.updatedAt.toISOString(),
+});
+
 /** secretRef nunca volta em claro: só "***" quando presente. */
 const publicDeliveryChannel = (c: DeliveryChannel) => ({
   id: c.id, tenantId: c.tenantId, type: c.type, enabled: c.enabled,
@@ -1235,7 +1908,9 @@ const publicDeliveryOrder = (v: DeliveryOrderView) => {
     // Total cobrado (inclui taxa de entrega como item): fechada usa o
     // total gravado; aberta/cancelada, o subtotal dos itens ativos.
     totalCents: v.order.order.status === "closed"
-      ? v.order.order.totalCents : v.order.itemsSubtotalCents,
+      ? v.order.order.totalCents
+      : Math.max(0, v.order.itemsSubtotalCents -
+          v.order.order.discountCents),
   };
 };
 const publicIngredient = (i: Ingredient) => ({
@@ -1322,7 +1997,8 @@ const publicPlatformAudit = (entry: PlatformAuditEntry) => ({
 function maskUrlForLog(url: string): string {
   return url.split("?")[0]!
     .replace(
-      /\/(public\/(?:menu|delivery|invites))\/[^/]+/g, "/$1/[token]")
+      /\/(public\/(?:menu|delivery|invites|reservations|loyalty))\/[^/]+/g,
+      "/$1/[token]")
     .replace(/(\/orders)\/[^/]+$/, "$1/[token]")
     .replace(/\/redefinir-senha\/[^/]+/g, "/redefinir-senha/[token]");
 }
@@ -1395,7 +2071,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   }
   app.decorate("evaluateAlerts", evaluateBound);
   const ALERT_EVAL_PATH =
-    /^\/tenants\/[^/]+\/(orders|kds|tables|cameras|camera-zones|alert-rules|simulator|ingredients|stock|delivery-orders)(\/|$)/;
+    /^\/tenants\/[^/]+\/(orders|kds|tables|cameras|camera-zones|alert-rules|simulator|ingredients|stock|delivery-orders|reservations|waitlist)(\/|$)/;
   app.addHook("onSend", async (req, reply, payload) => {
     if (req.method !== "GET" && reply.statusCode < 300 &&
         ALERT_EVAL_PATH.test(req.url.split("?")[0] ?? "")) {
@@ -1410,8 +2086,16 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   if (alertScanSeconds > 0) {
     const scan = setInterval(() => {
       void (async () => {
-        for (const tenantId of await store.listTenantIds())
+        for (const tenantId of await store.listTenantIds()) {
           await evaluateAlertsQuiet(tenantId);
+          // Lembrete de reserva vencido: adaptador simulado registra
+          // (0017); falha aqui não derruba a varredura de alertas.
+          await store.recordDueGuestReminders(tenantId, nowFn())
+            .catch((err) => app.log.error(err));
+          // Pontos vencidos expiram também sem ninguém consultar.
+          await store.expireLoyaltyPoints(tenantId, nowFn())
+            .catch((err) => app.log.error(err));
+        }
       })().catch((err) => app.log.error(err));
     }, alertScanSeconds * 1000);
     scan.unref?.();
@@ -1669,6 +2353,17 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (["finance", "members", "invites", "integrations"].includes(resource))
       return true;
     if (resource === "settings" && method !== "GET") return true;
+    // Configurar reservas/fila e girar o link público: idem
+    // (operar reserva/fila no terminal continua liberado).
+    if (resource === "reservations" &&
+        (seg[3] === "public-token" ||
+         (seg[3] === "config" && method !== "GET"))) return true;
+    // Fidelidade: gerir (config/cupons/clientes/sumidos/link) pede
+    // senha completa; aplicar cupom/pontos no terminal continua.
+    if (resource === "loyalty" &&
+        (seg[3] === "public-token" || seg[3] === "coupons" ||
+         seg[3] === "accounts" || seg[3] === "lapsed" ||
+         (seg[3] === "config" && method !== "GET"))) return true;
     // LGPD: exportar/anonimizar cliente de delivery pede senha
     // completa (PIN de terminal não abre).
     if (resource === "customers" &&
@@ -1733,7 +2428,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (["delivery", "delivery-orders", "customers"].includes(resource ?? ""))
       return "delivery";
     if (resource === "ingredients" || resource === "stock" ||
-        (resource === "products" && segments[4] === "recipe"))
+        (resource === "products" && segments[4] === "recipe") ||
+        (resource === "modifier-options" && segments[4] === "recipe"))
       return "estoque";
     if (resource === "finance") return "financeiro";
     // qr-token: /tables/:tableId/qr-token; qr-print: /tables/qr-print
@@ -2824,6 +3520,9 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       if (body.serviceFeePercent !== undefined)
         body.serviceFeePercent =
           Math.round(body.serviceFeePercent * 100) / 100;
+      if (body.discountReasonThresholdPercent !== undefined)
+        body.discountReasonThresholdPercent =
+          Math.round(body.discountReasonThresholdPercent * 100) / 100;
       const settings = await store.upsertTenantSettings(tenant.id, body);
       await store.audit(tenant.id, user.id, "tenant.settings_update",
         { fields: Object.keys(body) });
@@ -2901,8 +3600,11 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     "/tenants/:tenantId/products", async (req) => {
       await requireMembership(req, req.params.tenantId);
       const query = listProductsQuerySchema.parse(req.query);
-      const products = await store.listProducts(req.params.tenantId, query);
-      return { products: products.map(publicProduct) };
+      const [products, extras] = await Promise.all([
+        store.listProducts(req.params.tenantId, query),
+        catalogExtras(req.params.tenantId),
+      ]);
+      return { products: products.map((p) => enrichProduct(p, extras)) };
     },
   );
 
@@ -2930,10 +3632,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         imageUrl: body.imageUrl ?? null,
         ncm: body.ncm ?? null, cfop: body.cfop ?? null,
         csosn: body.csosn ?? null,
+        kind: body.kind ?? "standard",
+        pizzaPricingMode: body.pizzaPricingMode ?? null,
       });
       await store.audit(req.params.tenantId, user.id, "product.create",
         { productId: product.id, name: product.name });
-      return reply.status(201).send({ product: publicProduct(product) });
+      return reply.status(201).send({
+        product: enrichProduct(
+          product, await catalogExtras(req.params.tenantId)),
+      });
     },
   );
 
@@ -2952,7 +3659,10 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       if (!product) throw notFound("Produto não encontrado");
       await store.audit(req.params.tenantId, user.id, "product.update",
         { productId: product.id, fields: Object.keys(body) });
-      return { product: publicProduct(product) };
+      return {
+        product: enrichProduct(
+          product, await catalogExtras(req.params.tenantId)),
+      };
     },
   );
 
@@ -2967,6 +3677,207 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       await store.audit(req.params.tenantId, user.id, "product.delete",
         { productId: req.params.id });
       return reply.status(204).send();
+    },
+  );
+
+
+  // ---- Adicionais/opções/combos (0016): gestão no Catálogo ----
+  // Leitura: qualquer membro. Escrita: owner/manager (requireWriter).
+  // Vínculo p/ produto/categoria de outro tenant = 404.
+  async function requireGroupLinksInTenant(
+    tenantId: string,
+    productIds: string[] | undefined,
+    categoryIds: string[] | undefined,
+  ) {
+    for (const productId of productIds ?? [])
+      if (!await store.getProduct(tenantId, productId))
+        throw notFound("Produto não encontrado");
+    for (const categoryId of categoryIds ?? [])
+      if (!await store.getCategory(tenantId, categoryId))
+        throw notFound("Categoria não encontrada");
+  }
+  function checkGroupShape(input: {
+    required: boolean; minSelect: number; maxSelect: number | null;
+  }) {
+    if (input.required && input.minSelect < 1)
+      throw badRequest(
+        "Grupo obrigatório exige minSelect de pelo menos 1");
+    if (input.maxSelect !== null && input.maxSelect < input.minSelect)
+      throw badRequest("maxSelect não pode ser menor que minSelect");
+  }
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/modifier-groups", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      const groups = await store.listModifierGroups(req.params.tenantId);
+      return { groups: groups.map(publicModifierGroup) };
+    },
+  );
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/modifier-groups", async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      const body = createModifierGroupSchema.parse(req.body);
+      const input = {
+        name: body.name, required: body.required ?? false,
+        minSelect: body.minSelect ?? (body.required ? 1 : 0),
+        maxSelect: body.maxSelect ?? null,
+        sortOrder: body.sortOrder ?? 0, active: body.active ?? true,
+        productIds: body.productIds ?? [],
+        categoryIds: body.categoryIds ?? [],
+      };
+      checkGroupShape(input);
+      await requireGroupLinksInTenant(
+        req.params.tenantId, input.productIds, input.categoryIds);
+      const group = await store.createModifierGroup(
+        req.params.tenantId, input);
+      await store.audit(req.params.tenantId, user.id,
+        "modifier_group.create",
+        { groupId: group.id, name: group.name });
+      return reply.status(201).send({ group: publicModifierGroup(group) });
+    },
+  );
+  app.patch<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/modifier-groups/:id", async (req) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Grupo de opções não encontrado");
+      const body = patchModifierGroupSchema.parse(req.body);
+      const current = await store.getModifierGroup(
+        req.params.tenantId, req.params.id);
+      if (!current) throw notFound("Grupo de opções não encontrado");
+      checkGroupShape({
+        required: body.required ?? current.required,
+        minSelect: body.minSelect ?? current.minSelect,
+        maxSelect: body.maxSelect !== undefined
+          ? body.maxSelect : current.maxSelect,
+      });
+      await requireGroupLinksInTenant(
+        req.params.tenantId, body.productIds, body.categoryIds);
+      const group = await store.updateModifierGroup(
+        req.params.tenantId, req.params.id, body);
+      if (!group) throw notFound("Grupo de opções não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "modifier_group.update",
+        { groupId: group.id, fields: Object.keys(body) });
+      return { group: publicModifierGroup(group) };
+    },
+  );
+  app.delete<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/modifier-groups/:id", async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Grupo de opções não encontrado");
+      const deleted = await store.deleteModifierGroup(
+        req.params.tenantId, req.params.id);
+      if (!deleted) throw notFound("Grupo de opções não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "modifier_group.delete", { groupId: req.params.id });
+      return reply.status(204).send();
+    },
+  );
+  app.post<{ Params: { tenantId: string; id: string } }>(
+    "/tenants/:tenantId/modifier-groups/:id/options",
+    async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Grupo de opções não encontrado");
+      const body = createModifierOptionSchema.parse(req.body);
+      const option = await store.createModifierOption(
+        req.params.tenantId, req.params.id, {
+          name: body.name, priceCents: body.priceCents ?? 0,
+          sortOrder: body.sortOrder ?? 0, active: body.active ?? true,
+        });
+      if (!option) throw notFound("Grupo de opções não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "modifier_option.create",
+        { groupId: req.params.id, optionId: option.id,
+          name: option.name });
+      return reply.status(201).send(
+        { option: publicModifierOption(option) });
+    },
+  );
+  app.patch<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/modifier-options/:id", async (req) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Opção não encontrada");
+      const body = patchModifierOptionSchema.parse(req.body);
+      const option = await store.updateModifierOption(
+        req.params.tenantId, req.params.id, body);
+      if (!option) throw notFound("Opção não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "modifier_option.update",
+        { optionId: option.id, fields: Object.keys(body) });
+      return { option: publicModifierOption(option) };
+    },
+  );
+  app.delete<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/modifier-options/:id", async (req, reply) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.id, "Opção não encontrada");
+      const deleted = await store.deleteModifierOption(
+        req.params.tenantId, req.params.id);
+      if (!deleted) throw notFound("Opção não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "modifier_option.delete", { optionId: req.params.id });
+      return reply.status(204).send();
+    },
+  );
+
+  app.get<{ Params: { tenantId: string; productId: string } }>(
+    "/tenants/:tenantId/products/:productId/combo", async (req) => {
+      await requireMembership(req, req.params.tenantId);
+      requireUuidId(req.params.productId, "Produto não encontrado");
+      const definition = await store.getComboDefinition(
+        req.params.tenantId, req.params.productId);
+      if (!definition) throw notFound("Produto não encontrado");
+      return { combo: publicComboDefinition(definition) };
+    },
+  );
+  app.put<{ Params: { tenantId: string; productId: string } }>(
+    "/tenants/:tenantId/products/:productId/combo", async (req) => {
+      const { user } = await requireWriter(req, req.params.tenantId);
+      requireUuidId(req.params.productId, "Produto não encontrado");
+      const body = putComboSchema.parse(req.body ?? {});
+      const product = await store.getProduct(
+        req.params.tenantId, req.params.productId);
+      if (!product) throw notFound("Produto não encontrado");
+      if (product.kind !== "combo")
+        throw badRequest(
+          "Só produto marcado como combo tem componentes; " +
+          "mude o tipo do produto para combo antes");
+      const slots = (body.slots ?? []).map((slot) => {
+        const input = {
+          name: slot.name, required: slot.required ?? true,
+          minSelect: slot.minSelect ?? (slot.required === false ? 0 : 1),
+          maxSelect: slot.maxSelect ?? null,
+          options: slot.options.map((o) => ({
+            componentProductId: o.componentProductId,
+            quantity: o.quantity ?? 1,
+            extraPriceCents: o.extraPriceCents ?? 0,
+          })),
+        };
+        checkGroupShape(input);
+        const seen = new Set<string>();
+        for (const option of input.options) {
+          if (seen.has(option.componentProductId))
+            throw badRequest(
+              `Componente duplicado em "${slot.name}"`);
+          seen.add(option.componentProductId);
+        }
+        return input;
+      });
+      const definition = await store.replaceComboDefinition(
+        req.params.tenantId, req.params.productId, {
+          components: (body.components ?? []).map((c) => ({
+            componentProductId: c.componentProductId,
+            quantity: c.quantity ?? 1,
+          })),
+          slots,
+        });
+      if (!definition) throw notFound("Produto não encontrado");
+      await store.audit(req.params.tenantId, user.id, "combo.update", {
+        productId: product.id,
+        componentCount: definition.components.length,
+        slotCount: definition.slots.length,
+      });
+      return { combo: publicComboDefinition(definition) };
     },
   );
 
@@ -3102,10 +4013,11 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   async function requireRoles(
     req: FastifyRequest, tenantId: string, roles: Role[],
   ) {
-    const { user, membership } = await requireMembership(req, tenantId);
+    const { user, membership, tenant } =
+      await requireMembership(req, tenantId);
     if (!roles.includes(membership.role))
       throw forbidden("Seu papel não permite esta ação");
-    return { user, membership };
+    return { user, membership, tenant };
   }
 
   async function requireTableInTenant(tenantId: string, tableId: string) {
@@ -3126,27 +4038,608 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     };
   }
 
+
+  // ---- Adicionais/combos/pizza (0016): validação + preço ----
+  // O cliente manda só ids e quantidades das escolhas. Preço,
+  // obrigatoriedade e min/max são conferidos aqui, a partir do
+  // catálogo do tenant: opção de outro tenant = 404, obrigatório
+  // sem escolha / acima do máximo = 400. O snapshot (nome/preço)
+  // vai gravado no item.
+  interface ResolvedSelection {
+    productName: string;
+    basePriceCents: number;
+    unitPriceCents: number;
+    modifiers: NonNullable<OrderItemInput["modifiers"]>;
+    components: NonNullable<OrderItemInput["components"]>;
+  }
+  function checkSelectCount(
+    label: string, required: boolean, minSelect: number,
+    maxSelect: number | null, count: number,
+  ) {
+    const min = Math.max(minSelect, required ? 1 : 0);
+    if (count < min)
+      throw badRequest(
+        `"${label}" é obrigatório: escolha pelo menos ${min} ` +
+        `${min === 1 ? "opção" : "opções"}`,
+        { group: label, minSelect: min, count });
+    if (maxSelect !== null && count > maxSelect)
+      throw badRequest(
+        `"${label}" aceita no máximo ${maxSelect} ` +
+        `${maxSelect === 1 ? "opção" : "opções"}`,
+        { group: label, maxSelect, count });
+  }
+  async function resolveItemSelection(
+    tenantId: string, product: Product,
+    selection: ItemSelection | undefined,
+  ): Promise<ResolvedSelection> {
+    const groups = await store.listModifierGroups(tenantId);
+    const effective = groups.filter((g) => g.active && (
+      g.productIds.includes(product.id) ||
+      (product.categoryId !== null &&
+       g.categoryIds.includes(product.categoryId))));
+    const chosen = new Map<string, number>();
+    for (const line of selection?.modifiers ?? [])
+      chosen.set(line.optionId,
+        (chosen.get(line.optionId) ?? 0) + (line.quantity ?? 1));
+    // Opção inexistente neste tenant (incl. outro tenant) = 404.
+    const allOptions = new Map<string, {
+      group: ModifierGroup; option: ModifierOption;
+    }>();
+    for (const g of groups)
+      for (const o of g.options) allOptions.set(o.id, { group: g, option: o });
+    for (const optionId of chosen.keys())
+      if (!allOptions.has(optionId))
+        throw notFound("Opção não encontrada");
+    const modifiers: ResolvedSelection["modifiers"] = [];
+    let modifiersCents = 0;
+    for (const group of effective) {
+      let count = 0;
+      for (const option of group.options) {
+        const quantity = chosen.get(option.id);
+        if (!quantity) continue;
+        if (!option.active)
+          throw badRequest(`Opção "${option.name}" está inativa`);
+        count += quantity;
+        modifiers.push({
+          optionId: option.id, groupId: group.id,
+          groupName: group.name, optionName: option.name,
+          priceCents: option.priceCents, quantity,
+        });
+        modifiersCents += option.priceCents * quantity;
+        chosen.delete(option.id);
+      }
+      checkSelectCount(
+        group.name, group.required, group.minSelect,
+        group.maxSelect, count);
+    }
+    // Sobrou escolha fora dos grupos do produto (grupo inativo ou
+    // de outro produto/categoria): não é deste item.
+    if (chosen.size > 0) {
+      const first = allOptions.get([...chosen.keys()][0]!)!;
+      throw badRequest(
+        `Opção "${first.option.name}" não vale para este produto`);
+    }
+
+    const components: ResolvedSelection["components"] = [];
+    let basePriceCents = product.priceCents;
+    let productName = product.name;
+    let extrasCents = 0;
+
+    if (selection?.pizza) {
+      if (product.kind !== "pizza")
+        throw badRequest(
+          "Meio a meio só vale para produto marcado como pizza");
+      const second = await store.getProduct(
+        tenantId, selection.pizza.secondFlavorProductId);
+      if (!second) throw notFound("Sabor não encontrado");
+      if (second.kind !== "pizza")
+        throw badRequest(
+          `"${second.name}" não é um sabor de pizza`);
+      if (!second.active) throw conflict("Sabor inativo");
+      const settings = await store.getTenantSettings(tenantId);
+      const mode = product.pizzaPricingMode ??
+        settings?.pizzaPricingMode ?? "highest";
+      basePriceCents = mode === "average"
+        ? Math.ceil((product.priceCents + second.priceCents) / 2)
+        : Math.max(product.priceCents, second.priceCents);
+      components.push(
+        { kind: "pizza_half", slotId: null, slotName: null,
+          productId: product.id, productName: product.name,
+          quantity: 1, unitPriceCents: product.priceCents,
+          extraPriceCents: 0,
+          note: selection.pizza.firstNote?.trim() ?? "" },
+        { kind: "pizza_half", slotId: null, slotName: null,
+          productId: second.id, productName: second.name,
+          quantity: 1, unitPriceCents: second.priceCents,
+          extraPriceCents: 0,
+          note: selection.pizza.secondNote?.trim() ?? "" },
+      );
+      const full = `${product.name} / ${second.name} (meio a meio)`;
+      productName = full.length <= 120 ? full
+        : `${full.slice(0, 117)}…`;
+    }
+
+    const comboChoices = selection?.comboChoices ?? [];
+    if (product.kind === "combo") {
+      const definition = await store.getComboDefinition(
+        tenantId, product.id);
+      const priceOf = async (productId: string) => {
+        const found = await store.getProduct(tenantId, productId);
+        return found?.priceCents ?? 0;
+      };
+      for (const comp of definition?.components ?? []) {
+        components.push({
+          kind: "combo", slotId: null, slotName: null,
+          productId: comp.componentProductId,
+          productName: comp.componentName,
+          quantity: comp.quantity,
+          unitPriceCents: await priceOf(comp.componentProductId),
+          extraPriceCents: 0, note: "",
+        });
+      }
+      const bySlot = new Map<string, typeof comboChoices>();
+      for (const choice of comboChoices) {
+        const list = bySlot.get(choice.slotId) ?? [];
+        list.push(choice);
+        bySlot.set(choice.slotId, list);
+      }
+      const knownSlots = new Set(
+        (definition?.slots ?? []).map((sl) => sl.id));
+      for (const slotId of bySlot.keys())
+        if (!knownSlots.has(slotId))
+          throw badRequest("Escolha de combo inválida para este produto");
+      for (const slot of definition?.slots ?? []) {
+        const choices = bySlot.get(slot.id) ?? [];
+        let count = 0;
+        for (const choice of choices) {
+          const quantity = choice.quantity ?? 1;
+          const option = slot.options.find(
+            (o) => o.componentProductId === choice.productId);
+          if (!option) {
+            const found = await store.getProduct(
+              tenantId, choice.productId);
+            if (!found) throw notFound("Produto não encontrado");
+            throw badRequest(
+              `"${found.name}" não é opção de "${slot.name}"`);
+          }
+          const component = await store.getProduct(
+            tenantId, choice.productId);
+          if (component && !component.active)
+            throw conflict(`"${component.name}" está inativo`);
+          count += quantity;
+          extrasCents += option.extraPriceCents * quantity;
+          components.push({
+            kind: "combo", slotId: slot.id, slotName: slot.name,
+            productId: option.componentProductId,
+            productName: option.componentName,
+            quantity: option.quantity * quantity,
+            unitPriceCents: component?.priceCents ?? 0,
+            extraPriceCents: option.extraPriceCents * quantity,
+            note: "",
+          });
+        }
+        checkSelectCount(
+          slot.name, slot.required, slot.minSelect,
+          slot.maxSelect, count);
+      }
+    } else if (comboChoices.length > 0) {
+      throw badRequest(
+        "Escolha de componentes só vale para produto combo");
+    }
+
+    const unitPriceCents = basePriceCents + modifiersCents + extrasCents;
+    if (unitPriceCents > MAX_CENTS)
+      throw badRequest(
+        "Preço do item acima do limite suportado; confira os " +
+        "preços dos adicionais");
+    return {
+      productName, basePriceCents, unitPriceCents,
+      modifiers, components,
+    };
+  }
+
+  /** Grupos efetivos + combo p/ enriquecer o produto na API. */
+  async function catalogExtras(tenantId: string) {
+    const [groups, combos] = await Promise.all([
+      store.listModifierGroups(tenantId),
+      store.listComboDefinitions(tenantId),
+    ]);
+    return {
+      groups: groups.filter((g) => g.active),
+      combos: new Map(combos.map((d) => [d.productId, d])),
+    };
+  }
+  type CatalogExtras = Awaited<ReturnType<typeof catalogExtras>>;
+  const enrichProduct = (p: Product, extras: CatalogExtras) => ({
+    ...publicProduct(p),
+    modifierGroups: extras.groups
+      .filter((g) => g.productIds.includes(p.id) ||
+        (p.categoryId !== null && g.categoryIds.includes(p.categoryId)))
+      .map(publicEffectiveGroup),
+    combo: p.kind === "combo"
+      ? publicComboDefinition(extras.combos.get(p.id) ?? {
+          productId: p.id, components: [], slots: [],
+        })
+      : null,
+  });
+
+  // Operações de comanda compartilhadas entre as rotas online e a
+  // sincronização offline (0015): mesma regra, mesmo cálculo, mesma
+  // auditoria (a sincronização só acrescenta meta: clientOperationId,
+  // autor offline). Papel/tenant são conferidos por quem chama.
+  type AuditMeta = Record<string, unknown>;
+
+  async function performCreateOrder(
+    tenantId: string, actor: User,
+    body: z.infer<typeof createOrderSchema>, meta: AuditMeta = {},
+  ) {
+    const tableId = body.tableId ?? null;
+    if (body.type === "table" && !tableId)
+      throw badRequest("Comanda de mesa exige tableId");
+    if (body.type !== "table" && tableId)
+      throw badRequest("tableId só se aplica a comanda de mesa");
+    if (tableId) await requireTableInTenant(tenantId, tableId);
+    const view = await store.createOrder(tenantId, {
+      type: body.type, tableId,
+      customerName: body.customerName ?? null, waiterId: actor.id,
+    });
+    await store.audit(tenantId, actor.id, "order.create",
+      { orderId: view.order.id, type: body.type, tableId, ...meta });
+    events.emit("order.updated", tenantId,
+      { orderId: view.order.id, tableId: tableId ?? undefined });
+    if (tableId)
+      events.emit("table.updated", tenantId, { tableId });
+    return view;
+  }
+
+  async function performAddOrderItem(
+    tenantId: string, actor: User, orderId: string,
+    body: z.infer<typeof addItemSchema>, meta: AuditMeta = {},
+  ) {
+    const order = await store.getOrder(tenantId, orderId);
+    if (!order) throw notFound("Comanda não encontrada");
+    const product = await store.getProduct(tenantId, body.productId);
+    if (!product) throw notFound("Produto não encontrado");
+    if (!product.active) throw conflict("Produto inativo");
+    const resolved = await resolveItemSelection(
+      tenantId, product, body.selection);
+    const item = await store.addOrderItem(tenantId, orderId, {
+      productId: product.id, productName: resolved.productName,
+      unitPriceCents: resolved.unitPriceCents,
+      basePriceCents: resolved.basePriceCents,
+      modifiers: resolved.modifiers, components: resolved.components,
+      quantity: body.quantity,
+      note: body.note ?? "", station: product.station, source: "staff",
+      ...(await resolveItemFiscal(tenantId, product)),
+    });
+    if (!item) throw notFound("Comanda não encontrada");
+    await store.audit(tenantId, actor.id, "order.item_add",
+      { orderId, itemId: item.id, productId: product.id,
+        quantity: body.quantity, ...meta });
+    events.emit("item.updated", tenantId,
+      { orderId, itemId: item.id,
+        tableId: order.order.tableId ?? undefined });
+    events.emit("order.updated", tenantId,
+      { orderId, tableId: order.order.tableId ?? undefined });
+    return item;
+  }
+
+  async function performRequestBill(
+    tenantId: string, actor: User, orderId: string,
+    splitCount: number | undefined, meta: AuditMeta = {},
+  ) {
+    const view = await store.requestBill(tenantId, orderId, splitCount);
+    if (!view) throw notFound("Comanda não encontrada");
+    await store.audit(tenantId, actor.id, "order.request_bill",
+      { orderId, ...meta });
+    events.emit("order.updated", tenantId,
+      { orderId, tableId: view.order.tableId ?? undefined });
+    if (view.order.tableId)
+      events.emit("table.updated", tenantId,
+        { tableId: view.order.tableId });
+    return view;
+  }
+
+  // ---- Fidelidade/cupons (0018): montagem do benefício ----
+  /** Base do benefício: itens sem a taxa de entrega. */
+  function benefitBaseForOrder(view: OrderDetailView): number {
+    const feeCents = view.items
+      .filter((i) => i.status !== "cancelled" &&
+        i.productId === null && i.source === "delivery" &&
+        i.productName === "Taxa de entrega")
+      .reduce((sum, i) => sum + i.quantity * i.unitPriceCents, 0);
+    return Math.max(0, view.itemsSubtotalCents - feeCents);
+  }
+  function channelForOrder(order: OrderDetailView["order"]):
+    BenefitChannel {
+    return order.type === "delivery" ? "delivery" : "salao";
+  }
+  function buildBenefits(
+    input: {
+      phone?: string | null; name?: string | null;
+      birthday?: string | null; couponCode?: string | null;
+      redeemPoints?: number;
+    },
+    channel: BenefitChannel, actorId: string | null,
+  ): OrderBenefitsInput | null {
+    const phone = input.phone ? requireValidPhone(input.phone) : null;
+    const couponCode = input.couponCode
+      ? normalizeCouponCode(input.couponCode) : null;
+    const redeemPoints = input.redeemPoints ?? 0;
+    if (!phone && !couponCode && redeemPoints <= 0) return null;
+    return {
+      phone, name: input.name?.trim() || null,
+      birthday: input.birthday ?? null,
+      couponCode, redeemPoints, channel, actorId, at: nowFn(),
+    };
+  }
+  /**
+   * Código de acesso confere? Erro genérico (anti-enumeração):
+   * telefone inexistente e código errado respondem igual.
+   */
+  async function verifyLoyaltyAccessCode(
+    tenantId: string, phone: string, code: string | null | undefined,
+  ): Promise<LoyaltyAccount> {
+    await store.expireLoyaltyPoints(tenantId, nowFn());
+    const account = await store.getLoyaltyAccountByPhone(
+      tenantId, phone);
+    const ok = Boolean(account?.accessCodeHash && code &&
+      hashOpaqueToken(code.trim().toUpperCase()) ===
+        account.accessCodeHash);
+    if (!ok)
+      throw badRequest(
+        "Telefone ou código de acesso não conferem; peça o código " +
+        "à equipe se não tiver");
+    return account!;
+  }
+
+  // ---- Motivo de cancelamento/desconto (0019) ----
+  interface ReasonInput {
+    reasonCode?: AdjustmentReasonCode | null;
+    reasonText?: string | null;
+    /** Campo legado: texto livre. */
+    reason?: string | null;
+  }
+  /**
+   * Normaliza o motivo: código da lista e/ou texto livre (reasonText
+   * ou o legado reason). 'outro' sem texto não explica nada = 400.
+   * null = nenhum motivo informado.
+   */
+  function normalizeReason(input: ReasonInput):
+    { reasonCode: AdjustmentReasonCode | null;
+      reasonText: string | null } | null {
+    const reasonCode = input.reasonCode ?? null;
+    const reasonText = (input.reasonText ?? input.reason ?? "")
+      .trim() || null;
+    if (!reasonCode && !reasonText) return null;
+    if (reasonCode === "outro" && !reasonText)
+      throw badRequest(
+        "Motivo 'outro' pede uma explicação no texto livre",
+        { reasonRequired: true, reasonCodes: ADJUSTMENT_REASON_CODES });
+    return { reasonCode, reasonText };
+  }
+  /** Exige motivo (cancelamento sempre; desconto acima do limite). */
+  function requireReason(input: ReasonInput, message: string) {
+    const reason = normalizeReason(input);
+    if (!reason)
+      throw badRequest(message, {
+        reasonRequired: true, reasonCodes: ADJUSTMENT_REASON_CODES,
+      });
+    return reason;
+  }
+  const adjustmentOf = (
+    reason: { reasonCode: AdjustmentReasonCode | null;
+              reasonText: string | null } | null,
+    author: { userId: string; role: Role },
+  ): AdjustmentInput => ({
+    reasonCode: reason?.reasonCode ?? null,
+    reasonText: reason?.reasonText ?? null,
+    authorUserId: author.userId, authorRole: author.role,
+  });
+
+  async function performCloseOrder(
+    tenantId: string, actor: User, orderId: string,
+    body: z.infer<typeof closeOrderSchema>,
+    opts: {
+      meta?: AuditMeta; deliverPendingItems?: boolean;
+      /** Autor do desconto manual (quem fechou / lançou offline). */
+      author?: { userId: string; role: Role };
+    } = {},
+  ) {
+    const meta = opts.meta ?? {};
+    const view = await store.getOrder(tenantId, orderId);
+    if (!view) throw notFound("Comanda não encontrada");
+    if (view.order.status !== "open")
+      throw conflict("Comanda não está aberta");
+    if (view.order.parentOrderId === null) {
+      const session = await store.getSessionByRootOrder(tenantId, orderId);
+      const openChildren = session?.participantOrders
+        .filter((o) => o.order.status === "open") ?? [];
+      if (openChildren.length > 0)
+        throw conflict(
+          "A mesa tem comandas individuais abertas; feche cada uma " +
+          "ou use fechar a mesa inteira",
+          { orderIds: openChildren.map((o) => o.order.id) });
+    }
+    const pending = view.items.filter((i) =>
+      i.status === "pending" || i.status === "preparing" ||
+      i.status === "ready");
+    // Online: item pendente bloqueia. No fechamento sincronizado do
+    // offline o operador já recebeu em dinheiro e o cliente saiu:
+    // os itens são marcados entregues (depois de validar o
+    // pagamento, abaixo) e a auditoria registra quantos eram.
+    if (pending.length > 0 && !opts.deliverPendingItems)
+      throw conflict(
+        "Há itens não entregues; entregue ou cancele antes de fechar",
+        { itemIds: pending.map((i) => i.id) });
+    // numeric(5,2) no Postgres: arredonda p/ 2 casas nos dois
+    // stores, senão o valor gravado diverge do exibido.
+    const roundPercent = (v: number) => Math.round(v * 100) / 100;
+    const discountPercent = body.discountPercent == null
+      ? null : roundPercent(body.discountPercent);
+    const discountCentsInput = body.discountCents ?? null;
+    if (discountPercent !== null && discountPercent > 0 &&
+        discountCentsInput !== null && discountCentsInput > 0)
+      throw badRequest(
+        "Desconto em percentual e em reais não podem coexistir");
+    const subtotalCents = view.itemsSubtotalCents;
+    const manualDiscountCents =
+      discountPercent !== null && discountPercent > 0
+        ? Math.round(subtotalCents * discountPercent / 100)
+        : (discountCentsInput ?? 0);
+    // Benefício já aplicado na comanda (QR/delivery/equipe) +
+    // benefício informado agora no fechamento (cotado aqui e
+    // revalidado/gravado pelo store na transação).
+    const attachedDiscountCents = view.order.couponDiscountCents +
+      view.order.loyaltyDiscountCents;
+    const benefits = buildBenefits({
+      phone: body.customerPhone ?? view.order.customerPhone,
+      name: body.customerName ?? view.order.customerName,
+      birthday: body.customerBirthday ?? null,
+      couponCode: body.couponCode ?? null,
+      redeemPoints: body.redeemPoints ?? 0,
+    }, channelForOrder(view.order), actor.id);
+    const benefitBaseCents = benefitBaseForOrder(view);
+    let newBenefitDiscountCents = 0;
+    if (benefits &&
+        (benefits.couponCode || benefits.redeemPoints > 0)) {
+      const quote = await store.previewOrderBenefits(tenantId, {
+        benefits, baseCents: benefitBaseCents,
+        excludeOrderId: orderId,
+      });
+      newBenefitDiscountCents = quote.totalDiscountCents;
+    }
+    const discountCents = manualDiscountCents +
+      attachedDiscountCents + newBenefitDiscountCents;
+    if (discountCents > subtotalCents)
+      throw badRequest(
+        "Descontos somados passam do subtotal; reduza o desconto " +
+        "manual ou os pontos");
+    const serviceFeePercent = roundPercent(body.serviceFeePercent ?? 0);
+    const serviceFeeCents = Math.round(
+      (subtotalCents - discountCents) * serviceFeePercent / 100);
+    const totalCents = subtotalCents - discountCents + serviceFeeCents;
+    const payments = body.payments ?? [];
+    // Pix/TEF já confirmados (intent pago) contam no fechamento;
+    // estornados, não. O corpo só precisa cobrir o restante.
+    const existingPaidCents = view.payments
+      .filter((p) => p.reversedAt === null)
+      .reduce((sum, p) => sum + p.amountCents, 0);
+    const bodyPaidCents = payments.reduce(
+      (sum, p) => sum + p.amountCents, 0);
+    const paidCents = existingPaidCents + bodyPaidCents;
+    if (subtotalCents > 2_147_483_647 || totalCents > 2_147_483_647 ||
+        paidCents > 2_147_483_647)
+      throw badRequest(
+        "Valor da comanda acima do limite suportado; confira os " +
+        "preços e quantidades dos itens");
+    if (paidCents < totalCents)
+      throw badRequest("Pagamento insuficiente", {
+        totalCents, paidCents, remainingCents: totalCents - paidCents,
+      });
+    // Troco só sai do excesso em dinheiro informado no fechamento:
+    // eletrônico a maior não vira troco (estorne/ajuste antes).
+    const excessCents = paidCents - totalCents;
+    const cashInBodyCents = payments
+      .filter((p) => p.method === "cash")
+      .reduce((sum, p) => sum + p.amountCents, 0);
+    if (excessCents > cashInBodyCents)
+      throw badRequest("Pagamento eletrônico excede o total", {
+        totalCents, paidCents, excessCents,
+      });
+    // Desconto manual acima do limite configurado exige motivo
+    // (0019). Abaixo do limite o motivo é opcional, mas o ajuste é
+    // gravado de qualquer forma p/ o relatório por atendente.
+    // Cupom/pontos não contam p/ o limite (têm registro próprio).
+    let manualDiscount: (AdjustmentInput & { amountCents: number }) | null =
+      null;
+    if (manualDiscountCents > 0) {
+      const storedSettings = await store.getTenantSettings(tenantId);
+      const thresholdPercent =
+        storedSettings?.discountReasonThresholdPercent ?? 10;
+      const thresholdCents =
+        storedSettings?.discountReasonThresholdCents ?? null;
+      const percentOfSubtotal = subtotalCents > 0
+        ? manualDiscountCents / subtotalCents * 100 : 100;
+      const aboveLimit = percentOfSubtotal > thresholdPercent ||
+        (thresholdCents !== null &&
+          manualDiscountCents > thresholdCents);
+      const reason = aboveLimit
+        ? requireReason(
+            { reasonCode: body.discountReasonCode,
+              reasonText: body.discountReasonText },
+            "Desconto acima do limite configurado " +
+            `(${thresholdPercent}% do subtotal` +
+            (thresholdCents !== null
+              ? ` ou R$ ${(thresholdCents / 100).toFixed(2)}` : "") +
+            ") exige motivo: escolha um da lista ou explique")
+        : normalizeReason(
+            { reasonCode: body.discountReasonCode,
+              reasonText: body.discountReasonText });
+      manualDiscount = {
+        ...adjustmentOf(reason,
+          opts.author ?? { userId: actor.id, role: "cashier" }),
+        amountCents: manualDiscountCents,
+      };
+    }
+    const splitCount = body.splitCount ?? 1;
+    let deliveredPendingItems = 0;
+    if (pending.length > 0 && opts.deliverPendingItems) {
+      deliveredPendingItems =
+        await store.deliverPendingOrderItems(tenantId, orderId) ?? 0;
+    }
+    const closed = await store.closeOrder(tenantId, orderId, {
+      discountCents,
+      discountPercent: discountPercent !== null && discountPercent > 0
+        ? discountPercent : null,
+      serviceFeePercent, serviceFeeCents, subtotalCents, totalCents,
+      splitCount, changeCents: excessCents, payments,
+      benefits, benefitBaseCents,
+      expectedBenefitDiscountCents: newBenefitDiscountCents,
+      manualDiscount,
+    });
+    if (!closed) throw notFound("Comanda não encontrada");
+    await store.audit(tenantId, actor.id, "order.close",
+      { orderId, subtotalCents, discountCents,
+        serviceFeeCents, totalCents, paidCents, existingPaidCents,
+        splitCount, cashSessionId: closed.order.cashSessionId,
+        ...(closed.order.couponCode
+          ? { couponCode: closed.order.couponCode,
+              couponDiscountCents: closed.order.couponDiscountCents }
+          : {}),
+        ...(closed.order.loyaltyPointsRedeemed > 0
+          ? { loyaltyPointsRedeemed:
+                closed.order.loyaltyPointsRedeemed,
+              loyaltyDiscountCents:
+                closed.order.loyaltyDiscountCents }
+          : {}),
+        ...(closed.order.loyaltyPointsEarned > 0
+          ? { loyaltyPointsEarned: closed.order.loyaltyPointsEarned }
+          : {}),
+        ...(manualDiscount
+          ? { manualDiscountCents: manualDiscount.amountCents,
+              discountReasonCode: manualDiscount.reasonCode,
+              discountReasonText: manualDiscount.reasonText }
+          : {}),
+        ...(deliveredPendingItems > 0 ? { deliveredPendingItems } : {}),
+        ...meta });
+    events.emit("order.closed", tenantId,
+      { orderId, tableId: closed.order.tableId ?? undefined });
+    if (closed.order.tableId)
+      events.emit("table.updated", tenantId,
+        { tableId: closed.order.tableId });
+    if (closed.order.cashSessionId)
+      events.emit("cash.updated", tenantId, { orderId });
+    return closed;
+  }
+
   app.post<{ Params: TenantParams }>(
     "/tenants/:tenantId/orders", async (req, reply) => {
       const { user } = await requireRoles(
         req, req.params.tenantId, ORDER_STAFF);
       const body = createOrderSchema.parse(req.body);
-      const tableId = body.tableId ?? null;
-      if (body.type === "table" && !tableId)
-        throw badRequest("Comanda de mesa exige tableId");
-      if (body.type !== "table" && tableId)
-        throw badRequest("tableId só se aplica a comanda de mesa");
-      if (tableId) await requireTableInTenant(req.params.tenantId, tableId);
-      const view = await store.createOrder(req.params.tenantId, {
-        type: body.type, tableId,
-        customerName: body.customerName ?? null, waiterId: user.id,
-      });
-      await store.audit(req.params.tenantId, user.id, "order.create",
-        { orderId: view.order.id, type: body.type, tableId });
-      events.emit("order.updated", req.params.tenantId,
-        { orderId: view.order.id, tableId: tableId ?? undefined });
-      if (tableId)
-        events.emit("table.updated", req.params.tenantId, { tableId });
+      const view = await performCreateOrder(
+        req.params.tenantId, user, body);
       return reply.status(201).send({ order: publicOrderDetail(view) });
     },
   );
@@ -3177,44 +4670,42 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         req, req.params.tenantId, ORDER_STAFF);
       requireUuidId(req.params.id, "Comanda não encontrada");
       const body = addItemSchema.parse(req.body);
-      const order = await store.getOrder(req.params.tenantId, req.params.id);
-      if (!order) throw notFound("Comanda não encontrada");
-      const product = await store.getProduct(
-        req.params.tenantId, body.productId);
-      if (!product) throw notFound("Produto não encontrado");
-      if (!product.active) throw conflict("Produto inativo");
-      const item = await store.addOrderItem(
-        req.params.tenantId, req.params.id, {
-          productId: product.id, productName: product.name,
-          unitPriceCents: product.priceCents, quantity: body.quantity,
-          note: body.note ?? "", station: product.station, source: "staff",
-          ...(await resolveItemFiscal(req.params.tenantId, product)),
-        });
-      if (!item) throw notFound("Comanda não encontrada");
-      await store.audit(req.params.tenantId, user.id, "order.item_add",
-        { orderId: req.params.id, itemId: item.id, productId: product.id,
-          quantity: body.quantity });
-      events.emit("item.updated", req.params.tenantId,
-        { orderId: req.params.id, itemId: item.id,
-          tableId: order.order.tableId ?? undefined });
-      events.emit("order.updated", req.params.tenantId,
-        { orderId: req.params.id,
-          tableId: order.order.tableId ?? undefined });
+      const item = await performAddOrderItem(
+        req.params.tenantId, user, req.params.id, body);
       return reply.status(201).send({ item: publicOrderItem(item) });
     },
   );
 
   app.delete<{ Params: { tenantId: string; id: string; itemId: string } }>(
     "/tenants/:tenantId/orders/:id/items/:itemId", async (req) => {
-      const { user } = await requireRoles(
+      const { user, membership } = await requireRoles(
         req, req.params.tenantId, ORDER_STAFF);
       requireUuidId(req.params.id, "Comanda não encontrada");
       requireUuidId(req.params.itemId, "Item não encontrado");
+      const body = cancelItemSchema.parse(req.body ?? {});
+      // Estado primeiro (item em preparo = 409 como sempre), motivo
+      // depois: cancelar item exige motivo (0019).
+      const view = await store.getOrder(
+        req.params.tenantId, req.params.id);
+      const existing = view?.items.find(
+        (i) => i.id === req.params.itemId);
+      if (!view || !existing) throw notFound("Item não encontrado");
+      if (view.order.status !== "open")
+        throw conflict(ORDER_NOT_OPEN_MSG);
+      if (existing.status !== "pending")
+        throw conflict("Só item pendente pode ser cancelado");
+      const reason = requireReason(body,
+        "Cancelar item exige motivo: escolha um da lista ou explique");
       const item = await store.cancelOrderItem(
-        req.params.tenantId, req.params.id, req.params.itemId);
+        req.params.tenantId, req.params.id, req.params.itemId,
+        adjustmentOf(reason,
+          { userId: user.id, role: membership.role }));
       if (!item) throw notFound("Item não encontrado");
       await store.audit(req.params.tenantId, user.id, "order.item_cancel",
-        { orderId: req.params.id, itemId: item.id });
+        { orderId: req.params.id, itemId: item.id,
+          reasonCode: reason.reasonCode,
+          reasonText: reason.reasonText,
+          amountCents: item.quantity * item.unitPriceCents });
       events.emit("item.updated", req.params.tenantId,
         { orderId: req.params.id, itemId: item.id });
       events.emit("order.updated", req.params.tenantId,
@@ -3254,135 +4745,51 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       const { user } = await requireRoles(
         req, req.params.tenantId, ORDER_STAFF);
       requireUuidId(req.params.id, "Comanda não encontrada");
-      const view = await store.requestBill(
-        req.params.tenantId, req.params.id);
-      if (!view) throw notFound("Comanda não encontrada");
-      await store.audit(req.params.tenantId, user.id, "order.request_bill",
-        { orderId: req.params.id });
-      events.emit("order.updated", req.params.tenantId,
-        { orderId: req.params.id,
-          tableId: view.order.tableId ?? undefined });
-      if (view.order.tableId)
-        events.emit("table.updated", req.params.tenantId,
-          { tableId: view.order.tableId });
+      const view = await performRequestBill(
+        req.params.tenantId, user, req.params.id, undefined);
       return { order: publicOrderDetail(view) };
     },
   );
 
   app.post<{ Params: TenantResourceParams }>(
     "/tenants/:tenantId/orders/:id/close", async (req) => {
-      const { user } = await requireRoles(
+      const { user, membership } = await requireRoles(
         req, req.params.tenantId, CASH_STAFF);
       requireUuidId(req.params.id, "Comanda não encontrada");
       const body = closeOrderSchema.parse(req.body ?? {});
-      const view = await store.getOrder(req.params.tenantId, req.params.id);
-      if (!view) throw notFound("Comanda não encontrada");
-      if (view.order.status !== "open")
-        throw conflict("Comanda não está aberta");
-      if (view.order.parentOrderId === null) {
-        const session = await store.getSessionByRootOrder(
-          req.params.tenantId, req.params.id);
-        const openChildren = session?.participantOrders
-          .filter((o) => o.order.status === "open") ?? [];
-        if (openChildren.length > 0)
-          throw conflict(
-            "A mesa tem comandas individuais abertas; feche cada uma " +
-            "ou use fechar a mesa inteira",
-            { orderIds: openChildren.map((o) => o.order.id) });
-      }
-      const pending = view.items.filter((i) =>
-        i.status === "pending" || i.status === "preparing" ||
-        i.status === "ready");
-      if (pending.length > 0)
-        throw conflict(
-          "Há itens não entregues; entregue ou cancele antes de fechar",
-          { itemIds: pending.map((i) => i.id) });
-      // numeric(5,2) no Postgres: arredonda p/ 2 casas nos dois
-      // stores, senão o valor gravado diverge do exibido.
-      const roundPercent = (v: number) => Math.round(v * 100) / 100;
-      const discountPercent = body.discountPercent == null
-        ? null : roundPercent(body.discountPercent);
-      const discountCentsInput = body.discountCents ?? null;
-      if (discountPercent !== null && discountPercent > 0 &&
-          discountCentsInput !== null && discountCentsInput > 0)
-        throw badRequest(
-          "Desconto em percentual e em reais não podem coexistir");
-      const subtotalCents = view.itemsSubtotalCents;
-      const discountCents = discountPercent !== null && discountPercent > 0
-        ? Math.round(subtotalCents * discountPercent / 100)
-        : (discountCentsInput ?? 0);
-      if (discountCents > subtotalCents)
-        throw badRequest("Desconto maior que o subtotal");
-      const serviceFeePercent = roundPercent(body.serviceFeePercent ?? 0);
-      const serviceFeeCents = Math.round(
-        (subtotalCents - discountCents) * serviceFeePercent / 100);
-      const totalCents = subtotalCents - discountCents + serviceFeeCents;
-      const payments = body.payments ?? [];
-      // Pix/TEF já confirmados (intent pago) contam no fechamento;
-      // estornados, não. O corpo só precisa cobrir o restante.
-      const existingPaidCents = view.payments
-        .filter((p) => p.reversedAt === null)
-        .reduce((sum, p) => sum + p.amountCents, 0);
-      const bodyPaidCents = payments.reduce(
-        (sum, p) => sum + p.amountCents, 0);
-      const paidCents = existingPaidCents + bodyPaidCents;
-      if (subtotalCents > 2_147_483_647 || totalCents > 2_147_483_647 ||
-          paidCents > 2_147_483_647)
-        throw badRequest(
-          "Valor da comanda acima do limite suportado; confira os " +
-          "preços e quantidades dos itens");
-      if (paidCents < totalCents)
-        throw badRequest("Pagamento insuficiente", {
-          totalCents, paidCents, remainingCents: totalCents - paidCents,
-        });
-      // Troco só sai do excesso em dinheiro informado no fechamento:
-      // eletrônico a maior não vira troco (estorne/ajuste antes).
-      const excessCents = paidCents - totalCents;
-      const cashInBodyCents = payments
-        .filter((p) => p.method === "cash")
-        .reduce((sum, p) => sum + p.amountCents, 0);
-      if (excessCents > cashInBodyCents)
-        throw badRequest("Pagamento eletrônico excede o total", {
-          totalCents, paidCents, excessCents,
-        });
-      const splitCount = body.splitCount ?? 1;
-      const closed = await store.closeOrder(
-        req.params.tenantId, req.params.id, {
-          discountCents,
-          discountPercent: discountPercent !== null && discountPercent > 0
-            ? discountPercent : null,
-          serviceFeePercent, serviceFeeCents, subtotalCents, totalCents,
-          splitCount, changeCents: excessCents, payments,
-        });
-      if (!closed) throw notFound("Comanda não encontrada");
-      await store.audit(req.params.tenantId, user.id, "order.close",
-        { orderId: req.params.id, subtotalCents, discountCents,
-          serviceFeeCents, totalCents, paidCents, existingPaidCents,
-          splitCount, cashSessionId: closed.order.cashSessionId });
-      events.emit("order.closed", req.params.tenantId,
-        { orderId: req.params.id,
-          tableId: closed.order.tableId ?? undefined });
-      if (closed.order.tableId)
-        events.emit("table.updated", req.params.tenantId,
-          { tableId: closed.order.tableId });
-      if (closed.order.cashSessionId)
-        events.emit("cash.updated", req.params.tenantId,
-          { orderId: req.params.id });
+      const closed = await performCloseOrder(
+        req.params.tenantId, user, req.params.id, body,
+        { author: { userId: user.id, role: membership.role } });
       return { order: publicOrderDetail(closed) };
     },
   );
 
   app.post<{ Params: TenantResourceParams }>(
     "/tenants/:tenantId/orders/:id/cancel", async (req) => {
-      const { user } = await requireRoles(
+      const { user, membership } = await requireRoles(
         req, req.params.tenantId, ["owner", "manager"]);
       requireUuidId(req.params.id, "Comanda não encontrada");
       const body = cancelOrderSchema.parse(req.body ?? {});
+      const existing = await store.getOrder(
+        req.params.tenantId, req.params.id);
+      if (!existing) throw notFound("Comanda não encontrada");
+      if (existing.order.status !== "open")
+        throw conflict(ORDER_NOT_OPEN_MSG);
+      const reason = requireReason(body,
+        "Cancelar comanda exige motivo: escolha um da lista ou " +
+        "explique");
+      const reasonText = reason.reasonText ??
+        (reason.reasonCode ? null : body.reason ?? null);
       const view = await store.cancelOrder(
-        req.params.tenantId, req.params.id, body.reason ?? null);
+        req.params.tenantId, req.params.id,
+        reasonText ?? (reason.reasonCode
+          ? ADJUSTMENT_REASON_LABELS[reason.reasonCode] : null),
+        adjustmentOf(reason,
+          { userId: user.id, role: membership.role }));
       if (!view) throw notFound("Comanda não encontrada");
       await store.audit(req.params.tenantId, user.id, "order.cancel",
-        { orderId: req.params.id, reason: body.reason ?? null });
+        { orderId: req.params.id, reason: reasonText,
+          reasonCode: reason.reasonCode });
       events.emit("order.cancelled", req.params.tenantId,
         { orderId: req.params.id,
           tableId: view.order.tableId ?? undefined });
@@ -3390,6 +4797,241 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         events.emit("table.updated", req.params.tenantId,
           { tableId: view.order.tableId });
       return { order: publicOrderDetail(view) };
+    },
+  );
+
+  // ---- Offline-first (0015): sincronização da fila local ----
+  // POST /tenants/:tenantId/sync/operations { operations: [...] }
+  // Executa em ordem, uma a uma, e responde 200 com o desfecho de
+  // cada uma (applied | duplicate | rejected | in_progress): um
+  // conflito (ex.: mesa já fechada por outro) rejeita SÓ aquela
+  // operação — o aparelho mostra o aviso p/ revisão humana, nada
+  // some em silêncio e o servidor sempre vence em estado.
+  // Reenvio do mesmo clientOperationId devolve o desfecho original
+  // sem repetir o efeito (dedupe pela trava da migration 0015).
+  type SyncOperationInput = z.infer<typeof syncOperationSchema>;
+  interface SyncOperationResult {
+    clientOperationId: string;
+    status: "applied" | "duplicate" | "rejected" | "in_progress";
+    result?: Record<string, unknown>;
+    error?: { code: string; message: string; details?: unknown };
+  }
+
+  /** JSON canônico (chaves ordenadas) p/ o hash do payload. */
+  function canonicalJson(value: unknown): string {
+    if (value === null || typeof value !== "object")
+      return JSON.stringify(value) ?? "null";
+    if (Array.isArray(value))
+      return `[${value.map(canonicalJson).join(",")}]`;
+    const entries = Object.entries(value as Record<string, unknown>)
+      .filter(([, v]) => v !== undefined)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return `{${entries.map(([k, v]) =>
+      `${JSON.stringify(k)}:${canonicalJson(v)}`).join(",")}}`;
+  }
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/sync/operations", async (req) => {
+      const tenantId = req.params.tenantId;
+      const { user, membership } = await requireMembership(req, tenantId);
+      const body = syncBatchSchema.parse(req.body);
+      const results: SyncOperationResult[] = [];
+      // Mapa abertura-offline -> comanda do servidor, p/ resolver
+      // dependências dentro do lote sem reler o banco a cada uma.
+      const resolvedOrders = new Map<string, string>();
+
+      async function resolveOrderId(ref: {
+        orderId?: string; orderClientOperationId?: string;
+      }): Promise<string> {
+        if (ref.orderId) return ref.orderId;
+        const dependencyId = ref.orderClientOperationId!;
+        const cached = resolvedOrders.get(dependencyId);
+        if (cached) return cached;
+        const dependency = await store.getClientOperation(
+          tenantId, dependencyId);
+        const order = dependency?.result?.order as
+          { id?: unknown } | undefined;
+        if (!dependency || dependency.kind !== "order.create" ||
+            dependency.status !== "applied" ||
+            typeof order?.id !== "string")
+          throw conflict(
+            "A comanda aberta offline não foi aceita pelo servidor; " +
+            "revise a abertura antes desta operação",
+            { dependencyClientOperationId: dependencyId });
+        resolvedOrders.set(dependencyId, order.id);
+        return order.id;
+      }
+
+      async function executeOperation(
+        op: SyncOperationInput,
+      ): Promise<Record<string, unknown>> {
+        const meta: AuditMeta = {
+          offlineSync: true,
+          clientOperationId: op.clientOperationId,
+          ...(op.createdByUserId
+            ? { createdByUserId: op.createdByUserId } : {}),
+          ...(op.clientCreatedAt
+            ? { clientCreatedAt: op.clientCreatedAt } : {}),
+        };
+        const roles = op.kind === "order.close" ? CASH_STAFF : ORDER_STAFF;
+        if (!roles.includes(membership.role))
+          throw forbidden(
+            "Seu papel não permite esta ação; peça a quem pode " +
+            "sincronizar esta operação");
+        switch (op.kind) {
+          case "order.create": {
+            const payload = syncCreateOrderSchema.parse(op.payload);
+            const view = await performCreateOrder(
+              tenantId, user, payload, meta);
+            resolvedOrders.set(op.clientOperationId, view.order.id);
+            return { order: publicOrderDetail(view) };
+          }
+          case "order.add_item": {
+            const payload = syncAddItemSchema.parse(op.payload);
+            const orderId = await resolveOrderId(payload);
+            const item = await performAddOrderItem(
+              tenantId, user, orderId, payload, meta);
+            return { item: publicOrderItem(item), orderId };
+          }
+          case "order.request_bill": {
+            const payload = syncRequestBillSchema.parse(op.payload);
+            const orderId = await resolveOrderId(payload);
+            const view = await performRequestBill(
+              tenantId, user, orderId, payload.splitCount, meta);
+            return { order: publicOrderDetail(view) };
+          }
+          case "order.close": {
+            const payload = syncCloseOrderSchema.parse(op.payload);
+            // Cupom/pontos offline não valida (0018): rejeita a
+            // operação com aviso, nunca aplica desconto no escuro.
+            if (payload.couponCode ||
+                (payload.redeemPoints ?? 0) > 0)
+              throw conflict(
+                "Cupom e resgate de pontos não funcionam offline: " +
+                "a comanda foi fechada sem o benefício no aparelho. " +
+                "Revise com o cliente/gerente antes de sincronizar " +
+                "de novo sem cupom/pontos");
+            const orderId = await resolveOrderId(payload);
+            // Autor do desconto = quem lançou offline, se ainda for
+            // membro; senão, quem está sincronizando.
+            let author = { userId: user.id, role: membership.role };
+            if (op.createdByUserId &&
+                op.createdByUserId !== user.id) {
+              const creator = await store.getMembership(
+                tenantId, op.createdByUserId);
+              if (creator)
+                author = { userId: creator.userId, role: creator.role };
+            }
+            const closed = await performCloseOrder(
+              tenantId, user, orderId, payload, {
+                meta, author,
+                deliverPendingItems: payload.deliverPendingItems === true,
+              });
+            return { order: publicOrderDetail(closed) };
+          }
+        }
+      }
+
+      for (const op of body.operations) {
+        const payloadHash = createHash("sha256")
+          .update(canonicalJson({ kind: op.kind, payload: op.payload }))
+          .digest("hex");
+        const { claimed, operation } = await store.claimClientOperation({
+          tenantId, userId: user.id,
+          clientOperationId: op.clientOperationId, kind: op.kind,
+          payloadHash,
+          clientCreatedAt: op.clientCreatedAt
+            ? new Date(op.clientCreatedAt) : null,
+        });
+        if (!claimed) {
+          if (operation.payloadHash !== payloadHash ||
+              operation.kind !== op.kind) {
+            results.push({
+              clientOperationId: op.clientOperationId,
+              status: "rejected",
+              error: {
+                code: "operation_id_reused",
+                message: "Este identificador de operação já foi usado " +
+                  "com outro conteúdo; a operação não foi executada " +
+                  "de novo. Revise no painel de sincronização.",
+              },
+            });
+          } else if (operation.status === "applied") {
+            const order = operation.result?.order as
+              { id?: unknown } | undefined;
+            if (op.kind === "order.create" &&
+                typeof order?.id === "string")
+              resolvedOrders.set(op.clientOperationId, order.id);
+            results.push({
+              clientOperationId: op.clientOperationId,
+              status: "duplicate",
+              result: operation.result ?? {},
+            });
+          } else if (operation.status === "rejected") {
+            results.push({
+              clientOperationId: op.clientOperationId,
+              status: "rejected",
+              error: operation.error ?? {
+                code: "rejected",
+                message: "Operação recusada pelo servidor.",
+              },
+            });
+          } else {
+            // processing: outra sincronização executando, ou a API
+            // caiu no meio. Não reexecuta (o efeito pode ter
+            // acontecido); o aparelho mantém pendente e tenta de
+            // novo com backoff — se travar, fica visível p/ revisão.
+            results.push({
+              clientOperationId: op.clientOperationId,
+              status: "in_progress",
+              error: {
+                code: "operation_in_progress",
+                message: "Esta operação já está sendo sincronizada; " +
+                  "aguarde e tente de novo.",
+              },
+            });
+          }
+          continue;
+        }
+        try {
+          const result = await executeOperation(op);
+          await store.completeClientOperation(
+            tenantId, op.clientOperationId,
+            { status: "applied", result, error: null });
+          results.push({
+            clientOperationId: op.clientOperationId,
+            status: "applied", result,
+          });
+        } catch (err) {
+          // Erro de regra/validação = rejeição definitiva (revisão
+          // humana). Erro inesperado (banco fora etc.) NÃO grava
+          // desfecho: a operação fica 'processing' e o reenvio
+          // responde in_progress em vez de duplicar o efeito.
+          const isZod = err instanceof z.ZodError;
+          if (!isZod && !(err instanceof ApiError)) throw err;
+          const error = isZod
+            ? {
+                code: "validation_error",
+                message: "Dados da operação inválidos: " +
+                  err.issues.map((i) =>
+                    `${i.path.join(".") || "payload"} — ${i.message}`)
+                    .join("; "),
+              }
+            : {
+                code: err.code, message: err.message,
+                ...(err.details !== undefined
+                  ? { details: err.details } : {}),
+              };
+          await store.completeClientOperation(
+            tenantId, op.clientOperationId,
+            { status: "rejected", result: null, error });
+          results.push({
+            clientOperationId: op.clientOperationId,
+            status: "rejected", error,
+          });
+        }
+      }
+      return { results };
     },
   );
 
@@ -3557,8 +5199,9 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           participants: session.participants.map(publicParticipant),
           participantOrders: session.participantOrders
             .map(publicOrderDetail),
-          openTotalCents: openOrders
-            .reduce((sum, o) => sum + o.itemsSubtotalCents, 0),
+          openTotalCents: openOrders.reduce(
+            (sum, o) => sum + Math.max(
+              0, o.itemsSubtotalCents - o.order.discountCents), 0),
         },
       };
     },
@@ -3716,16 +5359,21 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     const serviceFeePercent = o.status === "closed"
       ? o.serviceFeePercent
       : settings.showServiceFee ? settings.serviceFeePercent : 0;
+    const discountCents = o.discountCents;
     const serviceFeeCents = o.status === "closed"
       ? o.serviceFeeCents
-      : Math.round(subtotalCents * serviceFeePercent / 100);
+      : Math.round(
+          Math.max(0, subtotalCents - discountCents) *
+            serviceFeePercent / 100);
     const totalCents = o.status === "closed"
-      ? o.totalCents : subtotalCents + serviceFeeCents;
+      ? o.totalCents
+      : Math.max(0, subtotalCents - discountCents) + serviceFeeCents;
     const paidCents = view.payments
       .filter((x) => x.reversedAt === null)
       .reduce((sum, x) => sum + x.amountCents, 0);
     return {
-      subtotalCents, serviceFeePercent, serviceFeeCents, totalCents,
+      subtotalCents, discountCents, serviceFeePercent,
+      serviceFeeCents, totalCents,
       paidCents, remainingCents: Math.max(totalCents - paidCents, 0),
       perPersonCents: Math.ceil(totalCents / Math.max(o.splitCount, 1)),
     };
@@ -3738,10 +5386,28 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     participantName: view.order.participantName,
     billRequestedAt: iso(view.order.billRequestedAt),
     splitCount: view.order.splitCount,
+    loyalty: {
+      identifiedPhoneMasked: view.order.customerPhone
+        ? `••••${view.order.customerPhone.slice(-4)}` : null,
+      couponCode: view.order.couponCode,
+      couponDiscountCents: view.order.couponDiscountCents,
+      loyaltyPointsRedeemed: view.order.loyaltyPointsRedeemed,
+      loyaltyDiscountCents: view.order.loyaltyDiscountCents,
+      loyaltyPointsEarned: view.order.loyaltyPointsEarned,
+    },
     items: view.items.map((i) => ({
       id: i.id, productName: i.productName, quantity: i.quantity,
       unitPriceCents: i.unitPriceCents, note: i.note, status: i.status,
       authorName: i.authorName, createdAt: i.createdAt.toISOString(),
+      modifiers: i.modifiers.map((m) => ({
+        groupName: m.groupName, optionName: m.optionName,
+        priceCents: m.priceCents, quantity: m.quantity,
+      })),
+      components: i.components.map((c) => ({
+        kind: c.kind, slotName: c.slotName,
+        productName: c.productName, quantity: c.quantity,
+        extraPriceCents: c.extraPriceCents, note: c.note,
+      })),
     })),
     ...clientTotals(view, settings),
   });
@@ -3784,9 +5450,10 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     "/public/menu/:token", async (req) => {
       checkPublicReadRate(req, req.params.token);
       const ctx = await menuContext(req.params.token);
-      const [categories, products] = await Promise.all([
+      const [categories, products, extras] = await Promise.all([
         store.listCategories(ctx.tenant.id),
         store.listProducts(ctx.tenant.id, { active: true }),
+        catalogExtras(ctx.tenant.id),
       ]);
       const { settings } = ctx;
       return {
@@ -3802,15 +5469,24 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           serviceFeePercent: settings.serviceFeePercent,
           suggestedTipPercent: settings.suggestedTipPercent,
           menuMode: ctx.menuMode,
+          pizzaPricingMode: settings.pizzaPricingMode ?? "highest",
+          loyalty: publicLoyaltyRules(
+            await loadLoyaltyConfig(ctx.tenant.id)),
         },
         table: { label: ctx.table.label, menuMode: ctx.menuMode },
         categories: categories.filter((c) => c.active)
           .map((c) => ({ id: c.id, name: c.name, sortOrder: c.sortOrder })),
-        products: products.map((prod) => ({
-          id: prod.id, categoryId: prod.categoryId, name: prod.name,
-          description: prod.description, priceCents: prod.priceCents,
-          station: prod.station, imageUrl: prod.imageUrl, active: true,
-        })),
+        products: products.map((prod) => {
+          const enriched = enrichProduct(prod, extras);
+          return {
+            id: prod.id, categoryId: prod.categoryId, name: prod.name,
+            description: prod.description, priceCents: prod.priceCents,
+            station: prod.station, imageUrl: prod.imageUrl, active: true,
+            kind: prod.kind, pizzaPricingMode: prod.pizzaPricingMode,
+            modifierGroups: enriched.modifierGroups,
+            combo: enriched.combo,
+          };
+        }),
       };
     },
   );
@@ -3885,9 +5561,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         const product = await store.getProduct(ctx.tenant.id, line.productId);
         if (!product || !product.active)
           throw notFound("Produto não encontrado");
+        const resolved = await resolveItemSelection(
+          ctx.tenant.id, product, line.selection);
         inputs.push({
-          productId: product.id, productName: product.name,
-          unitPriceCents: product.priceCents, quantity: line.quantity,
+          productId: product.id, productName: resolved.productName,
+          unitPriceCents: resolved.unitPriceCents,
+          basePriceCents: resolved.basePriceCents,
+          modifiers: resolved.modifiers,
+          components: resolved.components,
+          quantity: line.quantity,
           note: line.note ?? "", station: product.station,
           source: "qr" as const,
           authorName, authorParticipantId: participant?.id ?? null,
@@ -3944,6 +5626,137 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         },
         session: await sessionPayload(ctx, participant),
       };
+    },
+  );
+
+
+  // ---- Fidelidade no cardápio QR (0018) ----
+  // Identificar pelo telefone ganha pontos no fechamento; resgatar
+  // exige o código de acesso (ninguém gasta ponto alheio digitando
+  // o telefone). Cupom valida no servidor, canal "qr".
+  app.post<{ Params: { token: string } }>(
+    "/public/menu/:token/loyalty/identify", async (req) => {
+      checkPublicRate(req, req.params.token);
+      const ctx = await menuContext(req.params.token);
+      const participant = await requireParticipant(req, ctx);
+      const body = identifyCustomerSchema.extend({
+        loyaltyCode: z.string().trim().min(4).max(20)
+          .nullable().optional(),
+      }).strict().parse(req.body ?? {});
+      const phone = requireValidPhone(body.phone);
+      const result = await store.identifyOrderCustomer(
+        ctx.tenant.id, participant.orderId, {
+          phone, name: body.name ?? participant.name,
+          birthday: body.birthday ?? null,
+          revealAccessCode: false, at: nowFn(),
+        });
+      if (!result) throw notFound();
+      await store.audit(ctx.tenant.id, null, "order.identify_qr",
+        { orderId: participant.orderId,
+          accountId: result.account.id,
+          participantId: participant.id });
+      // Saldo só com código de acesso; sem código, só confirma.
+      let pointsBalance: number | null = null;
+      if (body.loyaltyCode) {
+        const account = await verifyLoyaltyAccessCode(
+          ctx.tenant.id, phone, body.loyaltyCode);
+        pointsBalance = account.pointsBalance;
+      }
+      const config = await loadLoyaltyConfig(ctx.tenant.id);
+      return {
+        identified: true,
+        phoneMasked: `••••${phone.slice(-4)}`,
+        pointsBalance,
+        loyalty: publicLoyaltyRules(config),
+        session: await sessionPayload(ctx, participant),
+      };
+    },
+  );
+
+  async function qrBenefitsOf(
+    ctx: MenuContext, participant: OrderParticipant,
+    body: z.infer<typeof publicBenefitSchema>,
+  ) {
+    const view = await store.getOrder(ctx.tenant.id, participant.orderId);
+    if (!view) throw notFound();
+    const benefits = buildBenefits({
+      phone: body.phone ?? view.order.customerPhone,
+      name: body.name ?? participant.name,
+      birthday: body.birthday ?? null,
+      couponCode: body.couponCode ?? null,
+      redeemPoints: body.redeemPoints ?? 0,
+    }, "qr", null);
+    if (!benefits ||
+        (!benefits.couponCode && benefits.redeemPoints <= 0))
+      throw badRequest("Informe um cupom ou pontos para aplicar");
+    if (benefits.redeemPoints > 0) {
+      if (!benefits.phone)
+        throw badRequest("Informe o telefone para resgatar pontos");
+      await verifyLoyaltyAccessCode(
+        ctx.tenant.id, benefits.phone, body.loyaltyCode);
+    }
+    return { view, benefits };
+  }
+
+  app.post<{ Params: { token: string } }>(
+    "/public/menu/:token/loyalty/preview", async (req) => {
+      checkPublicRate(req, req.params.token);
+      const ctx = await menuContext(req.params.token);
+      const participant = await requireParticipant(req, ctx);
+      const body = publicBenefitSchema.parse(req.body ?? {});
+      const { view, benefits } = await qrBenefitsOf(
+        ctx, participant, body);
+      const baseCents = benefitBaseForOrder(view);
+      const quote = await store.previewOrderBenefits(ctx.tenant.id, {
+        benefits, baseCents, excludeOrderId: view.order.id,
+      });
+      return { quote: publicBenefitQuote(quote), baseCents };
+    },
+  );
+  app.post<{ Params: { token: string } }>(
+    "/public/menu/:token/loyalty/apply", async (req) => {
+      checkPublicRate(req, req.params.token);
+      const ctx = await menuContext(req.params.token);
+      const participant = await requireParticipant(req, ctx);
+      const body = publicBenefitSchema.parse(req.body ?? {});
+      const { view, benefits } = await qrBenefitsOf(
+        ctx, participant, body);
+      const updated = await store.applyOrderBenefits(
+        ctx.tenant.id, participant.orderId,
+        { benefits, baseCents: benefitBaseForOrder(view) });
+      if (!updated) throw notFound();
+      await store.audit(ctx.tenant.id, null, "order.benefits_apply_qr",
+        { orderId: participant.orderId,
+          couponCode: updated.order.couponCode,
+          couponDiscountCents: updated.order.couponDiscountCents,
+          loyaltyPointsRedeemed:
+            updated.order.loyaltyPointsRedeemed,
+          loyaltyDiscountCents: updated.order.loyaltyDiscountCents,
+          participantId: participant.id });
+      events.emit("order.updated", ctx.tenant.id,
+        { orderId: participant.orderId, tableId: ctx.table.id });
+      return {
+        loyalty: updated.loyalty ?? null,
+        session: await sessionPayload(ctx, participant),
+      };
+    },
+  );
+  app.delete<{ Params: { token: string } }>(
+    "/public/menu/:token/loyalty/apply", async (req) => {
+      checkPublicRate(req, req.params.token);
+      const ctx = await menuContext(req.params.token);
+      const participant = await requireParticipant(req, ctx);
+      const updated = await store.removeOrderBenefits(
+        ctx.tenant.id, participant.orderId,
+        { actorId: null, at: nowFn() });
+      if (!updated) throw notFound();
+      await store.audit(ctx.tenant.id, null,
+        "order.benefits_remove_qr",
+        { orderId: participant.orderId,
+          participantId: participant.id });
+      events.emit("order.updated", ctx.tenant.id,
+        { orderId: participant.orderId, tableId: ctx.table.id });
+      return { session: await sessionPayload(ctx, participant) };
     },
   );
 
@@ -4058,7 +5871,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (totals.paidCents > totals.totalCents) return false;
     try {
       await store.closeOrder(ctx.tenant.id, orderId, {
-        discountCents: 0, discountPercent: null,
+        discountCents: view.order.discountCents,
+        discountPercent: null,
         serviceFeePercent: totals.serviceFeePercent,
         serviceFeeCents: totals.serviceFeeCents,
         subtotalCents: totals.subtotalCents,
@@ -4793,7 +6607,9 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           discountCents: view.order.discountCents,
           serviceFeeCents: view.order.serviceFeeCents,
           totalCents: closed
-            ? view.order.totalCents : view.itemsSubtotalCents,
+            ? view.order.totalCents
+            : Math.max(0, view.itemsSubtotalCents -
+                view.order.discountCents),
           paidCents, width, tenantName: tenant?.name,
         });
         title = tenant?.name ?? "Olho Certo";
@@ -5954,7 +7770,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
 
   app.get<{ Params: TenantParams }>(
     "/tenants/:tenantId/alerts", async (req) => {
-      await requireMembership(req, req.params.tenantId);
+      const { membership } = await requireMembership(
+        req, req.params.tenantId);
       const query = listAlertsQuerySchema.parse(req.query);
       const statuses = query.status === undefined
         ? ["active", "acknowledged"] as const
@@ -5963,7 +7780,42 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           : [query.status] as const;
       const alerts = await store.listAlerts(
         req.params.tenantId, [...statuses]);
-      return alerts.map(publicAlert);
+      // Câmera + fila (0017): mesa_vaga aberto com gente aguardando
+      // sugere chamar o próximo — sugestão p/ confirmação humana,
+      // nunca automação. Só equipe do salão vê quem é o próximo
+      // (cozinha recebe null, sem nome de cliente).
+      let suggestion: {
+        entryId: string; customerName: string; partySize: number;
+        code: string; waitingCount: number;
+      } | null = null;
+      if (ORDER_STAFF.includes(membership.role) &&
+          alerts.some((a) => a.type === "mesa_vaga" &&
+            a.status !== "resolved")) {
+        const [settings, entries] = await Promise.all([
+          store.getReservationSettings(req.params.tenantId),
+          store.listWaitlistEntries(
+            req.params.tenantId, ACTIVE_WAITLIST_STATUSES),
+        ]);
+        const config = settings ??
+          reservationSettingsDefaults(req.params.tenantId);
+        const waiting = entries
+          .filter((e) => e.status === "aguardando")
+          .sort(byArrival);
+        if (config.waitlistEnabled && waiting.length > 0) {
+          const next = waiting[0]!;
+          suggestion = {
+            entryId: next.id, customerName: next.customerName,
+            partySize: next.partySize, code: next.code,
+            waitingCount: waiting.length,
+          };
+        }
+      }
+      return alerts.map((alert) => ({
+        ...publicAlert(alert),
+        waitlistSuggestion:
+          alert.type === "mesa_vaga" && alert.status !== "resolved"
+            ? suggestion : null,
+      }));
     },
   );
 
@@ -6504,17 +8356,42 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
 
   async function transitionDelivery(
     req: FastifyRequest, tenantId: string, id: string,
-    to: DeliveryStatus, action: string, reason?: string | null,
+    to: DeliveryStatus, action: string,
+    reasonInput?: ReasonInput | null,
   ) {
-    const { user } = await requireRoles(req, tenantId, ORDER_STAFF);
+    const { user, membership } = await requireRoles(
+      req, tenantId, ORDER_STAFF);
     requireUuidId(id, "Pedido de delivery não encontrado");
+    // Cancelar/recusar pedido é cancelar a comanda: exige motivo
+    // (0019) e grava o ajuste com autor. A transição inválida
+    // continua 409: confere o estado antes de cobrar o motivo.
+    let adjustment: AdjustmentInput | null = null;
+    let reason: string | null = null;
+    if (to === "cancelled") {
+      const current = await store.getDeliveryOrder(tenantId, id);
+      if (!current)
+        throw notFound("Pedido de delivery não encontrado");
+      const cancellable = ["received", "accepted", "preparing"]
+        .includes(current.deliveryOrder.status);
+      if (cancellable) {
+        const parsed = requireReason(reasonInput ?? {},
+          "Cancelar pedido exige motivo: escolha um da lista ou " +
+          "explique");
+        reason = parsed.reasonText ?? (parsed.reasonCode
+          ? ADJUSTMENT_REASON_LABELS[parsed.reasonCode] : null);
+        adjustment = adjustmentOf(parsed,
+          { userId: user.id, role: membership.role });
+      }
+    }
     const view = await store.transitionDeliveryOrder(tenantId, id, {
-      to, reason: reason ?? null, at: nowFn(),
+      to, reason, at: nowFn(), adjustment,
     });
     if (!view) throw notFound("Pedido de delivery não encontrado");
     await store.audit(tenantId, user.id, action, {
       deliveryOrderId: id, orderId: view.deliveryOrder.orderId,
-      status: view.deliveryOrder.status, reason: reason ?? null,
+      status: view.deliveryOrder.status, reason,
+      ...(adjustment
+        ? { reasonCode: adjustment.reasonCode } : {}),
     });
     emitDelivery(tenantId, view);
     if (view.order.order.status === "closed")
@@ -6543,7 +8420,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         throw conflict(
           "Só pedido recebido pode ser recusado; use cancelar");
       return transitionDelivery(req, req.params.tenantId, req.params.id,
-        "cancelled", "delivery.reject", body.reason ?? null);
+        "cancelled", "delivery.reject", body);
     },
   );
   app.post<{ Params: TenantResourceParams }>(
@@ -6570,7 +8447,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     "/tenants/:tenantId/delivery-orders/:id/cancel", async (req) => {
       const body = cancelDeliverySchema.parse(req.body ?? {});
       return transitionDelivery(req, req.params.tenantId, req.params.id,
-        "cancelled", "delivery.cancel", body.reason ?? null);
+        "cancelled", "delivery.cancel", body);
     },
   );
   app.post<{ Params: TenantResourceParams }>(
@@ -6829,11 +8706,13 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       checkPublicRate(req, req.params.token);
       const { channel, tenant } = await resolvePublicDelivery(
         req.params.token);
-      const [categories, products, storedSettings] = await Promise.all([
-        store.listCategories(tenant.id),
-        store.listProducts(tenant.id, { active: true }),
-        store.getTenantSettings(tenant.id),
-      ]);
+      const [categories, products, storedSettings, extras] =
+        await Promise.all([
+          store.listCategories(tenant.id),
+          store.listProducts(tenant.id, { active: true }),
+          store.getTenantSettings(tenant.id),
+          catalogExtras(tenant.id),
+        ]);
       const settings = storedSettings ??
         tenantSettingsDefaults(tenant.id, tenant.name);
       return {
@@ -6842,15 +8721,71 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           displayName: settings.displayName ?? tenant.name,
           accentColor: settings.accentColor,
           logoUrl: settings.logoUrl,
+          pizzaPricingMode: settings.pizzaPricingMode ?? "highest",
         },
-        config: publicDeliveryConfig(channel),
+        config: {
+          ...publicDeliveryConfig(channel),
+          loyalty: publicLoyaltyRules(
+            await loadLoyaltyConfig(tenant.id)),
+        },
         categories: categories.filter((c) => c.active)
           .map((c) => ({ id: c.id, name: c.name })),
-        products: products.map((p) => ({
-          id: p.id, categoryId: p.categoryId, name: p.name,
-          description: p.description, priceCents: p.priceCents,
-          station: p.station, imageUrl: p.imageUrl,
-        })),
+        products: products.map((p) => {
+          const enriched = enrichProduct(p, extras);
+          return {
+            id: p.id, categoryId: p.categoryId, name: p.name,
+            description: p.description, priceCents: p.priceCents,
+            station: p.station, imageUrl: p.imageUrl,
+            kind: p.kind, pizzaPricingMode: p.pizzaPricingMode,
+            modifierGroups: enriched.modifierGroups,
+            combo: enriched.combo,
+          };
+        }),
+      };
+    },
+  );
+
+  // Preview de cupom/pontos do delivery: subtotal calculado no
+  // servidor a partir dos itens; resgate exige código de acesso.
+  app.post<{ Params: { token: string } }>(
+    "/public/delivery/:token/loyalty/preview", async (req) => {
+      checkPublicRate(req, req.params.token);
+      const { tenant } = await resolvePublicDelivery(req.params.token);
+      const body = publicBenefitSchema.extend({
+        items: z.array(z.object({
+          productId: uuidSchema,
+          quantity: quantitySchema,
+          selection: itemSelectionSchema.optional(),
+        }).strict()).min(1).max(50),
+      }).strict().parse(req.body ?? {});
+      let subtotalCents = 0;
+      for (const line of body.items) {
+        const product = await store.getProduct(
+          tenant.id, line.productId);
+        if (!product || !product.active)
+          throw notFound("Produto não encontrado");
+        const resolved = await resolveItemSelection(
+          tenant.id, product, line.selection);
+        subtotalCents += line.quantity * resolved.unitPriceCents;
+      }
+      const benefits = buildBenefits(body, "delivery", null);
+      if (!benefits ||
+          (!benefits.couponCode && benefits.redeemPoints <= 0))
+        throw badRequest("Informe um cupom ou pontos para conferir");
+      if (benefits.redeemPoints > 0) {
+        if (!benefits.phone)
+          throw badRequest(
+            "Informe o telefone para resgatar pontos");
+        await verifyLoyaltyAccessCode(
+          tenant.id, benefits.phone, body.loyaltyCode);
+      }
+      const quote = await store.previewOrderBenefits(tenant.id, {
+        benefits, baseCents: subtotalCents,
+      });
+      return {
+        quote: publicBenefitQuote(quote),
+        subtotalCents,
+        discountCents: quote.totalDiscountCents,
       };
     },
   );
@@ -6874,9 +8809,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         const product = await store.getProduct(tenant.id, line.productId);
         if (!product || !product.active)
           throw notFound("Produto não encontrado");
+        const resolved = await resolveItemSelection(
+          tenant.id, product, line.selection);
         inputs.push({
-          productId: product.id, productName: product.name,
-          unitPriceCents: product.priceCents, quantity: line.quantity,
+          productId: product.id, productName: resolved.productName,
+          unitPriceCents: resolved.unitPriceCents,
+          basePriceCents: resolved.basePriceCents,
+          modifiers: resolved.modifiers,
+          components: resolved.components,
+          quantity: line.quantity,
           note: line.note ?? "", station: product.station,
           source: "delivery",
           ...(await resolveItemFiscal(tenant.id, product)),
@@ -6900,6 +8841,17 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
             { neighborhood });
         deliveryFeeCents = fee;
       }
+      // Fidelidade (0018): resgate exige código de acesso; cupom
+      // e pontos validados/gravados pelo store na criação.
+      const benefits = buildBenefits({
+        phone: body.phone, name: body.name,
+        birthday: body.birthday ?? null,
+        couponCode: body.couponCode ?? null,
+        redeemPoints: body.redeemPoints ?? 0,
+      }, "delivery", null);
+      if (benefits && benefits.redeemPoints > 0)
+        await verifyLoyaltyAccessCode(
+          tenant.id, benefits.phone!, body.loyaltyCode);
       const trackingToken = newOpaqueToken(32);
       const { view } = await store.createDeliveryOrder(tenant.id, {
         channel, externalId: null,
@@ -6914,20 +8866,35 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         trackingTokenHash: hashOpaqueToken(trackingToken),
         items: withDeliveryFeeItem(inputs, deliveryFeeCents),
         at: nowFn(),
+        benefits, benefitBaseCents: subtotalCents,
       });
+      const discountCents = view.order.order.discountCents;
+      const totalCents =
+        subtotalCents + deliveryFeeCents - discountCents;
       await store.audit(tenant.id, null, "delivery.public_order", {
         deliveryOrderId: view.deliveryOrder.id, fulfillment,
-        subtotalCents, deliveryFeeCents,
+        subtotalCents, deliveryFeeCents, discountCents,
+        couponCode: view.order.order.couponCode,
       });
       emitDelivery(tenant.id, view);
       await evaluateAlertsQuiet(tenant.id);
+      const loyaltyConfig = await loadLoyaltyConfig(tenant.id);
       return reply.status(201).send({
         deliveryOrder: {
           id: view.deliveryOrder.id, code: view.deliveryOrder.code,
           status: view.deliveryOrder.status, fulfillment,
           estimatedMinutes: view.deliveryOrder.estimatedMinutes,
-          subtotalCents, deliveryFeeCents,
-          totalCents: subtotalCents + deliveryFeeCents,
+          subtotalCents, deliveryFeeCents, discountCents,
+          couponCode: view.order.order.couponCode,
+          couponDiscountCents:
+            view.order.order.couponDiscountCents,
+          loyaltyPointsRedeemed:
+            view.order.order.loyaltyPointsRedeemed,
+          loyaltyDiscountCents:
+            view.order.order.loyaltyDiscountCents,
+          pointsToEarnEstimate: earnPointsFor(
+            loyaltyConfig, totalCents),
+          totalCents,
         },
         trackingToken,
         trackingPath:
@@ -6952,6 +8919,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         .map((i) => ({
           name: i.productName, quantity: i.quantity,
           unitPriceCents: i.unitPriceCents,
+          modifiers: i.modifiers.map((m) => ({
+            groupName: m.groupName, optionName: m.optionName,
+            priceCents: m.priceCents, quantity: m.quantity,
+          })),
+          components: i.components.map((c) => ({
+            kind: c.kind, slotName: c.slotName,
+            productName: c.productName, quantity: c.quantity,
+            extraPriceCents: c.extraPriceCents, note: c.note,
+          })),
         }));
       return {
         tenant: { name: tenant.name },
@@ -6964,9 +8940,17 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         deliveredAt: iso(d.deliveredAt), cancelledAt: iso(d.cancelledAt),
         items,
         deliveryFeeCents: d.deliveryFeeCents,
+        discountCents: view.order.order.discountCents,
+        couponCode: view.order.order.couponCode,
+        couponDiscountCents: view.order.order.couponDiscountCents,
+        loyaltyPointsRedeemed:
+          view.order.order.loyaltyPointsRedeemed,
+        loyaltyDiscountCents: view.order.order.loyaltyDiscountCents,
+        loyaltyPointsEarned: view.order.order.loyaltyPointsEarned,
         totalCents: view.order.order.status === "closed"
           ? view.order.order.totalCents
-          : view.order.itemsSubtotalCents,
+          : Math.max(0, view.order.itemsSubtotalCents -
+              view.order.order.discountCents),
         courier: view.courier ? { name: view.courier.name } : null,
       };
     },
@@ -7093,6 +9077,73 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       await store.audit(req.params.tenantId, user.id, "recipe.update",
         { productId: product.id, itemCount: items.length });
       return { recipe: recipeResponse(product, items) };
+    },
+  );
+
+  // Ficha técnica da opção/adicional (0016): baixa no fechamento.
+  function optionRecipeResponse(
+    optionId: string,
+    items: Awaited<ReturnType<Store["getOptionRecipe"]>>,
+  ) {
+    const cmvMillicents = items.reduce(
+      (sum, i) => sum + i.costMillicents, 0);
+    return {
+      optionId,
+      items: items.map((i) => ({
+        ingredientId: i.ingredientId,
+        ingredientName: i.ingredientName, unit: i.unit,
+        quantity: i.quantity,
+        costMillicentsPerUnit: i.costMillicentsPerUnit,
+        costMillicents: i.costMillicents,
+        costCents: Math.round(i.costMillicents / 1000),
+      })),
+      cmvMillicents, cmvCents: Math.round(cmvMillicents / 1000),
+    };
+  }
+  async function requireModifierOption(
+    tenantId: string, optionId: string,
+  ) {
+    const groups = await store.listModifierGroups(tenantId);
+    for (const group of groups) {
+      const option = group.options.find((o) => o.id === optionId);
+      if (option) return { group, option };
+    }
+    throw notFound("Opção não encontrada");
+  }
+  app.get<{ Params: { tenantId: string; optionId: string } }>(
+    "/tenants/:tenantId/modifier-options/:optionId/recipe",
+    async (req) => {
+      await requireRoles(req, req.params.tenantId, STOCK_READ);
+      requireUuidId(req.params.optionId, "Opção não encontrada");
+      await requireModifierOption(
+        req.params.tenantId, req.params.optionId);
+      const items = await store.getOptionRecipe(
+        req.params.tenantId, req.params.optionId);
+      return { recipe: optionRecipeResponse(req.params.optionId, items) };
+    },
+  );
+  app.put<{ Params: { tenantId: string; optionId: string } }>(
+    "/tenants/:tenantId/modifier-options/:optionId/recipe",
+    async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.optionId, "Opção não encontrada");
+      const body = putRecipeSchema.parse(req.body);
+      const seen = new Set<string>();
+      for (const item of body.items) {
+        if (seen.has(item.ingredientId))
+          throw badRequest("Insumo duplicado na ficha técnica");
+        seen.add(item.ingredientId);
+      }
+      await requireModifierOption(
+        req.params.tenantId, req.params.optionId);
+      const items = await store.replaceOptionRecipe(
+        req.params.tenantId, req.params.optionId, body.items);
+      if (!items) throw notFound("Opção não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "option_recipe.update",
+        { optionId: req.params.optionId, itemCount: items.length });
+      return { recipe: optionRecipeResponse(req.params.optionId, items) };
     },
   );
 
@@ -7389,6 +9440,1687 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           : null,
         byIngredient: [...byIngredientMap.values()]
           .sort((a, b) => b.cmvCents - a.cmvCents),
+      };
+    },
+  );
+
+  // ---- Relatórios do dono + pacote do contador (0019) ----
+  // Só owner/manager (403 p/ cashier/waiter/kitchen, 404 não-membro).
+  // Período configurável [from, to] no fuso (default
+  // America/Sao_Paulo) com comparativo do período anterior de mesmo
+  // tamanho. Conta pura em src/reports.ts sobre as linhas cruas de
+  // [anterior.from, atual.to).
+  const reportPeriodQuerySchema = financePeriodQuerySchema;
+  const accountantQuerySchema = financePeriodQuerySchema.extend({
+    // Atalho do pacote mensal: month=YYYY-MM (from/to vencem se vierem).
+    month: z.string().regex(/^\d{4}-\d{2}$/).optional(),
+  });
+  async function loadOwnerReports(
+    tenantId: string, period: FinancePeriod,
+  ) {
+    const previous = previousPeriodOf(period, financePeriod);
+    const raw = await store.getReportData(
+      tenantId, previous.fromUtc, period.toUtc,
+      previous.from, period.to);
+    return {
+      reports: computeOwnerReports(raw, { current: period, previous }),
+      raw, previous,
+    };
+  }
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/reports", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const period = parseFinancePeriod(
+        reportPeriodQuerySchema.parse(req.query));
+      const { reports } = await loadOwnerReports(
+        req.params.tenantId, period);
+      return reports;
+    },
+  );
+  app.get<{ Params: { tenantId: string; report: string } }>(
+    "/tenants/:tenantId/reports/:report.csv", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      if (!(REPORT_CSV_KINDS as readonly string[])
+          .includes(req.params.report))
+        throw notFound("Relatório não encontrado");
+      const kind = req.params.report as ReportCsvKind;
+      const period = parseFinancePeriod(
+        reportPeriodQuerySchema.parse(req.query));
+      const { reports } = await loadOwnerReports(
+        req.params.tenantId, period);
+      await store.audit(req.params.tenantId, user.id,
+        "reports.export_csv",
+        { report: kind, from: period.from, to: period.to,
+          tz: period.tz });
+      return reply
+        .header("content-type", "text/csv; charset=utf-8")
+        .header("content-disposition",
+          `attachment; filename="relatorio-${kind}-` +
+          `${period.from}-a-${period.to}.csv"`)
+        .send("\uFEFF" + buildReportCsv(kind, reports));
+    },
+  );
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/reports/accountant-package.zip",
+    async (req, reply) => {
+      const { user, tenant } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const query = accountantQuerySchema.parse(req.query);
+      let { from, to } = query;
+      if ((!from || !to) && query.month) {
+        const [year, month] = query.month.split("-").map(Number) as
+          [number, number];
+        if (month < 1 || month > 12)
+          throw badRequest("Mês inválido (use YYYY-MM)");
+        from = from ?? `${query.month}-01`;
+        const lastDay = new Date(Date.UTC(year, month, 0))
+          .getUTCDate();
+        to = to ?? `${query.month}-${String(lastDay).padStart(2, "0")}`;
+      }
+      const period = parseFinancePeriod({ from, to, tz: query.tz });
+      const raw = await store.getReportData(
+        req.params.tenantId, period.fromUtc, period.toUtc,
+        period.from, period.to);
+      const pkg = buildAccountantPackage(raw, period, {
+        tenantName: tenant.name, generatedAt: nowFn(),
+      });
+      const zip = buildZip(pkg.files);
+      // Auditoria da exportação: quem baixou, período e totais.
+      await store.audit(req.params.tenantId, user.id,
+        "reports.accountant_export",
+        { from: period.from, to: period.to, tz: period.tz,
+          files: pkg.files.map((f) => f.name), totals: pkg.totals });
+      return reply
+        .header("content-type", "application/zip")
+        .header("content-disposition",
+          `attachment; filename="pacote-contador-` +
+          `${period.from}-a-${period.to}.zip"`)
+        .send(zip);
+    },
+  );
+
+  // ---- Reservas e fila de espera (migration 0017, item 3) ----
+  // Papéis: configurar owner/manager; operar ORDER_STAFF (garçom e
+  // caixa incluídos); cozinha sem acesso (403 nas rotas da equipe).
+  // Link público: token opaco do estabelecimento (hash no banco)
+  // p/ reservar e entrar na fila da porta; cada cliente acompanha
+  // só a própria reserva/fila pelo tracking token (hash) — código
+  // curto é referência, não credencial, e nada enumera terceiros.
+  const guestNotifier = new SimulatedGuestNotifier();
+
+  async function loadReservationConfig(
+    tenantId: string,
+  ): Promise<ReservationConfig> {
+    const stored = await store.getReservationSettings(tenantId);
+    return stored ?? reservationSettingsDefaults(tenantId);
+  }
+
+  /** Mesas p/ sentar/estimar: livres = ativas, status free, sem comanda. */
+  async function salonTablesContext(tenantId: string) {
+    const [tables, openOrders] = await Promise.all([
+      store.listTables(tenantId, {}),
+      store.listOrders(tenantId, "open"),
+    ]);
+    const busyTableIds = new Set(
+      openOrders.map((o) => o.order.tableId).filter(Boolean));
+    const active = tables.filter((t) => t.active);
+    const free = active.filter(
+      (t) => t.status === "free" && !busyTableIds.has(t.id));
+    return {
+      tables, activeTables: active.length, freeTables: free.length,
+      freeTableList: free.map((t) => ({
+        id: t.id, label: t.label, seats: t.seats,
+      })),
+      labelOf: (tableId: string | null) => tableId
+        ? tables.find((t) => t.id === tableId)?.label ?? null : null,
+    };
+  }
+
+  async function serializeReservations(
+    tenantId: string, reservations: Reservation[],
+    config: ReservationConfig,
+  ) {
+    const [salon, reminders] = await Promise.all([
+      salonTablesContext(tenantId),
+      store.listGuestNotifications(
+        tenantId, { kind: "reminder", limit: 1000 }),
+    ]);
+    const reminderByReservation = new Map<string, GuestNotification>();
+    for (const n of reminders)
+      if (n.reservationId && !reminderByReservation.has(n.reservationId))
+        reminderByReservation.set(n.reservationId, n);
+    const now = nowFn();
+    return reservations.map((r) => publicReservation(r, {
+      tableLabel: salon.labelOf(r.tableId), now,
+      toleranceMinutes: config.toleranceMinutes,
+      reminder: reminderByReservation.get(r.id) ?? null,
+    }));
+  }
+
+  async function serializeWaitlist(
+    tenantId: string, entries: WaitlistEntry[],
+    config: ReservationConfig,
+    salon?: Awaited<ReturnType<typeof salonTablesContext>>,
+  ) {
+    const ctx = salon ?? await salonTablesContext(tenantId);
+    const positions = waitlistPositions(entries);
+    return entries.map((e) => {
+      const position = positions.get(e.id) ?? null;
+      return publicWaitlistEntry(e, {
+        tableLabel: ctx.labelOf(e.tableId),
+        position,
+        estimatedWaitMinutes: e.status === "chamado" ? 0
+          : position === null ? null
+          : estimatedWaitMinutes(
+              position, ctx.freeTables, ctx.activeTables,
+              config.waitlistAvgTurnMinutes),
+      });
+    });
+  }
+
+  const emitReservation = (tenantId: string, reservation: Reservation) =>
+    events.emit("reservation.updated", tenantId, {
+      reservationId: reservation.id,
+      tableId: reservation.tableId ?? undefined,
+      orderId: reservation.orderId ?? undefined,
+    });
+  const emitWaitlist = (tenantId: string, entry: WaitlistEntry) =>
+    events.emit("waitlist.updated", tenantId, {
+      waitlistEntryId: entry.id,
+      tableId: entry.tableId ?? undefined,
+      orderId: entry.orderId ?? undefined,
+    });
+
+  /** Confirmação + lembrete simulados registrados na criação. */
+  async function notifyReservationCreated(
+    tenant: Tenant, config: ReservationConfig,
+    reservation: Reservation,
+  ) {
+    const now = nowFn();
+    await guestNotifier.reservationConfirmation(
+      store, tenant.id, tenant.name, reservation, config.timezone, now);
+    if (reservation.status === "pendente" ||
+        reservation.status === "confirmada")
+      await guestNotifier.reservationReminder(
+        store, tenant.id, tenant.name, reservation, config, now);
+  }
+
+  async function requireReservation(
+    tenantId: string, id: string,
+  ): Promise<Reservation> {
+    requireUuidId(id, "Reserva não encontrada");
+    const reservation = await store.getReservation(tenantId, id);
+    if (!reservation) throw notFound("Reserva não encontrada");
+    return reservation;
+  }
+  async function requireWaitlistEntry(
+    tenantId: string, id: string,
+  ): Promise<WaitlistEntry> {
+    requireUuidId(id, "Entrada da fila não encontrada");
+    const entry = await store.getWaitlistEntry(tenantId, id);
+    if (!entry) throw notFound("Entrada da fila não encontrada");
+    return entry;
+  }
+
+  // Configuração (leitura ORDER_STAFF; escrita owner/manager).
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/reservations/config", async (req) => {
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      const config = await loadReservationConfig(req.params.tenantId);
+      return { config: publicReservationConfig(config) };
+    },
+  );
+
+  app.put<{ Params: TenantParams }>(
+    "/tenants/:tenantId/reservations/config", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = putReservationConfigSchema.parse(req.body ?? {});
+      const current = await loadReservationConfig(req.params.tenantId);
+      const merged = { ...current, ...body };
+      if (merged.closesAt <= merged.opensAt)
+        throw badRequest(
+          "O fechamento das reservas precisa ser depois da abertura");
+      if (merged.maxPartySize > merged.capacityPeople)
+        throw badRequest(
+          "O tamanho máximo do grupo não pode passar da capacidade " +
+          "por janela");
+      if (merged.minAdvanceMinutes > merged.maxAdvanceDays * 24 * 60)
+        throw badRequest(
+          "A antecedência mínima não pode passar da máxima");
+      const saved = await store.upsertReservationSettings(
+        req.params.tenantId, body);
+      await store.audit(req.params.tenantId, user.id,
+        "reservation_config.update", { fields: Object.keys(body) });
+      return { config: publicReservationConfig(saved) };
+    },
+  );
+
+  // Link público (reserva + fila da porta): token só na rotação.
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/reservations/public-token", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const config = await loadReservationConfig(req.params.tenantId);
+      return { exists: Boolean(config.publicTokenHash) };
+    },
+  );
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/reservations/public-token", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const token = newOpaqueToken(32);
+      await store.setReservationPublicTokenHash(
+        req.params.tenantId, hashOpaqueToken(token));
+      await store.audit(req.params.tenantId, user.id,
+        "reservation.public_token_rotate");
+      return { token, path: `/reservar/${token}`, exists: true };
+    },
+  );
+
+  // Agenda: ?date=YYYY-MM-DD (padrão hoje no fuso da casa) ou
+  // ?from=&to= (agenda de vários dias); ?status= filtra.
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/reservations", async (req) => {
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      const query = listReservationsQuerySchema.parse(req.query);
+      const config = await loadReservationConfig(req.params.tenantId);
+      await store.recordDueGuestReminders(req.params.tenantId, nowFn());
+      const today = zonedDateStr(nowFn(), config.timezone);
+      const fromDate = query.from ?? query.date ?? today;
+      const toDate = query.to ?? query.date ?? today;
+      if (toDate < fromDate)
+        throw badRequest("Período inválido: fim antes do início");
+      const from = zonedDateTimeUtc(fromDate, "00:00", config.timezone);
+      const to = zonedDateTimeUtc(
+        addDaysToDateStr(toDate, 1), "00:00", config.timezone);
+      if (to.getTime() - from.getTime() > 62 * 24 * 3600 * 1000)
+        throw badRequest("Período máximo de 62 dias por consulta");
+      const reservations = await store.listReservations(
+        req.params.tenantId, {
+          from, to,
+          statuses: query.status && query.status !== "all"
+            ? [query.status] : undefined,
+        });
+      return {
+        date: query.date ?? (query.from ? null : today),
+        from: fromDate, to: toDate, timezone: config.timezone,
+        reservations: await serializeReservations(
+          req.params.tenantId, reservations, config),
+      };
+    },
+  );
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/reservations", async (req, reply) => {
+      const { user, membership, tenant } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = createReservationSchema.parse(req.body);
+      if (body.overrideCapacity &&
+          !MANAGER_STAFF.includes(membership.role))
+        throw forbidden(
+          "Só dono ou gerente pode reservar acima da capacidade");
+      const config = await loadReservationConfig(req.params.tenantId);
+      if (body.tableId)
+        await requireTableInTenant(req.params.tenantId, body.tableId);
+      const status = body.status ??
+        (config.autoConfirm ? "confirmada" : "pendente");
+      const trackingToken = newOpaqueToken(32);
+      const reservation = await store.createReservation(
+        req.params.tenantId, {
+          reservedAt: body.reservedAt, partySize: body.partySize,
+          customerName: body.name,
+          phone: requireValidPhone(body.phone),
+          status, tableId: body.tableId ?? null,
+          code: newGuestCode("R"),
+          trackingTokenHash: hashOpaqueToken(trackingToken),
+          notes: body.notes ?? "", source: "staff",
+          createdBy: user.id,
+          confirmedAt: status === "confirmada" ? nowFn() : null,
+        }, {
+          capacityPeople: config.capacityPeople,
+          durationMinutes: config.durationMinutes,
+          overrideCapacity: Boolean(body.overrideCapacity),
+        });
+      await notifyReservationCreated(tenant, config, reservation);
+      await store.audit(req.params.tenantId, user.id,
+        "reservation.create", {
+          reservationId: reservation.id, code: reservation.code,
+          partySize: reservation.partySize, status,
+          overrideCapacity: Boolean(body.overrideCapacity),
+        });
+      emitReservation(req.params.tenantId, reservation);
+      const [view] = await serializeReservations(
+        req.params.tenantId, [reservation], config);
+      // Sem trackingPath: o link do cliente precisa do token público
+      // da casa (só hash guardado); a equipe passa código/horário.
+      return reply.status(201).send({ reservation: view, trackingToken });
+    },
+  );
+
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/reservations/:id", async (req) => {
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      const config = await loadReservationConfig(req.params.tenantId);
+      await store.recordDueGuestReminders(req.params.tenantId, nowFn());
+      const reservation = await requireReservation(
+        req.params.tenantId, req.params.id);
+      const [view] = await serializeReservations(
+        req.params.tenantId, [reservation], config);
+      const notifications = await store.listGuestNotifications(
+        req.params.tenantId, { reservationId: reservation.id });
+      return {
+        reservation: view,
+        notifications: notifications.map(publicGuestNotification),
+      };
+    },
+  );
+
+  app.patch<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/reservations/:id", async (req) => {
+      const { user, membership } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = patchReservationSchema.parse(req.body ?? {});
+      if (body.overrideCapacity &&
+          !MANAGER_STAFF.includes(membership.role))
+        throw forbidden(
+          "Só dono ou gerente pode reservar acima da capacidade");
+      const config = await loadReservationConfig(req.params.tenantId);
+      const current = await requireReservation(
+        req.params.tenantId, req.params.id);
+      if (current.status !== "pendente" &&
+          current.status !== "confirmada")
+        throw conflict(
+          "Só reserva pendente ou confirmada pode ser alterada");
+      if (body.tableId)
+        await requireTableInTenant(req.params.tenantId, body.tableId);
+      const updated = await store.updateReservation(
+        req.params.tenantId, current.id, {
+          reservedAt: body.reservedAt, partySize: body.partySize,
+          customerName: body.name,
+          phone: body.phone ? requireValidPhone(body.phone) : undefined,
+          notes: body.notes, tableId: body.tableId,
+        }, {
+          capacityPeople: config.capacityPeople,
+          durationMinutes: config.durationMinutes,
+          overrideCapacity: Boolean(body.overrideCapacity),
+        });
+      if (!updated) throw notFound("Reserva não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "reservation.update", {
+          reservationId: updated.id,
+          fields: Object.keys(body).filter(
+            (k) => k !== "overrideCapacity"),
+        });
+      emitReservation(req.params.tenantId, updated);
+      const [view] = await serializeReservations(
+        req.params.tenantId, [updated], config);
+      return { reservation: view };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/reservations/:id/confirm", async (req) => {
+      const { user, tenant } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const config = await loadReservationConfig(req.params.tenantId);
+      const current = await requireReservation(
+        req.params.tenantId, req.params.id);
+      if (current.status === "confirmada") {
+        const [view] = await serializeReservations(
+          req.params.tenantId, [current], config);
+        return { reservation: view };
+      }
+      if (current.status !== "pendente")
+        throw conflict("Só reserva pendente pode ser confirmada");
+      const updated = await store.updateReservation(
+        req.params.tenantId, current.id,
+        { status: "confirmada", confirmedAt: nowFn() },
+        { capacityPeople: config.capacityPeople,
+          durationMinutes: config.durationMinutes,
+          overrideCapacity: true });
+      if (!updated) throw notFound("Reserva não encontrada");
+      await guestNotifier.reservationConfirmation(
+        store, tenant.id, tenant.name, updated, config.timezone,
+        nowFn());
+      await store.audit(req.params.tenantId, user.id,
+        "reservation.confirm", { reservationId: updated.id });
+      emitReservation(req.params.tenantId, updated);
+      const [view] = await serializeReservations(
+        req.params.tenantId, [updated], config);
+      return { reservation: view };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/reservations/:id/seat", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = seatGuestSchema.parse(req.body ?? {});
+      const config = await loadReservationConfig(req.params.tenantId);
+      const current = await requireReservation(
+        req.params.tenantId, req.params.id);
+      const tableId = body.tableId ?? current.tableId;
+      if (!tableId)
+        throw badRequest("Escolha a mesa para sentar a reserva");
+      await requireTableInTenant(req.params.tenantId, tableId);
+      const seated = await store.seatReservation(
+        req.params.tenantId, current.id,
+        { tableId, waiterId: user.id, at: nowFn() });
+      if (!seated) throw notFound("Reserva não encontrada");
+      await store.cancelScheduledGuestReminders(
+        req.params.tenantId, current.id);
+      await store.audit(req.params.tenantId, user.id,
+        "reservation.seat", {
+          reservationId: current.id, tableId,
+          orderId: seated.order.order.id,
+        });
+      emitReservation(req.params.tenantId, seated.reservation);
+      events.emit("order.updated", req.params.tenantId, {
+        orderId: seated.order.order.id, tableId,
+      });
+      events.emit("table.updated", req.params.tenantId, { tableId });
+      const [view] = await serializeReservations(
+        req.params.tenantId, [seated.reservation], config);
+      return {
+        reservation: view,
+        order: publicOrderDetail(seated.order),
+      };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/reservations/:id/no-show", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = noShowSchema.parse(req.body ?? {});
+      const config = await loadReservationConfig(req.params.tenantId);
+      const current = await requireReservation(
+        req.params.tenantId, req.params.id);
+      if (current.status === "no_show") {
+        const [view] = await serializeReservations(
+          req.params.tenantId, [current], config);
+        return { reservation: view };
+      }
+      if (current.status !== "pendente" &&
+          current.status !== "confirmada")
+        throw conflict("Só reserva ativa pode virar no-show");
+      const toleranceUntil = new Date(
+        current.reservedAt.getTime() +
+          config.toleranceMinutes * 60_000);
+      if (!body.force && nowFn().getTime() < toleranceUntil.getTime())
+        throw conflict(
+          `A tolerância de ${config.toleranceMinutes} min ainda não ` +
+          "passou; aguarde ou confirme o no-show mesmo assim",
+          { toleranceUntil: toleranceUntil.toISOString() });
+      const updated = await store.updateReservation(
+        req.params.tenantId, current.id,
+        { status: "no_show", noShowAt: nowFn() },
+        { capacityPeople: config.capacityPeople,
+          durationMinutes: config.durationMinutes,
+          overrideCapacity: true });
+      if (!updated) throw notFound("Reserva não encontrada");
+      await store.cancelScheduledGuestReminders(
+        req.params.tenantId, current.id);
+      await store.audit(req.params.tenantId, user.id,
+        "reservation.no_show", {
+          reservationId: current.id, force: Boolean(body.force),
+        });
+      emitReservation(req.params.tenantId, updated);
+      const [view] = await serializeReservations(
+        req.params.tenantId, [updated], config);
+      return { reservation: view };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/reservations/:id/cancel", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = cancelGuestSchema.parse(req.body ?? {});
+      const config = await loadReservationConfig(req.params.tenantId);
+      const current = await requireReservation(
+        req.params.tenantId, req.params.id);
+      if (current.status === "cancelada") {
+        const [view] = await serializeReservations(
+          req.params.tenantId, [current], config);
+        return { reservation: view };
+      }
+      if (current.status !== "pendente" &&
+          current.status !== "confirmada")
+        throw conflict(
+          "Reserva sentada ou no-show não pode ser cancelada");
+      const updated = await store.updateReservation(
+        req.params.tenantId, current.id, {
+          status: "cancelada", cancelledAt: nowFn(),
+          cancelReason: body.reason ?? null,
+        }, { capacityPeople: config.capacityPeople,
+             durationMinutes: config.durationMinutes,
+             overrideCapacity: true });
+      if (!updated) throw notFound("Reserva não encontrada");
+      await store.cancelScheduledGuestReminders(
+        req.params.tenantId, current.id);
+      await store.audit(req.params.tenantId, user.id,
+        "reservation.cancel", {
+          reservationId: current.id, reason: body.reason ?? null,
+        });
+      emitReservation(req.params.tenantId, updated);
+      const [view] = await serializeReservations(
+        req.params.tenantId, [updated], config);
+      return { reservation: view };
+    },
+  );
+
+  // Fila de espera da equipe: posição/estimativa derivadas, resumo
+  // do salão e sugestão quando a câmera aponta mesa vaga.
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/waitlist", async (req) => {
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      const query = listWaitlistQuerySchema.parse(req.query);
+      const config = await loadReservationConfig(req.params.tenantId);
+      const [active, salon, alerts] = await Promise.all([
+        store.listWaitlistEntries(
+          req.params.tenantId, ACTIVE_WAITLIST_STATUSES),
+        salonTablesContext(req.params.tenantId),
+        store.listAlerts(req.params.tenantId,
+          ["active", "acknowledged"]),
+      ]);
+      let entries = active;
+      if (query.includeFinished === "true") {
+        const today = zonedDateStr(nowFn(), config.timezone);
+        const dayStart = zonedDateTimeUtc(
+          today, "00:00", config.timezone);
+        const finished = await store.listWaitlistEntries(
+          req.params.tenantId, ["sentado", "cancelado"]);
+        entries = [...active, ...finished
+          .filter((e) => (e.seatedAt ?? e.cancelledAt ?? e.createdAt) >=
+            dayStart)
+          .sort((a, b) => b.updatedAt.getTime() -
+            a.updatedAt.getTime())
+          .slice(0, 30)];
+      }
+      const waiting = active
+        .filter((e) => e.status === "aguardando").sort(byArrival);
+      const freeTableAlerts = alerts
+        .filter((a) => a.type === "mesa_vaga" && a.tableId)
+        .map((a) => ({
+          alertId: a.id, tableId: a.tableId,
+          tableLabel: salon.labelOf(a.tableId),
+          message: a.message,
+          createdAt: a.createdAt.toISOString(),
+        }));
+      return {
+        entries: await serializeWaitlist(
+          req.params.tenantId, entries, config, salon),
+        summary: {
+          waiting: waiting.length,
+          called: active.filter((e) => e.status === "chamado").length,
+          freeTables: salon.freeTables,
+          activeTables: salon.activeTables,
+          nextEntryId: waiting[0]?.id ?? null,
+        },
+        freeTables: salon.freeTableList,
+        // Sugestão câmera→fila: confirmação humana sempre.
+        freeTableAlerts: config.waitlistEnabled && waiting.length > 0
+          ? freeTableAlerts : [],
+      };
+    },
+  );
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/waitlist", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = createWaitlistSchema.parse(req.body);
+      const config = await loadReservationConfig(req.params.tenantId);
+      const trackingToken = newOpaqueToken(32);
+      const entry = await store.createWaitlistEntry(
+        req.params.tenantId, {
+          customerName: body.name,
+          phone: body.phone ? requireValidPhone(body.phone) : null,
+          partySize: body.partySize, source: "staff",
+          code: newGuestCode("F"),
+          trackingTokenHash: hashOpaqueToken(trackingToken),
+          notes: body.notes ?? "", createdBy: user.id,
+        });
+      await store.audit(req.params.tenantId, user.id, "waitlist.create", {
+        waitlistEntryId: entry.id, code: entry.code,
+        partySize: entry.partySize,
+      });
+      emitWaitlist(req.params.tenantId, entry);
+      const active = await store.listWaitlistEntries(
+        req.params.tenantId, ACTIVE_WAITLIST_STATUSES);
+      const views = await serializeWaitlist(
+        req.params.tenantId, active, config);
+      return reply.status(201).send({
+        entry: views.find((v) => v.id === entry.id),
+        trackingToken,
+      });
+    },
+  );
+
+  app.patch<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/waitlist/:id", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = patchWaitlistSchema.parse(req.body ?? {});
+      const config = await loadReservationConfig(req.params.tenantId);
+      const current = await requireWaitlistEntry(
+        req.params.tenantId, req.params.id);
+      if (current.status !== "aguardando" &&
+          current.status !== "chamado")
+        throw conflict("Só entrada ativa da fila pode ser alterada");
+      const updated = await store.updateWaitlistEntry(
+        req.params.tenantId, current.id, {
+          customerName: body.name,
+          phone: body.phone === undefined ? undefined
+            : body.phone === null ? null
+            : requireValidPhone(body.phone),
+          partySize: body.partySize, notes: body.notes,
+        });
+      if (!updated) throw notFound("Entrada da fila não encontrada");
+      await store.audit(req.params.tenantId, user.id, "waitlist.update", {
+        waitlistEntryId: updated.id, fields: Object.keys(body),
+      });
+      emitWaitlist(req.params.tenantId, updated);
+      const active = await store.listWaitlistEntries(
+        req.params.tenantId, ACTIVE_WAITLIST_STATUSES);
+      const views = await serializeWaitlist(
+        req.params.tenantId, active, config);
+      return { entry: views.find((v) => v.id === updated.id) };
+    },
+  );
+
+  /** Chama (ou rechama) uma entrada: aviso simulado + tela da equipe. */
+  async function callWaitlistEntry(
+    tenant: Tenant, entry: WaitlistEntry, actorId: string,
+    action: string, meta: Record<string, unknown> = {},
+  ) {
+    const updated = await store.updateWaitlistEntry(
+      tenant.id, entry.id,
+      { status: "chamado", calledAt: nowFn() });
+    if (!updated) throw notFound("Entrada da fila não encontrada");
+    await guestNotifier.waitlistCalled(
+      store, tenant.id, tenant.name, updated, nowFn());
+    await store.audit(tenant.id, actorId, action, {
+      waitlistEntryId: updated.id, code: updated.code, ...meta,
+    });
+    emitWaitlist(tenant.id, updated);
+    return updated;
+  }
+
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/waitlist/call-next", async (req) => {
+      const { user, tenant } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = callNextSchema.parse(req.body ?? {});
+      const config = await loadReservationConfig(req.params.tenantId);
+      if (body.tableId)
+        await requireTableInTenant(req.params.tenantId, body.tableId);
+      const active = await store.listWaitlistEntries(
+        req.params.tenantId, ACTIVE_WAITLIST_STATUSES);
+      const next = active
+        .filter((e) => e.status === "aguardando")
+        .sort(byArrival)[0];
+      if (!next) throw conflict("Ninguém aguardando na fila");
+      const called = await callWaitlistEntry(
+        tenant, next, user.id, "waitlist.call_next",
+        { tableId: body.tableId ?? null });
+      const refreshed = await store.listWaitlistEntries(
+        req.params.tenantId, ACTIVE_WAITLIST_STATUSES);
+      const views = await serializeWaitlist(
+        req.params.tenantId, refreshed, config);
+      return {
+        entry: views.find((v) => v.id === called.id),
+        tableId: body.tableId ?? null,
+      };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/waitlist/:id/call", async (req) => {
+      const { user, tenant } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const config = await loadReservationConfig(req.params.tenantId);
+      const current = await requireWaitlistEntry(
+        req.params.tenantId, req.params.id);
+      if (current.status !== "aguardando" &&
+          current.status !== "chamado")
+        throw conflict("Só quem aguarda ou já foi chamado pode ser chamado");
+      const called = await callWaitlistEntry(
+        tenant, current, user.id,
+        current.status === "chamado"
+          ? "waitlist.recall" : "waitlist.call");
+      const active = await store.listWaitlistEntries(
+        req.params.tenantId, ACTIVE_WAITLIST_STATUSES);
+      const views = await serializeWaitlist(
+        req.params.tenantId, active, config);
+      return { entry: views.find((v) => v.id === called.id) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/waitlist/:id/requeue", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const config = await loadReservationConfig(req.params.tenantId);
+      const current = await requireWaitlistEntry(
+        req.params.tenantId, req.params.id);
+      if (current.status !== "chamado")
+        throw conflict("Só quem foi chamado pode voltar para a fila");
+      const updated = await store.updateWaitlistEntry(
+        req.params.tenantId, current.id,
+        { status: "aguardando", calledAt: null });
+      if (!updated) throw notFound("Entrada da fila não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "waitlist.requeue", { waitlistEntryId: updated.id });
+      emitWaitlist(req.params.tenantId, updated);
+      const active = await store.listWaitlistEntries(
+        req.params.tenantId, ACTIVE_WAITLIST_STATUSES);
+      const views = await serializeWaitlist(
+        req.params.tenantId, active, config);
+      return { entry: views.find((v) => v.id === updated.id) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/waitlist/:id/seat", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = seatGuestSchema.parse(req.body ?? {});
+      const config = await loadReservationConfig(req.params.tenantId);
+      const current = await requireWaitlistEntry(
+        req.params.tenantId, req.params.id);
+      if (!body.tableId)
+        throw badRequest("Escolha a mesa para sentar quem saiu da fila");
+      await requireTableInTenant(req.params.tenantId, body.tableId);
+      const seated = await store.seatWaitlistEntry(
+        req.params.tenantId, current.id,
+        { tableId: body.tableId, waiterId: user.id, at: nowFn() });
+      if (!seated) throw notFound("Entrada da fila não encontrada");
+      await store.audit(req.params.tenantId, user.id, "waitlist.seat", {
+        waitlistEntryId: current.id, tableId: body.tableId,
+        orderId: seated.order.order.id,
+      });
+      emitWaitlist(req.params.tenantId, seated.entry);
+      events.emit("order.updated", req.params.tenantId, {
+        orderId: seated.order.order.id, tableId: body.tableId,
+      });
+      events.emit("table.updated", req.params.tenantId,
+        { tableId: body.tableId });
+      const [view] = await serializeWaitlist(
+        req.params.tenantId, [seated.entry], config);
+      return { entry: view, order: publicOrderDetail(seated.order) };
+    },
+  );
+
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/waitlist/:id/cancel", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      cancelGuestSchema.parse(req.body ?? {});
+      const config = await loadReservationConfig(req.params.tenantId);
+      const current = await requireWaitlistEntry(
+        req.params.tenantId, req.params.id);
+      if (current.status === "cancelado") {
+        const [view] = await serializeWaitlist(
+          req.params.tenantId, [current], config);
+        return { entry: view };
+      }
+      if (current.status !== "aguardando" &&
+          current.status !== "chamado")
+        throw conflict("Quem já sentou não sai da fila pelo cancelamento");
+      const updated = await store.updateWaitlistEntry(
+        req.params.tenantId, current.id,
+        { status: "cancelado", cancelledAt: nowFn() });
+      if (!updated) throw notFound("Entrada da fila não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "waitlist.cancel", { waitlistEntryId: updated.id });
+      emitWaitlist(req.params.tenantId, updated);
+      const [view] = await serializeWaitlist(
+        req.params.tenantId, [updated], config);
+      return { entry: view };
+    },
+  );
+
+  // ---- Público: link de reserva + fila da porta (sem login) ----
+  // Token inválido/suspenso = 404 genérico. Rate-limit por IP+token
+  // e, na criação, por IP+telefone (anti-abuso). O cliente só
+  // enxerga a própria reserva/fila pelo tracking token.
+  async function resolvePublicReservations(token: string) {
+    if (token.length < 10 || token.length > 200) throw notFound();
+    const found = await store.findTenantByReservationPublicTokenHash(
+      hashOpaqueToken(token));
+    if (!found || found.tenant.status === "suspended") throw notFound();
+    return found;
+  }
+  const publicReservationConfigView = (config: ReservationConfig) => ({
+    reservationsEnabled: config.reservationsEnabled,
+    waitlistEnabled: config.waitlistEnabled,
+    autoConfirm: config.autoConfirm,
+    slotMinutes: config.slotMinutes,
+    opensAt: config.opensAt, closesAt: config.closesAt,
+    timezone: config.timezone,
+    minAdvanceMinutes: config.minAdvanceMinutes,
+    maxAdvanceDays: config.maxAdvanceDays,
+    durationMinutes: config.durationMinutes,
+    toleranceMinutes: config.toleranceMinutes,
+    maxPartySize: config.maxPartySize,
+  });
+  async function publicTenantSettingsView(tenant: Tenant) {
+    const stored = await store.getTenantSettings(tenant.id);
+    const settings = stored ??
+      tenantSettingsDefaults(tenant.id, tenant.name);
+    return {
+      displayName: settings.displayName ?? tenant.name,
+      accentColor: settings.accentColor,
+      logoUrl: settings.logoUrl,
+    };
+  }
+  async function waitlistPublicSummary(
+    tenantId: string, config: ReservationConfig,
+  ) {
+    const [active, salon] = await Promise.all([
+      store.listWaitlistEntries(tenantId, ACTIVE_WAITLIST_STATUSES),
+      salonTablesContext(tenantId),
+    ]);
+    const waiting = active.filter((e) => e.status === "aguardando");
+    return {
+      waitingCount: waiting.length,
+      calledCount: active.filter((e) => e.status === "chamado").length,
+      estimatedWaitMinutes: estimatedWaitMinutes(
+        waiting.length + 1, salon.freeTables, salon.activeTables,
+        config.waitlistAvgTurnMinutes),
+    };
+  }
+
+  app.get<{ Params: { token: string } }>(
+    "/public/reservations/:token", async (req) => {
+      checkPublicReadRate(req, req.params.token);
+      const { tenant, settings } = await resolvePublicReservations(
+        req.params.token);
+      return {
+        tenant: { name: tenant.name },
+        settings: await publicTenantSettingsView(tenant),
+        config: publicReservationConfigView(settings),
+        waitlist: await waitlistPublicSummary(tenant.id, settings),
+        serverNow: nowFn().toISOString(),
+      };
+    },
+  );
+
+  app.get<{ Params: { token: string } }>(
+    "/public/reservations/:token/availability", async (req) => {
+      checkPublicReadRate(req, req.params.token);
+      const { tenant, settings } = await resolvePublicReservations(
+        req.params.token);
+      const query = availabilityQuerySchema.parse(req.query);
+      const partySize = query.partySize ?? 2;
+      if (partySize > settings.maxPartySize)
+        throw badRequest(
+          `Grupos de até ${settings.maxPartySize} pessoas pelo link; ` +
+          "para grupos maiores, fale com a casa");
+      const now = nowFn();
+      if (!settings.reservationsEnabled ||
+          !dateWithinAdvance(settings, query.date, now)) {
+        return {
+          date: query.date, timezone: settings.timezone,
+          reservationsEnabled: settings.reservationsEnabled,
+          withinAdvance: dateWithinAdvance(settings, query.date, now),
+          slots: [],
+        };
+      }
+      const dayStart = zonedDateTimeUtc(
+        query.date, "00:00", settings.timezone);
+      const reservations = await store.listReservations(tenant.id, {
+        from: new Date(dayStart.getTime() - 12 * 3600 * 1000),
+        to: new Date(dayStart.getTime() + 36 * 3600 * 1000),
+        statuses: ["pendente", "confirmada"],
+      });
+      const slots = availabilitySlots(
+        settings, query.date, reservations, partySize, now);
+      return {
+        date: query.date, timezone: settings.timezone,
+        reservationsEnabled: true, withinAdvance: true,
+        slots: slots.map((slot) => ({
+          time: slot.time, startsAt: slot.startsAt.toISOString(),
+          remainingPeople: slot.remainingPeople,
+          available: slot.available, reason: slot.reason,
+        })),
+      };
+    },
+  );
+
+  app.post<{ Params: { token: string } }>(
+    "/public/reservations/:token/reservations", async (req, reply) => {
+      checkPublicRate(req, req.params.token);
+      const { tenant, settings } = await resolvePublicReservations(
+        req.params.token);
+      const body = publicReservationSchema.parse(req.body);
+      const phone = requireValidPhone(body.phone);
+      if (!settings.reservationsEnabled)
+        throw conflict(
+          "A casa não está aceitando reservas pelo link no momento");
+      if (body.partySize > settings.maxPartySize)
+        throw badRequest(
+          `Grupos de até ${settings.maxPartySize} pessoas pelo link; ` +
+          "para grupos maiores, fale com a casa");
+      const problem = reservationTimeProblem(
+        settings, body.reservedAt, nowFn());
+      if (problem) throw badRequest(problem);
+      // Anti-abuso conta tentativa válida (erro de validação não
+      // trava quem só errou o horário); o teto por IP+token acima
+      // continua valendo p/ qualquer requisição.
+      checkRate(
+        `public-reservation:${req.ip}:${hashOpaqueToken(phone)}`,
+        5, 15 * 60 * 1000);
+      const status = settings.autoConfirm ? "confirmada" : "pendente";
+      const trackingToken = newOpaqueToken(32);
+      const reservation = await store.createReservation(tenant.id, {
+        reservedAt: body.reservedAt, partySize: body.partySize,
+        customerName: body.name, phone, status, tableId: null,
+        code: newGuestCode("R"),
+        trackingTokenHash: hashOpaqueToken(trackingToken),
+        notes: body.notes ?? "", source: "public", createdBy: null,
+        confirmedAt: status === "confirmada" ? nowFn() : null,
+      }, {
+        capacityPeople: settings.capacityPeople,
+        durationMinutes: settings.durationMinutes,
+      });
+      await notifyReservationCreated(tenant, settings, reservation);
+      await store.audit(tenant.id, null, "reservation.public_create", {
+        reservationId: reservation.id, code: reservation.code,
+        partySize: reservation.partySize, status,
+      });
+      emitReservation(tenant.id, reservation);
+      const [view] = await serializeReservations(
+        tenant.id, [reservation], settings);
+      return reply.status(201).send({
+        reservation: view, trackingToken,
+        trackingPath:
+          `/reservar/${req.params.token}/acompanhar/${trackingToken}`,
+      });
+    },
+  );
+
+  async function resolveTrackedReservation(
+    token: string, trackingToken: string,
+  ) {
+    const { tenant, settings } = await resolvePublicReservations(token);
+    if (trackingToken.length < 10 || trackingToken.length > 200)
+      throw notFound();
+    const reservation = await store.findReservationByTrackingHash(
+      tenant.id, hashOpaqueToken(trackingToken));
+    if (!reservation) throw notFound();
+    return { tenant, settings, reservation };
+  }
+
+  app.get<{ Params: { token: string; trackingToken: string } }>(
+    "/public/reservations/:token/reservations/:trackingToken",
+    async (req) => {
+      checkPublicReadRate(req, req.params.token);
+      const { tenant, settings, reservation } =
+        await resolveTrackedReservation(
+          req.params.token, req.params.trackingToken);
+      await store.recordDueGuestReminders(tenant.id, nowFn());
+      const [view] = await serializeReservations(
+        tenant.id, [reservation], settings);
+      return {
+        tenant: { name: tenant.name },
+        settings: await publicTenantSettingsView(tenant),
+        reservation: view,
+        toleranceMinutes: settings.toleranceMinutes,
+        timezone: settings.timezone,
+      };
+    },
+  );
+
+  app.post<{ Params: { token: string; trackingToken: string } }>(
+    "/public/reservations/:token/reservations/:trackingToken/cancel",
+    async (req) => {
+      checkPublicRate(req, req.params.token);
+      const { tenant, settings, reservation } =
+        await resolveTrackedReservation(
+          req.params.token, req.params.trackingToken);
+      if (reservation.status === "cancelada") {
+        const [view] = await serializeReservations(
+          tenant.id, [reservation], settings);
+        return { reservation: view };
+      }
+      if (reservation.status !== "pendente" &&
+          reservation.status !== "confirmada")
+        throw conflict(
+          "Esta reserva não pode mais ser cancelada pelo link; " +
+          "fale com a casa");
+      const updated = await store.updateReservation(
+        tenant.id, reservation.id, {
+          status: "cancelada", cancelledAt: nowFn(),
+          cancelReason: "Cancelada pelo cliente no link",
+        }, { capacityPeople: settings.capacityPeople,
+             durationMinutes: settings.durationMinutes,
+             overrideCapacity: true });
+      if (!updated) throw notFound();
+      await store.cancelScheduledGuestReminders(
+        tenant.id, reservation.id);
+      await store.audit(tenant.id, null, "reservation.public_cancel", {
+        reservationId: reservation.id,
+      });
+      emitReservation(tenant.id, updated);
+      const [view] = await serializeReservations(
+        tenant.id, [updated], settings);
+      return { reservation: view };
+    },
+  );
+
+  app.post<{ Params: { token: string } }>(
+    "/public/reservations/:token/waitlist", async (req, reply) => {
+      checkPublicRate(req, req.params.token);
+      const { tenant, settings } = await resolvePublicReservations(
+        req.params.token);
+      const body = publicWaitlistSchema.parse(req.body);
+      const phone = requireValidPhone(body.phone);
+      if (!settings.waitlistEnabled)
+        throw conflict("A fila de espera está desligada no momento");
+      if (body.partySize > settings.maxPartySize)
+        throw badRequest(
+          `Grupos de até ${settings.maxPartySize} pessoas pela fila ` +
+          "virtual; procure a equipe na porta");
+      checkRate(
+        `public-waitlist:${req.ip}:${hashOpaqueToken(phone)}`,
+        5, 15 * 60 * 1000);
+      const trackingToken = newOpaqueToken(32);
+      const entry = await store.createWaitlistEntry(tenant.id, {
+        customerName: body.name, phone, partySize: body.partySize,
+        source: "public", code: newGuestCode("F"),
+        trackingTokenHash: hashOpaqueToken(trackingToken),
+        notes: body.notes ?? "", createdBy: null,
+      });
+      await store.audit(tenant.id, null, "waitlist.public_create", {
+        waitlistEntryId: entry.id, code: entry.code,
+        partySize: entry.partySize,
+      });
+      emitWaitlist(tenant.id, entry);
+      const active = await store.listWaitlistEntries(
+        tenant.id, ACTIVE_WAITLIST_STATUSES);
+      const views = await serializeWaitlist(tenant.id, active, settings);
+      return reply.status(201).send({
+        entry: views.find((v) => v.id === entry.id),
+        trackingToken,
+        trackingPath:
+          `/reservar/${req.params.token}/fila/${trackingToken}`,
+      });
+    },
+  );
+
+  async function resolveTrackedWaitlist(
+    token: string, trackingToken: string,
+  ) {
+    const { tenant, settings } = await resolvePublicReservations(token);
+    if (trackingToken.length < 10 || trackingToken.length > 200)
+      throw notFound();
+    const entry = await store.findWaitlistEntryByTrackingHash(
+      tenant.id, hashOpaqueToken(trackingToken));
+    if (!entry) throw notFound();
+    return { tenant, settings, entry };
+  }
+
+  app.get<{ Params: { token: string; trackingToken: string } }>(
+    "/public/reservations/:token/waitlist/:trackingToken",
+    async (req) => {
+      checkPublicReadRate(req, req.params.token);
+      const { tenant, settings, entry } = await resolveTrackedWaitlist(
+        req.params.token, req.params.trackingToken);
+      const active = await store.listWaitlistEntries(
+        tenant.id, ACTIVE_WAITLIST_STATUSES);
+      const all = active.some((e) => e.id === entry.id)
+        ? active : [...active, entry];
+      const views = await serializeWaitlist(tenant.id, all, settings);
+      return {
+        tenant: { name: tenant.name },
+        settings: await publicTenantSettingsView(tenant),
+        entry: views.find((v) => v.id === entry.id),
+        waitlist: await waitlistPublicSummary(tenant.id, settings),
+      };
+    },
+  );
+
+  app.post<{ Params: { token: string; trackingToken: string } }>(
+    "/public/reservations/:token/waitlist/:trackingToken/cancel",
+    async (req) => {
+      checkPublicRate(req, req.params.token);
+      const { tenant, settings, entry } = await resolveTrackedWaitlist(
+        req.params.token, req.params.trackingToken);
+      if (entry.status === "cancelado") {
+        const [view] = await serializeWaitlist(
+          tenant.id, [entry], settings);
+        return { entry: view };
+      }
+      if (entry.status !== "aguardando" && entry.status !== "chamado")
+        throw conflict("Você já foi sentado; bom apetite!");
+      const updated = await store.updateWaitlistEntry(
+        tenant.id, entry.id,
+        { status: "cancelado", cancelledAt: nowFn() });
+      if (!updated) throw notFound();
+      await store.audit(tenant.id, null, "waitlist.public_cancel", {
+        waitlistEntryId: entry.id,
+      });
+      emitWaitlist(tenant.id, updated);
+      const [view] = await serializeWaitlist(
+        tenant.id, [updated], settings);
+      return { entry: view };
+    },
+  );
+
+
+  // ---- Fidelidade e cupons (0018) ----
+  // Gerir: owner/manager (senha completa; PIN bloqueado no
+  // pinBlockedPath). Aplicar: ORDER_STAFF (caixa/garçom inclusive).
+  // Cozinha: 403 em tudo. Auditoria sem telefone/código em claro.
+  async function loadLoyaltyConfig(
+    tenantId: string,
+  ): Promise<LoyaltyConfig> {
+    const stored = await store.getLoyaltySettings(tenantId);
+    return stored ?? loyaltySettingsDefaults(tenantId);
+  }
+  const couponInputOf = (
+    body: z.infer<typeof createCouponSchema>, createdBy: string,
+  ) => ({
+    code: normalizeCouponCode(body.code),
+    description: body.description ?? "",
+    discountType: body.discountType,
+    discountValue: body.discountValue,
+    minOrderCents: body.minOrderCents ?? 0,
+    startsAt: body.startsAt ?? null,
+    endsAt: body.endsAt ?? null,
+    totalLimit: body.totalLimit ?? null,
+    perCustomerLimit: body.perCustomerLimit ?? null,
+    firstPurchaseOnly: body.firstPurchaseOnly ?? false,
+    birthdayOnly: body.birthdayOnly ?? false,
+    birthdayWindow: body.birthdayWindow ?? "month" as const,
+    channels: body.channels ?? [...BENEFIT_CHANNELS],
+    restrictedPhone: body.restrictedPhone
+      ? requireValidPhone(body.restrictedPhone) : null,
+    active: body.active ?? true,
+    createdBy,
+  });
+
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/loyalty/config", async (req) => {
+      await requireRoles(req, req.params.tenantId, ORDER_STAFF);
+      const config = await loadLoyaltyConfig(req.params.tenantId);
+      return { config: publicLoyaltyConfig(config) };
+    },
+  );
+  app.put<{ Params: TenantParams }>(
+    "/tenants/:tenantId/loyalty/config", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = putLoyaltyConfigSchema.parse(req.body ?? {});
+      const saved = await store.upsertLoyaltySettings(
+        req.params.tenantId, body);
+      await store.audit(req.params.tenantId, user.id,
+        "loyalty_config.update", { fields: Object.keys(body) });
+      return { config: publicLoyaltyConfig(saved) };
+    },
+  );
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/loyalty/public-token", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const config = await loadLoyaltyConfig(req.params.tenantId);
+      return { exists: Boolean(config.publicTokenHash) };
+    },
+  );
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/loyalty/public-token", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const token = newOpaqueToken(32);
+      await store.setLoyaltyPublicTokenHash(
+        req.params.tenantId, hashOpaqueToken(token));
+      await store.audit(req.params.tenantId, user.id,
+        "loyalty.public_token_rotate");
+      return { token, path: `/fidelidade/${token}`, exists: true };
+    },
+  );
+
+  // Cupons CRUD (gestão).
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/loyalty/coupons", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const coupons = await store.listCoupons(req.params.tenantId);
+      return { coupons: coupons.map(publicCoupon) };
+    },
+  );
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/loyalty/coupons", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = createCouponSchema.parse(req.body ?? {});
+      const coupon = await store.createCoupon(
+        req.params.tenantId, couponInputOf(body, user.id));
+      await store.audit(req.params.tenantId, user.id,
+        "coupon.create", { couponId: coupon.id, code: coupon.code });
+      return reply.status(201).send({ coupon: publicCoupon(coupon) });
+    },
+  );
+  app.patch<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/loyalty/coupons/:id", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Cupom não encontrado");
+      const body = patchCouponSchema.parse(req.body ?? {});
+      const current = await store.getCoupon(
+        req.params.tenantId, req.params.id);
+      if (!current) throw notFound("Cupom não encontrado");
+      // Validação cruzada com o estado atual (percentual/validade).
+      const mergedType = body.discountType ?? current.discountType;
+      const mergedValue = body.discountValue ?? current.discountValue;
+      if (mergedType === "percent" && mergedValue > 100)
+        throw badRequest("Cupom percentual vai até 100%");
+      const startsAt = body.startsAt !== undefined
+        ? body.startsAt : current.startsAt;
+      const endsAt = body.endsAt !== undefined
+        ? body.endsAt : current.endsAt;
+      if (startsAt && endsAt && endsAt <= startsAt)
+        throw badRequest(
+          "Validade final precisa ser depois do início");
+      const coupon = await store.updateCoupon(
+        req.params.tenantId, req.params.id, {
+          ...body,
+          ...(body.code
+            ? { code: normalizeCouponCode(body.code) } : {}),
+          ...(body.restrictedPhone !== undefined
+            ? { restrictedPhone: body.restrictedPhone
+                ? requireValidPhone(body.restrictedPhone) : null }
+            : {}),
+        });
+      if (!coupon) throw notFound("Cupom não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "coupon.update",
+        { couponId: coupon.id, fields: Object.keys(body) });
+      return { coupon: publicCoupon(coupon) };
+    },
+  );
+  app.delete<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/loyalty/coupons/:id", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Cupom não encontrado");
+      const deleted = await store.deleteCoupon(
+        req.params.tenantId, req.params.id);
+      if (!deleted) throw notFound("Cupom não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "coupon.delete", { couponId: req.params.id });
+      return reply.status(204).send();
+    },
+  );
+
+  // Clientes de fidelidade (gestão): saldo, histórico, ajuste.
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/loyalty/accounts", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const query = listLoyaltyAccountsQuerySchema.parse(req.query);
+      await store.expireLoyaltyPoints(req.params.tenantId, nowFn());
+      const accounts = await store.listLoyaltyAccounts(
+        req.params.tenantId, { q: query.q });
+      return { accounts: accounts.map(publicLoyaltyAccount) };
+    },
+  );
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/loyalty/accounts", async (req, reply) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      const body = createLoyaltyAccountSchema.parse(req.body ?? {});
+      const accessCode = newAccessCode();
+      const account = await store.createLoyaltyAccount(
+        req.params.tenantId, {
+          phone: requireValidPhone(body.phone),
+          name: body.name ?? null, birthday: body.birthday ?? null,
+          accessCodeHash: hashOpaqueToken(accessCode),
+        });
+      await store.audit(req.params.tenantId, user.id,
+        "loyalty_account.create", { accountId: account.id });
+      // Código em claro só nesta resposta, p/ entregar ao cliente.
+      return reply.status(201).send({
+        account: publicLoyaltyAccount(account), accessCode,
+      });
+    },
+  );
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/loyalty/accounts/:id", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Cliente não encontrado");
+      await store.expireLoyaltyPoints(
+        req.params.tenantId, nowFn(), req.params.id);
+      const account = await store.getLoyaltyAccount(
+        req.params.tenantId, req.params.id);
+      if (!account) throw notFound("Cliente não encontrado");
+      const movements = await store.listLoyaltyMovements(
+        req.params.tenantId, account.id, 100);
+      return {
+        account: publicLoyaltyAccount(account),
+        movements: movements.map(publicLoyaltyMovement),
+      };
+    },
+  );
+  app.patch<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/loyalty/accounts/:id", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Cliente não encontrado");
+      const body = patchLoyaltyAccountSchema.parse(req.body ?? {});
+      const account = await store.updateLoyaltyAccount(
+        req.params.tenantId, req.params.id, body);
+      if (!account) throw notFound("Cliente não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "loyalty_account.update",
+        { accountId: account.id, fields: Object.keys(body) });
+      return { account: publicLoyaltyAccount(account) };
+    },
+  );
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/loyalty/accounts/:id/adjust",
+    async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Cliente não encontrado");
+      const body = adjustPointsSchema.parse(req.body ?? {});
+      const result = await store.adjustLoyaltyPoints(
+        req.params.tenantId, req.params.id, {
+          points: body.points, reason: body.reason,
+          actorId: user.id, at: nowFn(),
+        });
+      if (!result) throw notFound("Cliente não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "loyalty_points.adjust",
+        { accountId: req.params.id, points: body.points,
+          reason: body.reason });
+      return {
+        account: publicLoyaltyAccount(result.account),
+        movement: publicLoyaltyMovement(result.movement),
+      };
+    },
+  );
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/loyalty/accounts/:id/access-code",
+    async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Cliente não encontrado");
+      const accessCode = newAccessCode();
+      const account = await store.setLoyaltyAccessCodeHash(
+        req.params.tenantId, req.params.id,
+        hashOpaqueToken(accessCode));
+      if (!account) throw notFound("Cliente não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "loyalty_account.access_code_reset",
+        { accountId: account.id });
+      return {
+        account: publicLoyaltyAccount(account), accessCode,
+      };
+    },
+  );
+
+  // Clientes sumidos + cupom de retorno único (gestão).
+  app.get<{ Params: TenantParams }>(
+    "/tenants/:tenantId/loyalty/lapsed", async (req) => {
+      await requireRoles(req, req.params.tenantId, MANAGER_STAFF);
+      const query = lapsedQuerySchema.parse(req.query);
+      const days = query.days ?? 30;
+      const accounts = await store.listLapsedLoyaltyAccounts(
+        req.params.tenantId, days, nowFn());
+      return {
+        days,
+        accounts: accounts.map((a) => ({
+          ...publicLoyaltyAccount(a),
+          daysSinceLastPurchase: a.lastPurchaseAt
+            ? Math.floor((nowFn().getTime() -
+                a.lastPurchaseAt.getTime()) / (24 * 3600 * 1000))
+            : null,
+        })),
+      };
+    },
+  );
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/loyalty/accounts/:id/return-coupon",
+    async (req, reply) => {
+      const { user, tenant } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Cliente não encontrado");
+      const body = returnCouponSchema.parse(req.body ?? {});
+      const account = await store.getLoyaltyAccount(
+        req.params.tenantId, req.params.id);
+      if (!account) throw notFound("Cliente não encontrado");
+      const validDays = body.validDays ?? 30;
+      let coupon: Coupon | null = null;
+      for (let attempt = 0; attempt < 5 && !coupon; attempt++) {
+        try {
+          coupon = await store.createCoupon(req.params.tenantId, {
+            code: newReturnCouponCode(),
+            description: "Cupom de retorno (cliente sumido)",
+            discountType: body.discountType ?? "percent",
+            discountValue: body.discountValue ?? 15,
+            minOrderCents: body.minOrderCents ?? 0,
+            startsAt: nowFn(),
+            endsAt: new Date(
+              nowFn().getTime() + validDays * 24 * 3600 * 1000),
+            totalLimit: 1, perCustomerLimit: 1,
+            firstPurchaseOnly: false, birthdayOnly: false,
+            birthdayWindow: "month",
+            channels: body.channels ?? [...BENEFIT_CHANNELS],
+            restrictedPhone: account.phone,
+            active: true, createdBy: user.id,
+          });
+        } catch (err) {
+          if (attempt === 4) throw err;
+        }
+      }
+      await store.audit(req.params.tenantId, user.id,
+        "coupon.return_create",
+        { couponId: coupon!.id, accountId: account.id });
+      const discountLabel = coupon!.discountType === "percent"
+        ? `${coupon!.discountValue}% de desconto`
+        : `R$ ${(coupon!.discountValue / 100)
+            .toFixed(2).replace(".", ",")} de desconto`;
+      const firstName = account.name?.split(" ")[0] ?? "";
+      const message =
+        `Oi${firstName ? `, ${firstName}` : ""}! Sentimos sua falta ` +
+        `no ${tenant.name}. Preparamos um cupom só seu: ` +
+        `${coupon!.code} (${discountLabel}), válido por ` +
+        `${validDays} dias. É só informar seu telefone e o cupom ` +
+        `na próxima compra. Te esperamos!`;
+      return reply.status(201).send({
+        coupon: publicCoupon(coupon!), message,
+      });
+    },
+  );
+
+  // Preview p/ equipe aplicar (caixa/garçom): valida sem gravar.
+  app.post<{ Params: TenantParams }>(
+    "/tenants/:tenantId/loyalty/preview", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      const body = previewBenefitsSchema.parse(req.body ?? {});
+      let baseCents = body.subtotalCents ?? 0;
+      let channel: BenefitChannel = body.channel ?? "salao";
+      let excludeOrderId: string | null = null;
+      if (body.orderId) {
+        const view = await store.getOrder(
+          req.params.tenantId, body.orderId);
+        if (!view) throw notFound("Comanda não encontrada");
+        baseCents = benefitBaseForOrder(view);
+        channel = body.channel ?? channelForOrder(view.order);
+        excludeOrderId = view.order.id;
+      }
+      const benefits = buildBenefits(body, channel, user.id);
+      if (!benefits)
+        throw badRequest(
+          "Informe telefone, cupom ou pontos para conferir");
+      const quote = await store.previewOrderBenefits(
+        req.params.tenantId,
+        { benefits, baseCents, excludeOrderId });
+      const config = await loadLoyaltyConfig(req.params.tenantId);
+      return {
+        quote: publicBenefitQuote(quote),
+        baseCents,
+        pointsToEarnEstimate: earnPointsFor(
+          config, Math.max(0, baseCents - quote.totalDiscountCents)),
+      };
+    },
+  );
+
+  // Aplicar/remover benefício e identificar cliente na comanda
+  // (garçom/caixa aplicam; cozinha não).
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/benefits", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Comanda não encontrada");
+      const body = benefitRequestSchema.parse(req.body ?? {});
+      const view = await store.getOrder(
+        req.params.tenantId, req.params.id);
+      if (!view) throw notFound("Comanda não encontrada");
+      const benefits = buildBenefits(
+        body, channelForOrder(view.order), user.id);
+      if (!benefits ||
+          (!benefits.couponCode && benefits.redeemPoints <= 0))
+        throw badRequest("Informe um cupom ou pontos para aplicar");
+      const updated = await store.applyOrderBenefits(
+        req.params.tenantId, req.params.id,
+        { benefits, baseCents: benefitBaseForOrder(view) });
+      if (!updated) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "order.benefits_apply",
+        { orderId: req.params.id,
+          couponCode: updated.order.couponCode,
+          couponDiscountCents: updated.order.couponDiscountCents,
+          loyaltyPointsRedeemed:
+            updated.order.loyaltyPointsRedeemed,
+          loyaltyDiscountCents: updated.order.loyaltyDiscountCents });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: req.params.id,
+          tableId: updated.order.tableId ?? undefined });
+      return { order: publicOrderDetail(updated) };
+    },
+  );
+  app.delete<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/benefits", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Comanda não encontrada");
+      const updated = await store.removeOrderBenefits(
+        req.params.tenantId, req.params.id,
+        { actorId: user.id, at: nowFn() });
+      if (!updated) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "order.benefits_remove", { orderId: req.params.id });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: req.params.id,
+          tableId: updated.order.tableId ?? undefined });
+      return { order: publicOrderDetail(updated) };
+    },
+  );
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/orders/:id/identify", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, ORDER_STAFF);
+      requireUuidId(req.params.id, "Comanda não encontrada");
+      const body = identifyCustomerSchema.parse(req.body ?? {});
+      const result = await store.identifyOrderCustomer(
+        req.params.tenantId, req.params.id, {
+          phone: requireValidPhone(body.phone),
+          name: body.name ?? null, birthday: body.birthday ?? null,
+          revealAccessCode: true, at: nowFn(),
+        });
+      if (!result) throw notFound("Comanda não encontrada");
+      await store.audit(req.params.tenantId, user.id,
+        "order.identify",
+        { orderId: req.params.id, accountId: result.account.id,
+          created: result.created });
+      events.emit("order.updated", req.params.tenantId,
+        { orderId: req.params.id,
+          tableId: result.order.order.tableId ?? undefined });
+      return {
+        order: publicOrderDetail(result.order),
+        account: publicLoyaltyAccount(result.account),
+        accessCode: result.accessCode, created: result.created,
+      };
+    },
+  );
+
+  // ---- Público: consulta de saldo (telefone + código) ----
+  // Token da casa no link; saldo NUNCA só com telefone. Erro
+  // genérico p/ telefone/código errados + rate-limit de falhas.
+  async function resolvePublicLoyalty(token: string) {
+    if (token.length < 10 || token.length > 200) throw notFound();
+    const found = await store.findTenantByLoyaltyPublicTokenHash(
+      hashOpaqueToken(token));
+    if (!found || found.tenant.status === "suspended")
+      throw notFound();
+    return found;
+  }
+  app.get<{ Params: { token: string } }>(
+    "/public/loyalty/:token", async (req) => {
+      checkPublicReadRate(req, req.params.token);
+      const { tenant, settings } = await resolvePublicLoyalty(
+        req.params.token);
+      const tenantSettings = await store.getTenantSettings(tenant.id);
+      return {
+        tenant: {
+          name: tenantSettings?.displayName ?? tenant.name,
+          logoUrl: tenantSettings?.logoUrl ?? null,
+          accentColor: tenantSettings?.accentColor ?? null,
+        },
+        loyalty: publicLoyaltyRules(settings),
+      };
+    },
+  );
+  app.post<{ Params: { token: string } }>(
+    "/public/loyalty/:token/balance", async (req) => {
+      checkPublicRate(req, req.params.token);
+      const { tenant, settings } = await resolvePublicLoyalty(
+        req.params.token);
+      const body = publicBalanceSchema.parse(req.body ?? {});
+      const phone = normalizePhone(body.phone);
+      const failKey =
+        `loyalty-balance:${req.ip}:${tenant.id}:${phone}`;
+      if (rateExceeded(failKey, 10))
+        throw rateLimited(
+          "Muitas tentativas; tente novamente em alguns instantes");
+      let account: LoyaltyAccount;
+      try {
+        account = await verifyLoyaltyAccessCode(
+          tenant.id, phone, body.code);
+      } catch (err) {
+        recordRate(failKey, 15 * 60 * 1000);
+        throw err;
+      }
+      const movements = await store.listLoyaltyMovements(
+        tenant.id, account.id, 20);
+      const nextExpiry = movements
+        .filter((m) => m.remainingPoints > 0 && m.expiresAt)
+        .sort((a, b) =>
+          a.expiresAt!.getTime() - b.expiresAt!.getTime())[0];
+      return {
+        tenant: { name: tenant.name },
+        loyalty: publicLoyaltyRules(settings),
+        account: {
+          name: account.name,
+          pointsBalance: account.pointsBalance,
+          pointsValueCents:
+            account.pointsBalance * settings.pointValueCents,
+          purchasesCount: account.purchasesCount,
+          lastPurchaseAt: iso(account.lastPurchaseAt),
+          nextExpiryAt: iso(nextExpiry?.expiresAt ?? null),
+          nextExpiryPoints: nextExpiry?.remainingPoints ?? null,
+        },
+        movements: movements.map((m) => ({
+          type: m.type, points: m.points,
+          balanceAfter: m.balanceAfter,
+          expiresAt: iso(m.expiresAt),
+          createdAt: m.createdAt.toISOString(),
+        })),
       };
     },
   );

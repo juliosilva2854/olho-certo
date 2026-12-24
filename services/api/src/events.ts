@@ -16,7 +16,9 @@ export type EventType =
   | "alert.created" | "alert.updated"
   | "occupancy.updated" | "camera.updated"
   // Delivery/estoque (migration 0009).
-  | "delivery.updated" | "stock.updated";
+  | "delivery.updated" | "stock.updated"
+  // Reservas e fila de espera (migration 0017).
+  | "reservation.updated" | "waitlist.updated";
 
 export interface TenantEvent {
   type: EventType;
@@ -32,6 +34,8 @@ export interface TenantEvent {
   zoneId?: string;
   deliveryOrderId?: string;
   ingredientId?: string;
+  reservationId?: string;
+  waitlistEntryId?: string;
   at: string;
 }
 
@@ -40,6 +44,7 @@ export type TenantEventIds = {
   paymentIntentId?: string; fiscalDocumentId?: string; printJobId?: string;
   alertId?: string; cameraId?: string; zoneId?: string;
   deliveryOrderId?: string; ingredientId?: string;
+  reservationId?: string; waitlistEntryId?: string;
 };
 
 type Listener = (event: TenantEvent) => void;

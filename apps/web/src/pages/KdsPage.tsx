@@ -10,6 +10,7 @@ import { Icon } from "../icons";
 import { elapsedSecondsSince, formatElapsed, formatTime } from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
 import { advanceKdsItem, listKdsItems } from "../resources";
+import { itemDetailLines } from "../item-options-core";
 import {
   ORDER_ITEM_STATUS_LABELS,
   ORDER_TYPE_LABELS,
@@ -177,6 +178,13 @@ export function KdsPage() {
                             {item.participantName ?? item.authorName}
                             {item.tableLabel ? ` · ${item.tableLabel}` : ""}
                           </p>
+                        )}
+                        {itemDetailLines(item).length > 0 && (
+                          <ul className="kds-item-detail">
+                            {itemDetailLines(item).map((line) => (
+                              <li key={line}>{line}</li>
+                            ))}
+                          </ul>
                         )}
                         {item.note && <p className="kds-note">“{item.note}”</p>}
                         <p className="item-meta">

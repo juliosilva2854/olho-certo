@@ -15,7 +15,9 @@ import {
   useToast,
 } from "../components";
 import { Icon, type IconName } from "../icons";
-import { parsePercent, plural } from "../lib";
+import {
+  centsToInput, parsePercent, parsePriceToCents, plural,
+} from "../lib";
 import { printTableQrs } from "../resources";
 import { useAppearance } from "../theme";
 import {
@@ -23,11 +25,13 @@ import {
   ACCENT_LABELS,
   DENSITY_LABELS,
   MENU_MODE_LABELS,
+  PIZZA_PRICING_LABELS,
   THEME_LABELS,
   canWrite,
   type AccentColor,
   type Density,
   type MenuMode,
+  type PizzaPricingMode,
   type QrPrintResult,
   type ThemeMode,
 } from "../types";
@@ -70,6 +74,10 @@ export function SettingsPage() {
   const [serviceFee, setServiceFee] = useState("10");
   const [suggestedTip, setSuggestedTip] = useState("0");
   const [pinAutoLock, setPinAutoLock] = useState("5");
+  const [discountThresholdPercent, setDiscountThresholdPercent] =
+    useState("10");
+  const [discountThresholdValue, setDiscountThresholdValue] =
+    useState("");
   const [operationError, setOperationError] = useState<string | null>(null);
 
   // Folha de QRs das mesas p/ imprimir (0011).
@@ -89,6 +97,11 @@ export function SettingsPage() {
     setServiceFee(formatPercentInput(settings.serviceFeePercent));
     setSuggestedTip(formatPercentInput(settings.suggestedTipPercent));
     setPinAutoLock(String(settings.pinAutoLockMinutes ?? 5));
+    setDiscountThresholdPercent(formatPercentInput(
+      settings.discountReasonThresholdPercent ?? 10));
+    setDiscountThresholdValue(
+      settings.discountReasonThresholdCents != null
+        ? centsToInput(settings.discountReasonThresholdCents) : "");
   }, [settings]);
 
   if (!activeTenant) return null;
@@ -160,6 +173,20 @@ export function SettingsPage() {
     if (tip === null || tip > 100) {
       return setOperationError("Gorjeta sugerida inválida — use de 0 a 100%.");
     }
+    const thresholdPercent = parsePercent(discountThresholdPercent);
+    if (thresholdPercent === null || thresholdPercent > 100) {
+      return setOperationError(
+        "Limite do desconto inválido — use de 0 a 100% " +
+        "(100 desliga a exigência pelo percentual).");
+    }
+    const thresholdCents = discountThresholdValue.trim()
+      ? parsePriceToCents(discountThresholdValue)
+      : null;
+    if (discountThresholdValue.trim() && thresholdCents === null) {
+      return setOperationError(
+        "Limite do desconto em R$ inválido — ex.: 50,00, " +
+        "ou deixe vazio para não usar limite em valor.");
+    }
     const lockMinutes = Number(pinAutoLock);
     if (!Number.isInteger(lockMinutes) || lockMinutes < 0 || lockMinutes > 60) {
       return setOperationError(
@@ -172,6 +199,8 @@ export function SettingsPage() {
         serviceFeePercent: fee,
         suggestedTipPercent: tip,
         pinAutoLockMinutes: lockMinutes,
+        discountReasonThresholdPercent: thresholdPercent,
+        discountReasonThresholdCents: thresholdCents,
       },
       "Operação atualizada. A taxa padrão já vale no próximo fechamento.",
     );
@@ -442,6 +471,37 @@ export function SettingsPage() {
                     <small>Mostrada ao cliente no cardápio QR. 0 = não sugerir.</small>
                   </label>
                 </div>
+                <div className="form-row">
+                  <label className="field">
+                    <span>Desconto que exige motivo: acima de (%)</span>
+                    <input
+                      value={discountThresholdPercent}
+                      onChange={(e) =>
+                        setDiscountThresholdPercent(e.target.value)}
+                      inputMode="decimal"
+                      placeholder="10"
+                    />
+                    <small>
+                      Desconto manual acima deste % do subtotal pede
+                      motivo no fechamento (fica registrado com autor).
+                      100 desliga a exigência pelo percentual.
+                    </small>
+                  </label>
+                  <label className="field">
+                    <span>…ou acima de (R$)</span>
+                    <input
+                      value={discountThresholdValue}
+                      onChange={(e) =>
+                        setDiscountThresholdValue(e.target.value)}
+                      inputMode="decimal"
+                      placeholder="Vazio = sem limite em valor"
+                    />
+                    <small>
+                      Vale o que passar primeiro: percentual ou valor.
+                      Cancelamento de item/comanda sempre pede motivo.
+                    </small>
+                  </label>
+                </div>
                 <label className="field">
                   <span>Bloqueio automático do PIN (minutos)</span>
                   <input
@@ -546,6 +606,34 @@ export function SettingsPage() {
                 </button>
               ))}
             </div>
+
+            <label className="field">
+              <span>Pizza meio a meio: regra de preço da casa</span>
+              <select
+                value={settings.pizzaPricingMode ?? "highest"}
+                disabled={!writable || savingKey !== null}
+                onChange={(e) => {
+                  const mode = e.target.value as PizzaPricingMode;
+                  if (mode !== (settings.pizzaPricingMode ?? "highest"))
+                    void saveTenant(
+                      "pizza-pricing",
+                      { pizzaPricingMode: mode },
+                      `Pizza meio a meio: ${PIZZA_PRICING_LABELS[mode].toLowerCase()}.`,
+                    );
+                }}
+              >
+                {(Object.keys(PIZZA_PRICING_LABELS) as PizzaPricingMode[])
+                  .map((mode) => (
+                    <option key={mode} value={mode}>
+                      {PIZZA_PRICING_LABELS[mode]}
+                    </option>
+                  ))}
+              </select>
+              <small>
+                Vale para todos os sabores; um sabor pode ter regra
+                própria no Catálogo.
+              </small>
+            </label>
 
             <div className="settings-preview" aria-label="Prévia do cardápio">
               <div className="settings-preview-head">

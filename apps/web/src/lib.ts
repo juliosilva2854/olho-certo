@@ -205,3 +205,77 @@ export function safeImageUrl(
     return null;
   }
 }
+
+// ---- Reservas/fila: datas no fuso configurado da casa ----
+
+/** "YYYY-MM-DD" de um instante no fuso informado. */
+export function dateStrInTz(date: Date, tz: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(date);
+  const get = (type: string) =>
+    parts.find((part) => part.type === type)?.value ?? "";
+  return `${get("year")}-${get("month")}-${get("day")}`;
+}
+
+/** Soma dias a "YYYY-MM-DD" (calendário puro, sem fuso). */
+export function addDaysToDateStr(dateStr: string, days: number): string {
+  const [y, m, d] = dateStr.split("-").map(Number) as
+    [number, number, number];
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+}
+
+function tzOffsetMs(date: Date, tz: string): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz, hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).formatToParts(date);
+  const get = (type: string) =>
+    Number(parts.find((part) => part.type === type)?.value ?? 0);
+  const asUtc = Date.UTC(
+    get("year"), get("month") - 1, get("day"),
+    get("hour") % 24, get("minute"), get("second"));
+  return asUtc - Math.floor(date.getTime() / 1000) * 1000;
+}
+
+/**
+ * Valor de <input type="datetime-local"> ("YYYY-MM-DDTHH:MM")
+ * interpretado no fuso da casa -> ISO UTC p/ a API.
+ */
+export function zonedLocalInputToIso(value: string, tz: string): string {
+  const [datePart, timePart] = value.split("T");
+  const [y, m, d] = (datePart ?? "").split("-").map(Number) as
+    [number, number, number];
+  const [hh, mm] = (timePart ?? "00:00").split(":").map(Number) as
+    [number, number];
+  const guess = Date.UTC(y, m - 1, d, hh, mm);
+  let utc = guess - tzOffsetMs(new Date(guess), tz);
+  utc = guess - tzOffsetMs(new Date(utc), tz);
+  return new Date(utc).toISOString();
+}
+
+/** ISO UTC -> valor de datetime-local no fuso da casa. */
+export function isoToZonedLocalInput(iso: string, tz: string): string {
+  const date = new Date(iso);
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz, hourCycle: "h23",
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit",
+  }).formatToParts(date);
+  const get = (type: string) =>
+    parts.find((part) => part.type === type)?.value ?? "00";
+  return `${get("year")}-${get("month")}-${get("day")}` +
+    `T${get("hour")}:${get("minute")}`;
+}
+
+/** Telefone só dígitos -> "(11) 98765-4321" (ou como veio). */
+export function formatPhone(phone: string | null | undefined): string {
+  if (!phone) return "—";
+  const digits = phone.replace(/\D/g, "");
+  if (digits.length === 11)
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 7)}-${digits.slice(7)}`;
+  if (digits.length === 10)
+    return `(${digits.slice(0, 2)}) ${digits.slice(2, 6)}-${digits.slice(6)}`;
+  return phone;
+}

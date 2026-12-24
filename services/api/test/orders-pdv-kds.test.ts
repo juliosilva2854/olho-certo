@@ -48,8 +48,8 @@ const post = (app: App, url: string, auth: Auth, payload?: object) =>
   app.inject({ method: "POST", url, headers: auth, payload });
 const get = (app: App, url: string, auth: Auth) =>
   app.inject({ method: "GET", url, headers: auth });
-const del = (app: App, url: string, auth: Auth) =>
-  app.inject({ method: "DELETE", url, headers: auth });
+const del = (app: App, url: string, auth: Auth, payload?: object) =>
+  app.inject({ method: "DELETE", url, headers: auth, payload });
 
 async function makeProduct(
   app: App, owner: Person, name: string, priceCents: number,
@@ -128,7 +128,8 @@ test("fluxo completo: mesa, itens, KDS, conta, fechamento com desconto/taxa/spli
   const extra = (await post(app, `${base}/orders/${order.id}/items`,
     owner.auth, { productId: cerveja.id, quantity: 1 })).json().item;
   const cancelled = await del(app,
-    `${base}/orders/${order.id}/items/${extra.id}`, owner.auth);
+    `${base}/orders/${order.id}/items/${extra.id}`, owner.auth,
+    { reasonCode: "erro_lancamento" });
   assert.equal(cancelled.statusCode, 200, cancelled.body);
   assert.equal(cancelled.json().item.status, "cancelled");
   assert.ok(cancelled.json().item.cancelledAt);
@@ -261,7 +262,7 @@ test("desconto em reais, pagamento insuficiente, descontos conflitantes, transfe
 
   // Desconto em reais fecha: 3000 - 500 = 2500, sem troco.
   const closed = await post(app, `${base}/orders/${order.id}/close`,
-    owner.auth, { discountCents: 500,
+    owner.auth, { discountCents: 500, discountReasonCode: "cortesia",
       payments: [{ method: "card", amountCents: 2500 }] });
   assert.equal(closed.statusCode, 200, closed.body);
   assert.equal(closed.json().order.discountCents, 500);

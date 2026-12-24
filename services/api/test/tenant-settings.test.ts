@@ -54,6 +54,9 @@ const DEFAULT_SETTINGS = {
   defaultTheme: "auto", density: "comfortable", serviceFeePercent: 10,
   qrMessage: null, showServiceFee: true, suggestedTipPercent: null,
   menuMode: "collective", pinAutoLockMinutes: 5,
+  pizzaPricingMode: "highest",
+  discountReasonThresholdPercent: 10,
+  discountReasonThresholdCents: null,
 };
 
 test("settings: defaults sem linha (displayName = nome do tenant)", async () => {
@@ -289,6 +292,12 @@ test("menu público QR traz settings públicas (defaults e customizadas)", async
     displayName: "Bar do Julio", logoUrl: null, accentColor: "verde",
     qrMessage: null, showServiceFee: true, serviceFeePercent: 10,
     suggestedTipPercent: null, menuMode: "collective",
+    pizzaPricingMode: "highest",
+    loyalty: {
+      enabled: true, pointsPerReal: 1, pointValueCents: 5,
+      minRedeemPoints: 100, pointsExpiryDays: 180,
+      allowCombineCouponPoints: true,
+    },
   });
   assert.equal(before.json().tenant.name, "Bar do Julio");
   assert.equal(before.json().table.label, "Mesa 1");
@@ -308,5 +317,11 @@ test("menu público QR traz settings públicas (defaults e customizadas)", async
     accentColor: "ambar", qrMessage: "Bem-vindo! Peça pelo QR.",
     showServiceFee: false, serviceFeePercent: 12.5,
     suggestedTipPercent: 10, menuMode: "collective",
+    pizzaPricingMode: "highest",
+    loyalty: {
+      enabled: true, pointsPerReal: 1, pointValueCents: 5,
+      minRedeemPoints: 100, pointsExpiryDays: 180,
+      allowCombineCouponPoints: true,
+    },
   });
 });

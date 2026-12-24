@@ -21,21 +21,25 @@ import { Icon } from "../icons";
 import { copyText, formatPrice, formatTime, parsePriceToCents, safeImageUrl } from "../lib";
 import {
   getPublicDelivery,
+  previewPublicDeliveryBenefits,
   getPublicDeliveryTracking,
   submitPublicDeliveryOrder,
 } from "../resources";
+import { itemDetailLines, productNeedsOptions } from "../item-options-core";
+import {
+  ConfigureProductModal, PublicCartLines, addConfiguredLine,
+  cartTotals, configuredQuantity, plainQuantity, setPlainQuantity,
+  type PublicCartLine,
+} from "../public-cart";
 import {
   DELIVERY_STATUS_LABELS,
+  type BenefitPreview,
   type DeliveryOrderStatus,
   type FulfillmentType,
   type PublicDelivery,
   type PublicDeliveryTracking,
+  type PublicProduct,
 } from "../types";
-
-interface CartLine {
-  quantity: number;
-  note: string;
-}
 
 const TRACKING_STEPS: DeliveryOrderStatus[] = [
   "received",
@@ -65,7 +69,8 @@ export function PublicDeliveryPage({
 }) {
   const [menu, setMenu] = useState<PublicDelivery | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [cart, setCart] = useState<Record<string, CartLine>>({});
+  const [cart, setCart] = useState<PublicCartLine[]>([]);
+  const [configuring, setConfiguring] = useState<PublicProduct | null>(null);
   const [fulfillment, setFulfillment] = useState<FulfillmentType>("delivery");
   const [name, setName] = useState("");
   const [phone, setPhone] = useState("");
@@ -90,6 +95,18 @@ export function PublicDeliveryPage({
   const [search, setSearch] = useState("");
   const [otherNeighborhood, setOtherNeighborhood] = useState("");
   const [changeFor, setChangeFor] = useState("");
+  // Fidelidade e cupons (0018): conferidos no servidor antes de
+  // enviar; resgate exige código de acesso.
+  const [birthday, setBirthday] = useState("");
+  const [couponCode, setCouponCode] = useState("");
+  const [redeemPoints, setRedeemPoints] = useState("");
+  const [loyaltyCode, setLoyaltyCode] = useState("");
+  const [benefitQuote, setBenefitQuote] = useState<
+    (BenefitPreview & { subtotalCents: number;
+                        discountCents: number }) | null>(null);
+  const [benefitError, setBenefitError] = useState<string | null>(
+    null);
+  const [benefitBusy, setBenefitBusy] = useState(false);
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     try {
       const saved = localStorage.getItem("olho-certo.publicTheme");
@@ -126,18 +143,14 @@ export function PublicDeliveryPage({
     [menu],
   );
   const cartLines = useMemo(
-    () =>
-      Object.entries(cart)
-        .filter(([, line]) => line.quantity > 0)
-        .map(([productId, line]) => ({ product: productsById.get(productId), ...line }))
-        .filter((line) => line.product !== undefined),
+    () => cart
+      .filter((line) => line.quantity > 0 &&
+        productsById.has(line.productId))
+      .map((line) => ({ ...line, product: productsById.get(line.productId)! })),
     [cart, productsById],
   );
-  const subtotal = cartLines.reduce(
-    (sum, line) => sum + (line.product?.priceCents ?? 0) * line.quantity,
-    0,
-  );
-  const cartCount = cartLines.reduce((sum, line) => sum + line.quantity, 0);
+  const { totalCents: subtotal, count: cartCount } =
+    cartTotals(cartLines);
 
   const config = menu?.config;
   // "Outro bairro" no seletor: o nome real vai no campo ao lado —
@@ -161,23 +174,44 @@ export function PublicDeliveryPage({
     );
     return match ? match.feeCents : config.defaultFeeCents;
   }, [config, fulfillment, effectiveNeighborhood]);
-  const total = subtotal + (neighborhoodFee ?? 0);
+  const benefitDiscount = benefitQuote?.discountCents ?? 0;
+  const total = Math.max(0, subtotal - benefitDiscount) +
+    (neighborhoodFee ?? 0);
   const belowMinimum =
     config !== undefined && config.minOrderCents > 0 && subtotal < config.minOrderCents;
   const missingForMinimum = config ? config.minOrderCents - subtotal : 0;
 
-  function setQuantity(productId: string, quantity: number) {
-    setCart((current) => ({
-      ...current,
-      [productId]: { note: current[productId]?.note ?? "", quantity },
-    }));
+  useEffect(() => {
+    setBenefitQuote(null);
+  }, [cart]);
+
+  async function handlePreviewBenefits() {
+    setBenefitBusy(true);
+    setBenefitError(null);
+    try {
+      setBenefitQuote(await previewPublicDeliveryBenefits(token, {
+        phone: phone.trim() || null,
+        name: name.trim() || null,
+        birthday: birthday || null,
+        couponCode: couponCode.trim().toUpperCase() || null,
+        redeemPoints: Number.parseInt(redeemPoints, 10) || 0,
+        loyaltyCode: loyaltyCode.trim() || null,
+        items: cartLines.map((line) => ({
+          productId: line.product.id,
+          quantity: line.quantity,
+          selection: line.selection,
+        })),
+      }));
+    } catch (err) {
+      setBenefitQuote(null);
+      setBenefitError(errorMessage(err));
+    } finally {
+      setBenefitBusy(false);
+    }
   }
 
-  function setNote(productId: string, note: string) {
-    setCart((current) => ({
-      ...current,
-      [productId]: { quantity: current[productId]?.quantity ?? 0, note },
-    }));
+  function setQuantity(product: PublicProduct, quantity: number) {
+    setCart((current) => setPlainQuantity(current, product, quantity));
   }
 
   function validate(): string | null {
@@ -193,6 +227,12 @@ export function PublicDeliveryPage({
     const phoneDigits = phone.replace(/\D/g, "");
     if (phoneDigits.length < 10 || phoneDigits.length > 13) {
       return "Informe um telefone/WhatsApp válido com DDD.";
+    }
+    if ((couponCode.trim() ||
+        (Number.parseInt(redeemPoints, 10) || 0) > 0) &&
+        !benefitQuote) {
+      return "Confira o cupom/pontos antes de enviar o pedido " +
+        "(botão “Conferir cupom/pontos”).";
     }
     if (paymentMethod === "cash" && changeFor.trim()) {
       const changeCents = parsePriceToCents(changeFor);
@@ -241,13 +281,19 @@ export function PublicDeliveryPage({
             ? `Troco para ${formatPrice(parsePriceToCents(changeFor) ?? 0)}`
             : "",
         ].filter(Boolean).join(" · ") || undefined,
+        birthday: birthday || undefined,
+        couponCode: couponCode.trim().toUpperCase() || undefined,
+        redeemPoints:
+          (Number.parseInt(redeemPoints, 10) || 0) || undefined,
+        loyaltyCode: loyaltyCode.trim() || undefined,
         items: cartLines.map((line) => ({
-          productId: line.product!.id,
+          productId: line.product.id,
           quantity: line.quantity,
           note: line.note.trim() || undefined,
+          selection: line.selection,
         })),
       });
-      setCart({});
+      setCart([]);
       if (result.trackingToken) {
         try {
           localStorage.setItem(storageKey(token), result.trackingToken);
@@ -487,8 +533,10 @@ export function PublicDeliveryPage({
                         <DeliveryProduct
                           key={product.id}
                           product={product}
-                          quantity={cart[product.id]?.quantity ?? 0}
-                          onQuantity={(q) => setQuantity(product.id, q)}
+                          quantity={plainQuantity(cart, product.id)}
+                          configuredCount={configuredQuantity(cart, product.id)}
+                          onQuantity={(q) => setQuantity(product, q)}
+                          onConfigure={() => setConfiguring(product)}
                         />
                       ))}
                     </ul>
@@ -502,8 +550,10 @@ export function PublicDeliveryPage({
                         <DeliveryProduct
                           key={product.id}
                           product={product}
-                          quantity={cart[product.id]?.quantity ?? 0}
-                          onQuantity={(q) => setQuantity(product.id, q)}
+                          quantity={plainQuantity(cart, product.id)}
+                          configuredCount={configuredQuantity(cart, product.id)}
+                          onQuantity={(q) => setQuantity(product, q)}
+                          onConfigure={() => setConfiguring(product)}
                         />
                       ))}
                     </ul>
@@ -512,30 +562,26 @@ export function PublicDeliveryPage({
               </>
             )}
 
+            {configuring && menu && (
+              <ConfigureProductModal
+                product={configuring}
+                flavors={menu.products}
+                tenantPizzaMode={menu.settings?.pizzaPricingMode}
+                onClose={() => setConfiguring(null)}
+                onAdd={(result, quantity, note) => setCart((current) =>
+                  addConfiguredLine(
+                    current, configuring, result, quantity, note))}
+              />
+            )}
+
             {cartLines.length > 0 && (
               <form className="card public-cart" id="finalizar" onSubmit={handleSend}>
                 <h2>Seu pedido</h2>
-                <ul className="public-cart-lines">
-                  {cartLines.map((line) => (
-                    <li key={line.product!.id}>
-                      <div className="public-cart-line-head">
-                        <span>
-                          {line.quantity}× {line.product!.name}
-                        </span>
-                        <strong>
-                          {formatPrice(line.product!.priceCents * line.quantity)}
-                        </strong>
-                      </div>
-                      <input
-                        value={line.note}
-                        onChange={(e) => setNote(line.product!.id, e.target.value)}
-                        placeholder="Observação (ex.: sem cebola)"
-                        maxLength={500}
-                        aria-label={`Observação para ${line.product!.name}`}
-                      />
-                    </li>
-                  ))}
-                </ul>
+                <PublicCartLines
+                  lines={cart}
+                  productsById={productsById}
+                  onChange={setCart}
+                />
 
                 <div
                   className="segmented segmented-wide"
@@ -727,6 +773,110 @@ export function PublicDeliveryPage({
                   />
                 </label>
 
+                {config.loyalty && (
+                  <section aria-label="Fidelidade e cupons">
+                    <h3>
+                      <Icon name="sparkle" size={19} /> Fidelidade e
+                      cupons
+                    </h3>
+                    <p className="muted small-note">
+                      {config.loyalty.enabled
+                        ? `Seu telefone ganha ` +
+                          `${config.loyalty.pointsPerReal} ponto(s) ` +
+                          `por R$ 1 neste pedido. Cada ponto vale ` +
+                          `${formatPrice(
+                            config.loyalty.pointValueCents)} no ` +
+                          `resgate (mínimo ` +
+                          `${config.loyalty.minRedeemPoints}).`
+                        : "Programa de pontos pausado; cupons " +
+                          "continuam valendo."}{" "}
+                      Desconto vale sobre os itens, sem a taxa de
+                      entrega.
+                    </p>
+                    <div className="form-row form-row-3">
+                      <label className="field">
+                        <span>Cupom</span>
+                        <input
+                          value={couponCode}
+                          onChange={(e) => {
+                            setCouponCode(
+                              e.target.value.toUpperCase());
+                            setBenefitQuote(null);
+                          }}
+                          placeholder="Ex.: BEMVINDO15"
+                        />
+                      </label>
+                      <label className="field">
+                        <span>Resgatar pontos</span>
+                        <input
+                          type="number" min={0} value={redeemPoints}
+                          onChange={(e) => {
+                            setRedeemPoints(e.target.value);
+                            setBenefitQuote(null);
+                          }}
+                          placeholder="0"
+                        />
+                      </label>
+                      <label className="field">
+                        <span>Código de acesso</span>
+                        <input
+                          value={loyaltyCode}
+                          onChange={(e) =>
+                            setLoyaltyCode(e.target.value)}
+                          autoComplete="off"
+                          placeholder="p/ resgatar pontos"
+                        />
+                      </label>
+                    </div>
+                    <label className="field">
+                      <span>Aniversário (opcional, p/ cupom)</span>
+                      <input
+                        type="date" value={birthday}
+                        onChange={(e) => {
+                          setBirthday(e.target.value);
+                          setBenefitQuote(null);
+                        }}
+                      />
+                    </label>
+                    {benefitError && (
+                      <div className="alert alert-error" role="alert">
+                        {benefitError}
+                      </div>
+                    )}
+                    {benefitQuote && (
+                      <p role="status">
+                        Desconto conferido:{" "}
+                        <strong>
+                          − {formatPrice(benefitQuote.discountCents)}
+                        </strong>
+                        {benefitQuote.quote.coupon
+                          ? ` (cupom ${benefitQuote.quote.coupon.code})`
+                          : ""}
+                        {benefitQuote.quote.redeemPoints > 0
+                          ? ` (${benefitQuote.quote.redeemPoints} pontos)`
+                          : ""}
+                        . Se mudar o carrinho, confira de novo.
+                      </p>
+                    )}
+                    <button
+                      type="button"
+                      className="button button-secondary"
+                      disabled={benefitBusy ||
+                        (!couponCode.trim() &&
+                          !(Number.parseInt(redeemPoints, 10) > 0))}
+                      onClick={() => void handlePreviewBenefits()}
+                    >
+                      {benefitBusy ? "Conferindo…"
+                        : "Conferir cupom/pontos"}
+                    </button>
+                    <p className="muted small-note">
+                      Resgatar pontos pede o código de acesso que a
+                      casa te entregou — assim ninguém gasta seus
+                      pontos digitando seu telefone.
+                    </p>
+                  </section>
+                )}
+
                 <dl className="totals-list">
                   <div>
                     <dt>Itens</dt>
@@ -746,6 +896,20 @@ export function PublicDeliveryPage({
                         : "Grátis"}
                     </dd>
                   </div>
+                  {benefitDiscount > 0 && (
+                    <div>
+                      <dt>
+                        Desconto
+                        {benefitQuote?.quote.coupon
+                          ? ` (cupom ${benefitQuote.quote.coupon.code})`
+                          : ""}
+                        {(benefitQuote?.quote.redeemPoints ?? 0) > 0
+                          ? ` (${benefitQuote?.quote.redeemPoints} pontos)`
+                          : ""}
+                      </dt>
+                      <dd>− {formatPrice(benefitDiscount)}</dd>
+                    </div>
+                  )}
                   <div className="totals-strong">
                     <dt>Total</dt>
                     <dd>{formatPrice(total)}</dd>
@@ -950,6 +1114,11 @@ function TrackingView({
                   <span>
                     {item.quantity}× {item.name}
                     {item.note ? ` — ${item.note}` : ""}
+                    {itemDetailLines(item).length > 0 && (
+                      <span className="item-meta">
+                        {itemDetailLines(item).join(" · ")}
+                      </span>
+                    )}
                   </span>
                   {item.unitPriceCents > 0 && (
                     <strong>{formatPrice(item.unitPriceCents * item.quantity)}</strong>
@@ -963,10 +1132,29 @@ function TrackingView({
               <dt>Itens</dt>
               <dd>{formatPrice(tracking.subtotalCents)}</dd>
             </div>
+            {(tracking.discountCents ?? 0) > 0 && (
+              <div>
+                <dt>
+                  Desconto
+                  {tracking.couponCode
+                    ? ` (cupom ${tracking.couponCode})` : ""}
+                  {(tracking.loyaltyPointsRedeemed ?? 0) > 0
+                    ? ` (${tracking.loyaltyPointsRedeemed} pontos)`
+                    : ""}
+                </dt>
+                <dd>− {formatPrice(tracking.discountCents ?? 0)}</dd>
+              </div>
+            )}
             {tracking.fulfillmentType === "delivery" && (
               <div>
                 <dt>Taxa de entrega</dt>
                 <dd>{formatPrice(tracking.deliveryFeeCents)}</dd>
+              </div>
+            )}
+            {(tracking.loyaltyPointsEarned ?? 0) > 0 && (
+              <div>
+                <dt>Pontos ganhos</dt>
+                <dd>+ {tracking.loyaltyPointsEarned}</dd>
               </div>
             )}
             <div className="totals-strong">
@@ -1020,17 +1208,22 @@ function TrackingView({
 function DeliveryProduct({
   product,
   quantity,
+  configuredCount = 0,
   onQuantity,
+  onConfigure,
 }: {
   product: PublicDelivery["products"][number];
   quantity: number;
+  configuredCount?: number;
   onQuantity: (quantity: number) => void;
+  onConfigure?: () => void;
 }) {
+  const needsOptions = productNeedsOptions(product);
   const [imageFailed, setImageFailed] = useState(false);
   const imageSrc = safeImageUrl(product.imageUrl);
   const showImage = Boolean(imageSrc) && !imageFailed;
   return (
-    <li className={quantity > 0
+    <li className={quantity > 0 || configuredCount > 0
       ? "public-product public-product-selected" : "public-product"}>
       {showImage ? (
         <img
@@ -1056,14 +1249,33 @@ function DeliveryProduct({
         {product.description && (
           <span className="item-meta">{product.description}</span>
         )}
-        <span className="price">{formatPrice(product.priceCents)}</span>
+        <span className="price">
+          {formatPrice(product.priceCents)}
+          {needsOptions && (
+            <span className="item-meta">
+              {product.kind === "combo" ? " · combo" :
+                product.kind === "pizza" ? " · inteira ou meio a meio" :
+                " · com adicionais"}
+            </span>
+          )}
+        </span>
       </div>
-      <QtyStepper
-        value={quantity}
-        onChange={onQuantity}
-        min={0}
-        label={product.name}
-      />
+      {needsOptions ? (
+        <button
+          type="button" className="button button-secondary"
+          onClick={onConfigure}
+        >
+          Escolher opções
+          {configuredCount > 0 ? ` (${configuredCount} no pedido)` : ""}
+        </button>
+      ) : (
+        <QtyStepper
+          value={quantity}
+          onChange={onQuantity}
+          min={0}
+          label={product.name}
+        />
+      )}
     </li>
   );
 }

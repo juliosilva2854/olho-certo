@@ -65,6 +65,111 @@ export interface Category {
 
 export type Station = "kitchen" | "bar" | "counter" | "none";
 
+// ---- Adicionais/opções/combos/pizza (0016) ----
+export type ProductKind = "standard" | "combo" | "pizza";
+export const PRODUCT_KIND_LABELS: Record<ProductKind, string> = {
+  standard: "Produto comum",
+  combo: "Combo (preço fechado)",
+  pizza: "Pizza (meio a meio)",
+};
+export type PizzaPricingMode = "highest" | "average";
+export const PIZZA_PRICING_LABELS: Record<PizzaPricingMode, string> = {
+  highest: "Pelo maior sabor",
+  average: "Pela média dos sabores",
+};
+
+/** Opção de adicional como o lançamento enxerga (só ativas). */
+export interface EffectiveModifierOption {
+  id: string;
+  name: string;
+  priceCents: number;
+  sortOrder: number;
+}
+export interface EffectiveModifierGroup {
+  id: string;
+  name: string;
+  required: boolean;
+  minSelect: number;
+  maxSelect: number | null;
+  sortOrder: number;
+  options: EffectiveModifierOption[];
+}
+/** Grupo completo da gestão (com vínculos e opções inativas). */
+export interface ModifierGroup extends EffectiveModifierGroup {
+  active: boolean;
+  productIds: string[];
+  categoryIds: string[];
+  options: Array<EffectiveModifierOption & {
+    groupId: string;
+    active: boolean;
+  }>;
+}
+export interface ComboComponentView {
+  id: string;
+  componentProductId: string;
+  componentName: string;
+  quantity: number;
+  sortOrder: number;
+}
+export interface ComboSlotView {
+  id: string;
+  name: string;
+  required: boolean;
+  minSelect: number;
+  maxSelect: number | null;
+  sortOrder: number;
+  options: Array<{
+    id: string;
+    componentProductId: string;
+    componentName: string;
+    quantity: number;
+    extraPriceCents: number;
+    sortOrder: number;
+  }>;
+}
+export interface ComboDefinitionView {
+  productId: string;
+  components: ComboComponentView[];
+  slots: ComboSlotView[];
+}
+
+/** Escolhas do item: só ids/qtd — o servidor precifica. */
+export interface ItemSelection {
+  modifiers?: Array<{ optionId: string; quantity?: number }>;
+  comboChoices?: Array<{
+    slotId: string; productId: string; quantity?: number;
+  }>;
+  pizza?: {
+    secondFlavorProductId: string;
+    firstNote?: string;
+    secondNote?: string;
+  } | null;
+}
+
+/** Snapshot do adicional no item lançado. */
+export interface OrderItemModifier {
+  id?: string;
+  optionId?: string | null;
+  groupId?: string | null;
+  groupName: string;
+  optionName: string;
+  priceCents: number;
+  quantity: number;
+}
+/** Snapshot de componente do combo / metade da pizza. */
+export interface OrderItemComponent {
+  id?: string;
+  kind: "combo" | "pizza_half";
+  slotId?: string | null;
+  slotName: string | null;
+  productId?: string | null;
+  productName: string;
+  quantity: number;
+  unitPriceCents?: number;
+  extraPriceCents: number;
+  note: string;
+}
+
 export interface Product {
   id: string;
   categoryId: string;
@@ -79,6 +184,30 @@ export interface Product {
   ncm?: string | null;
   cfop?: string | null;
   csosn?: string | null;
+  /** standard | combo | pizza (0016). */
+  kind?: ProductKind;
+  /** Regra meio a meio do produto; null = herda a casa. */
+  pizzaPricingMode?: PizzaPricingMode | null;
+  /** Grupos de adicionais que valem p/ este produto. */
+  modifierGroups?: EffectiveModifierGroup[];
+  /** Componentes/slots quando kind=combo. */
+  combo?: ComboDefinitionView | null;
+}
+
+/** Produto como aparece nos cardápios públicos (QR/delivery). */
+export interface PublicProduct {
+  id: string;
+  categoryId: string;
+  name: string;
+  description: string | null;
+  priceCents: number;
+  station?: Station;
+  active: boolean;
+  imageUrl?: string | null;
+  kind?: ProductKind;
+  pizzaPricingMode?: PizzaPricingMode | null;
+  modifierGroups?: EffectiveModifierGroup[];
+  combo?: ComboDefinitionView | null;
 }
 
 export interface Area {
@@ -207,6 +336,10 @@ export interface OrderItem {
   productId: string;
   productName: string;
   unitPriceCents: number;
+  /** Base sem adicionais (0016). */
+  basePriceCents?: number;
+  modifiers?: OrderItemModifier[];
+  components?: OrderItemComponent[];
   quantity: number;
   note: string | null;
   station: Station;
@@ -237,6 +370,16 @@ export interface OrderDetail extends OrderSummary {
   payments: OrderPayment[];
   subtotalCents: number;
   discountCents: number;
+  /** Fidelidade/cupons (0018): snapshot do benefício na comanda. */
+  customerPhone?: string | null;
+  couponCode?: string | null;
+  couponDiscountCents?: number;
+  loyaltyPointsRedeemed?: number;
+  loyaltyDiscountCents?: number;
+  loyaltyPointsEarned?: number;
+  manualDiscountCents?: number;
+  /** Transitório do fechamento: saldo/ganho/código novo. */
+  loyalty?: OrderLoyaltyResult | null;
   discountPercent: number | null;
   serviceFeePercent: number | null;
   serviceFeeCents: number;
@@ -295,16 +438,7 @@ export interface PublicMenu {
   /** Customização do tenant para o cardápio QR (fase 6); pode faltar. */
   settings?: PublicMenuSettings;
   categories: { id: string; name: string; sortOrder: number }[];
-  products: {
-    id: string;
-    categoryId: string;
-    name: string;
-    description: string | null;
-    priceCents: number;
-    station: Station;
-    active: boolean;
-    imageUrl?: string | null;
-  }[];
+  products: PublicProduct[];
 }
 
 /** Sessão da mesa vista pelo participante do QR (0011). */
@@ -317,6 +451,8 @@ export interface PublicSessionItem {
   status: OrderItemStatus;
   authorName: string | null;
   createdAt: string;
+  modifiers?: OrderItemModifier[];
+  components?: OrderItemComponent[];
 }
 export interface PublicSessionOrder {
   id: string;
@@ -325,8 +461,10 @@ export interface PublicSessionOrder {
   participantName: string | null;
   billRequestedAt: string | null;
   splitCount: number;
+  loyalty?: PublicOrderLoyalty;
   items: PublicSessionItem[];
   subtotalCents: number;
+  discountCents?: number;
   serviceFeePercent: number;
   serviceFeeCents: number;
   totalCents: number;
@@ -955,6 +1093,12 @@ export interface TenantSettings {
   suggestedTipPercent: number;
   menuMode: MenuMode;
   pinAutoLockMinutes: number;
+  /** Regra padrão da pizza meio a meio (0016). */
+  pizzaPricingMode?: PizzaPricingMode;
+  /** Desconto manual acima deste % do subtotal exige motivo (0019). */
+  discountReasonThresholdPercent?: number;
+  /** Idem em R$ (centavos); null = sem limite em valor. */
+  discountReasonThresholdCents?: number | null;
 }
 
 export type TenantSettingsPatch = Partial<
@@ -981,6 +1125,8 @@ export interface PublicMenuSettings {
   serviceFeePercent: number;
   suggestedTipPercent: number;
   menuMode: MenuMode;
+  pizzaPricingMode?: PizzaPricingMode;
+  loyalty?: LoyaltyRules;
 }
 
 // ---- Câmeras, zonas, ocupação, alertas e edge ----
@@ -1110,6 +1256,20 @@ export interface SalonAlert {
   resolvedAt: string | null;
   acknowledgedBy: string | null;
   silencedUntil: string | null;
+  /**
+   * Câmera + fila (0017): em alerta mesa_vaga com gente aguardando,
+   * quem é o próximo da fila (sugestão p/ confirmação humana).
+   * null p/ cozinha e quando não há fila.
+   */
+  waitlistSuggestion?: WaitlistSuggestion | null;
+}
+
+export interface WaitlistSuggestion {
+  entryId: string;
+  customerName: string;
+  partySize: number;
+  code: string;
+  waitingCount: number;
 }
 
 export type OccupancySource = "edge" | "simulated";
@@ -1268,6 +1428,8 @@ export interface DeliveryOrderItem {
   quantity: number;
   unitPriceCents: number;
   note: string | null;
+  modifiers?: OrderItemModifier[];
+  components?: OrderItemComponent[];
 }
 
 export interface DeliveryAddress {
@@ -1294,6 +1456,12 @@ export interface DeliveryOrder {
   items: DeliveryOrderItem[];
   subtotalCents: number;
   deliveryFeeCents: number;
+  discountCents?: number;
+  couponCode?: string | null;
+  couponDiscountCents?: number;
+  loyaltyPointsRedeemed?: number;
+  loyaltyDiscountCents?: number;
+  loyaltyPointsEarned?: number;
   totalCents: number;
   paymentMethod: string | null;
   /** Já pago pelo canal (paymentChannel=online) vs. pagar na entrega. */
@@ -1358,17 +1526,10 @@ export interface PublicDelivery {
     opensAt: string | null;
     closesAt: string | null;
     estimatedMinutes: number | null;
+    loyalty?: LoyaltyRules;
   };
   categories: { id: string; name: string; sortOrder: number }[];
-  products: {
-    id: string;
-    categoryId: string;
-    name: string;
-    description: string | null;
-    priceCents: number;
-    active: boolean;
-    imageUrl?: string | null;
-  }[];
+  products: PublicProduct[];
 }
 
 export interface PublicDeliveryOrderResult {
@@ -1380,6 +1541,12 @@ export interface PublicDeliveryOrderResult {
   status: DeliveryOrderStatus | null;
   totalCents: number | null;
   estimatedMinutes: number | null;
+  discountCents?: number;
+  couponCode?: string | null;
+  couponDiscountCents?: number;
+  loyaltyPointsRedeemed?: number;
+  loyaltyDiscountCents?: number;
+  pointsToEarnEstimate?: number;
 }
 
 /** Acompanhamento público (token da loja + trackingToken do pedido). */
@@ -1391,6 +1558,12 @@ export interface PublicDeliveryTracking {
   items: DeliveryOrderItem[];
   subtotalCents: number;
   deliveryFeeCents: number;
+  discountCents?: number;
+  couponCode?: string | null;
+  couponDiscountCents?: number;
+  loyaltyPointsRedeemed?: number;
+  loyaltyDiscountCents?: number;
+  loyaltyPointsEarned?: number;
   totalCents: number;
   estimatedMinutes: number | null;
   courierName: string | null;
@@ -1545,3 +1718,508 @@ export interface FinancialSummary {
 /** Estoque e financeiro: só dono/gerente (mesmo padrão de escrita). */
 export const canManageStock = canWrite;
 export const canManageFinance = canWrite;
+
+// ---- Reservas e fila de espera (migration 0017, item 3) ----
+
+export interface ReservationConfig {
+  reservationsEnabled: boolean;
+  waitlistEnabled: boolean;
+  autoConfirm: boolean;
+  capacityPeople: number;
+  slotMinutes: number;
+  opensAt: string;
+  closesAt: string;
+  timezone: string;
+  minAdvanceMinutes: number;
+  maxAdvanceDays: number;
+  durationMinutes: number;
+  toleranceMinutes: number;
+  maxPartySize: number;
+  reminderMinutesBefore: number;
+  waitlistAvgTurnMinutes: number;
+  hasPublicToken: boolean;
+}
+export type ReservationConfigPatch = Partial<
+  Omit<ReservationConfig, "hasPublicToken">
+>;
+
+export type ReservationStatus =
+  | "pendente" | "confirmada" | "sentada" | "no_show" | "cancelada";
+export const RESERVATION_STATUS_LABELS: Record<ReservationStatus, string> = {
+  pendente: "Pendente",
+  confirmada: "Confirmada",
+  sentada: "Sentada",
+  no_show: "No-show",
+  cancelada: "Cancelada",
+};
+
+export interface GuestReminder {
+  status: "scheduled" | "recorded" | "cancelled";
+  simulated: true;
+  scheduledAt: string | null;
+  recordedAt: string | null;
+}
+
+export interface Reservation {
+  id: string;
+  code: string;
+  status: ReservationStatus;
+  customerName: string;
+  phone: string;
+  partySize: number;
+  reservedAt: string;
+  tableId: string | null;
+  tableLabel: string | null;
+  orderId: string | null;
+  notes: string;
+  source: "public" | "staff";
+  late: boolean;
+  reminder: GuestReminder | null;
+  confirmedAt: string | null;
+  seatedAt: string | null;
+  cancelledAt: string | null;
+  noShowAt: string | null;
+  cancelReason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface GuestNotification {
+  id: string;
+  kind: "confirmation" | "reminder" | "called";
+  channel: "simulated";
+  status: "scheduled" | "recorded" | "cancelled";
+  simulated: true;
+  message: string;
+  scheduledAt: string | null;
+  recordedAt: string | null;
+  createdAt: string;
+}
+
+export type WaitlistStatus =
+  | "aguardando" | "chamado" | "sentado" | "cancelado";
+export const WAITLIST_STATUS_LABELS: Record<WaitlistStatus, string> = {
+  aguardando: "Aguardando",
+  chamado: "Chamado",
+  sentado: "Sentado",
+  cancelado: "Cancelado",
+};
+
+export interface WaitlistEntry {
+  id: string;
+  code: string;
+  status: WaitlistStatus;
+  customerName: string;
+  phone: string | null;
+  partySize: number;
+  notes: string;
+  source: "public" | "staff";
+  position: number | null;
+  estimatedWaitMinutes: number | null;
+  tableId: string | null;
+  tableLabel: string | null;
+  orderId: string | null;
+  calledAt: string | null;
+  seatedAt: string | null;
+  cancelledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WaitlistBoard {
+  entries: WaitlistEntry[];
+  summary: {
+    waiting: number;
+    called: number;
+    freeTables: number;
+    activeTables: number;
+    nextEntryId: string | null;
+  };
+  freeTables: { id: string; label: string; seats: number }[];
+  freeTableAlerts: {
+    alertId: string;
+    tableId: string;
+    tableLabel: string | null;
+    message: string;
+    createdAt: string;
+  }[];
+}
+
+/** Operar reservas/fila: todos menos cozinha. Configurar: canWrite. */
+export function canOperateReservations(
+  role: Role | undefined,
+): boolean {
+  return role !== undefined && role !== "kitchen";
+}
+
+// Público (link de reserva + fila da porta)
+export interface PublicReservationsInfo {
+  tenant: { name: string };
+  settings: {
+    displayName: string;
+    accentColor: string;
+    logoUrl: string | null;
+  };
+  config: {
+    reservationsEnabled: boolean;
+    waitlistEnabled: boolean;
+    autoConfirm: boolean;
+    slotMinutes: number;
+    opensAt: string;
+    closesAt: string;
+    timezone: string;
+    minAdvanceMinutes: number;
+    maxAdvanceDays: number;
+    durationMinutes: number;
+    toleranceMinutes: number;
+    maxPartySize: number;
+  };
+  waitlist: {
+    waitingCount: number;
+    calledCount: number;
+    estimatedWaitMinutes: number;
+  };
+  serverNow: string;
+}
+
+export interface AvailabilitySlot {
+  time: string;
+  startsAt: string;
+  remainingPeople: number;
+  available: boolean;
+  reason: "past" | "min_advance" | "full" | null;
+}
+
+// ---- Fidelidade e cupons (migration 0018, item 4) ----
+// Pontos: ganho automático ao fechar comanda identificada por
+// telefone; resgate como desconto validado no servidor. Cupons com
+// regras completas (validade, limites, canal, primeira compra,
+// aniversário). Saldo público só com telefone + código de acesso.
+
+export type BenefitChannel = "salao" | "qr" | "delivery";
+export const BENEFIT_CHANNEL_LABELS: Record<BenefitChannel, string> = {
+  salao: "Salão/PDV",
+  qr: "Cardápio QR",
+  delivery: "Delivery",
+};
+
+export interface LoyaltyRules {
+  enabled: boolean;
+  pointsPerReal: number;
+  pointValueCents: number;
+  minRedeemPoints: number;
+  pointsExpiryDays: number | null;
+  allowCombineCouponPoints: boolean;
+}
+export interface LoyaltyConfig extends LoyaltyRules {
+  hasPublicToken: boolean;
+}
+export type LoyaltyConfigPatch = Partial<LoyaltyRules>;
+
+export interface Coupon {
+  id: string;
+  code: string;
+  description: string;
+  discountType: "percent" | "fixed";
+  /** Percentual (ex.: 15) ou centavos, conforme discountType. */
+  discountValue: number;
+  minOrderCents: number;
+  startsAt: string | null;
+  endsAt: string | null;
+  totalLimit: number | null;
+  perCustomerLimit: number | null;
+  firstPurchaseOnly: boolean;
+  birthdayOnly: boolean;
+  birthdayWindow: "day" | "month";
+  channels: BenefitChannel[];
+  restrictedPhone: string | null;
+  active: boolean;
+  redemptionCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+export interface CouponInput {
+  code: string;
+  description?: string;
+  discountType: "percent" | "fixed";
+  discountValue: number;
+  minOrderCents?: number;
+  startsAt?: string | null;
+  endsAt?: string | null;
+  totalLimit?: number | null;
+  perCustomerLimit?: number | null;
+  firstPurchaseOnly?: boolean;
+  birthdayOnly?: boolean;
+  birthdayWindow?: "day" | "month";
+  channels?: BenefitChannel[];
+  restrictedPhone?: string | null;
+  active?: boolean;
+}
+
+export interface LoyaltyAccount {
+  id: string;
+  phone: string;
+  name: string | null;
+  birthday: string | null;
+  pointsBalance: number;
+  totalSpentCents: number;
+  purchasesCount: number;
+  lastPurchaseAt: string | null;
+  hasAccessCode: boolean;
+  createdAt: string;
+  updatedAt: string;
+  daysSinceLastPurchase?: number | null;
+}
+
+export type LoyaltyMovementType =
+  | "ganho" | "resgate" | "expiracao" | "ajuste";
+export const LOYALTY_MOVEMENT_LABELS: Record<LoyaltyMovementType, string> = {
+  ganho: "Ganho",
+  resgate: "Resgate",
+  expiracao: "Expiração",
+  ajuste: "Ajuste",
+};
+export interface LoyaltyMovement {
+  id: string;
+  accountId: string;
+  orderId: string | null;
+  type: LoyaltyMovementType;
+  points: number;
+  balanceAfter: number;
+  remainingPoints: number | null;
+  expiresAt: string | null;
+  reason: string | null;
+  createdBy: string | null;
+  createdAt: string;
+}
+
+export interface BenefitQuote {
+  coupon: { code: string; discountCents: number } | null;
+  redeemPoints: number;
+  loyaltyDiscountCents: number;
+  totalDiscountCents: number;
+  account: {
+    id: string;
+    phone: string;
+    name: string | null;
+    pointsBalance: number;
+    birthday: string | null;
+  } | null;
+}
+export interface BenefitPreview {
+  quote: BenefitQuote;
+  baseCents: number;
+  pointsToEarnEstimate?: number;
+}
+export interface BenefitInput {
+  phone?: string | null;
+  name?: string | null;
+  birthday?: string | null;
+  couponCode?: string | null;
+  redeemPoints?: number;
+}
+
+/** Resultado transitório de fidelidade no fechamento/aplicação. */
+export interface OrderLoyaltyResult {
+  accountId: string | null;
+  phone: string | null;
+  couponCode: string | null;
+  couponDiscountCents: number;
+  redeemPoints: number;
+  loyaltyDiscountCents: number;
+  pointsEarned: number;
+  pointsBalance: number | null;
+  /** Só quando a conta nasceu com a equipe presente: entregar. */
+  accessCode: string | null;
+}
+export interface PublicOrderLoyalty {
+  identifiedPhoneMasked: string | null;
+  couponCode: string | null;
+  couponDiscountCents: number;
+  loyaltyPointsRedeemed: number;
+  loyaltyDiscountCents: number;
+  loyaltyPointsEarned: number;
+}
+
+/** Gerir fidelidade/cupons: dono/gerente. Aplicar: todos menos cozinha. */
+export const canManageLoyalty = canWrite;
+export function canApplyBenefits(
+  role: Role | undefined,
+): boolean {
+  return role !== undefined && role !== "kitchen";
+}
+
+export interface PublicLoyaltyInfo {
+  tenant: {
+    name: string;
+    logoUrl: string | null;
+    accentColor: string | null;
+  };
+  loyalty: LoyaltyRules;
+}
+export interface PublicLoyaltyBalance {
+  tenant: { name: string };
+  loyalty: LoyaltyRules;
+  account: {
+    name: string | null;
+    pointsBalance: number;
+    pointsValueCents: number;
+    purchasesCount: number;
+    lastPurchaseAt: string | null;
+    nextExpiryAt: string | null;
+    nextExpiryPoints: number | null;
+  };
+  movements: {
+    type: LoyaltyMovementType;
+    points: number;
+    balanceAfter: number;
+    expiresAt: string | null;
+    createdAt: string;
+  }[];
+}
+
+// ---- Relatórios do dono + pacote do contador (0019) ----
+
+/** Motivo de cancelamento/desconto: lista fechada + texto livre. */
+export type AdjustmentReasonCode =
+  | "erro_lancamento" | "cliente_desistiu" | "produto_indisponivel"
+  | "qualidade" | "demora" | "cortesia" | "fidelizacao"
+  | "erro_preco" | "outro";
+export const ADJUSTMENT_REASON_OPTIONS: Array<{
+  code: AdjustmentReasonCode; label: string;
+}> = [
+  { code: "erro_lancamento", label: "Erro de lançamento" },
+  { code: "cliente_desistiu", label: "Cliente desistiu" },
+  { code: "produto_indisponivel", label: "Produto indisponível" },
+  { code: "qualidade", label: "Problema de qualidade" },
+  { code: "demora", label: "Demora" },
+  { code: "cortesia", label: "Cortesia" },
+  { code: "fidelizacao", label: "Fidelização / cliente fiel" },
+  { code: "erro_preco", label: "Erro de preço" },
+  { code: "outro", label: "Outro (explique)" },
+];
+
+export interface ReasonInput {
+  reasonCode?: AdjustmentReasonCode;
+  reasonText?: string;
+}
+
+/** Motivo válido p/ enviar? (código ou texto; 'outro' pede texto) */
+export function reasonIsValid(
+  code: AdjustmentReasonCode | "", text: string,
+): boolean {
+  if (code === "outro") return text.trim().length > 0;
+  return code !== "" || text.trim().length > 0;
+}
+export const reasonPayload = (
+  code: AdjustmentReasonCode | "", text: string,
+): ReasonInput => ({
+  ...(code ? { reasonCode: code } : {}),
+  ...(text.trim() ? { reasonText: text.trim() } : {}),
+});
+
+/** Só dono/gerente vê relatórios e baixa o pacote do contador. */
+export const canViewReports = canWrite;
+
+export interface ReportPeriod { from: string; to: string; tz: string }
+export interface ReportSummary {
+  revenueCents: number; orders: number; avgTicketCents: number;
+  subtotalCents: number; discountsCents: number;
+  manualDiscounts: { count: number; amountCents: number };
+  couponDiscountCents: number; loyaltyDiscountCents: number;
+  serviceFeesCents: number; itemsSold: number;
+  itemCancellations: { count: number; amountCents: number };
+  orderCancellations: { count: number; amountCents: number };
+  cmvCents: number;
+}
+export interface OwnerReports {
+  period: ReportPeriod;
+  previousPeriod: ReportPeriod;
+  summary: ReportSummary;
+  previousSummary: ReportSummary;
+  comparison: Array<{
+    key: string; label: string; current: number; previous: number;
+    changePct: number | null;
+  }>;
+  abc: {
+    rows: Array<{
+      productId: string | null; name: string; quantity: number;
+      revenueCents: number; abcClass: "A" | "B" | "C";
+      revenueSharePct: number; quantitySharePct: number;
+      cumulativeRevenuePct: number; avgUnitPriceCents: number;
+    }>;
+    classSummary: Array<{
+      abcClass: "A" | "B" | "C"; products: number; quantity: number;
+      revenueCents: number; revenueSharePct: number;
+    }>;
+    totalRevenueCents: number; totalQuantity: number;
+    excludedDeliveryFeeCents: number;
+  };
+  heatmap: {
+    cells: Array<{
+      weekday: number;
+      hours: Array<{ hour: number; orders: number;
+                     revenueCents: number }>;
+    }>;
+    byHour: Array<{ hour: number; orders: number;
+                    revenueCents: number }>;
+    byWeekday: Array<{ weekday: number; orders: number;
+                       revenueCents: number }>;
+    peak: { weekday: number; hour: number; orders: number;
+            revenueCents: number } | null;
+  };
+  waiters: Array<{
+    userId: string | null; name: string; role: string | null;
+    salesCents: number; orders: number; itemsSold: number;
+    avgTicketCents: number;
+    itemCancellations: number; itemCancellationCents: number;
+    orderCancellations: number; orderCancellationCents: number;
+    discounts: number; discountCents: number;
+  }>;
+  adjustments: {
+    rows: Array<{
+      id: string;
+      kind: "item_cancel" | "order_cancel" | "manual_discount";
+      orderId: string; itemId: string | null; itemName: string | null;
+      reasonCode: string | null; reasonLabel: string;
+      reasonText: string | null; amountCents: number;
+      authorUserId: string | null; authorName: string | null;
+      authorRole: string | null; legacy: boolean; at: string;
+    }>;
+    byKind: Array<{ key: string; label: string; count: number;
+                    amountCents: number }>;
+    byReason: Array<{ key: string; label: string; count: number;
+                      amountCents: number }>;
+    byAuthor: Array<{ key: string; label: string; count: number;
+                      amountCents: number }>;
+  };
+  tables: {
+    tableOrders: number; activeTables: number; days: number;
+    avgMinutes: number | null; medianMinutes: number | null;
+    turnsPerTablePerDay: number | null;
+    revenuePerTableCents: number | null;
+    byTable: Array<{
+      tableId: string | null; label: string; orders: number;
+      revenueCents: number; avgMinutes: number | null;
+      turnsPerDay: number;
+    }>;
+  };
+  margin: {
+    rows: Array<{
+      productId: string; name: string; active: boolean;
+      priceCents: number; unitCostCents: number | null;
+      unitMarginCents: number | null; marginPct: number | null;
+      cmvPct: number | null; quantitySold: number;
+      revenueCents: number; estimatedCostCents: number;
+      estimatedMarginCents: number; costComplete: boolean;
+    }>;
+    productsWithoutRecipe: number;
+    totalRevenueCents: number; totalEstimatedCostCents: number;
+  };
+  channels: Array<{
+    channel: string; orders: number; grossCents: number;
+    avgTicketCents: number; feePercent: number;
+    estimatedFeeCents: number; netCents: number;
+    previousGrossCents: number; changePct: number | null;
+  }>;
+}

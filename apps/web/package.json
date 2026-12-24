@@ -15,10 +15,15 @@
   "name": "@olho-certo/web",
   "private": true,
   "scripts": {
+    "icons": "node scripts/gerar-icones.mjs",
+    "predev": "node scripts/gerar-icones.mjs",
+    "prebuild": "node scripts/gerar-icones.mjs",
+    "prepreview": "node scripts/gerar-icones.mjs",
     "build": "tsc --noEmit && vite build",
     "dev": "vite",
     "preview": "vite preview --port 5173",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
   },
   "type": "module",
   "version": "0.3.0"

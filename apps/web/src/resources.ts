@@ -4,8 +4,18 @@
 // (integrações, Pix/TEF, fiscal e impressão — modo simulado/sandbox).
 // Todas as rotas são escopadas pelo tenant: /tenants/:tid/...
 
-import { api, apiText, unwrapItem, unwrapList } from "./api";
-import { BUSINESS_TIME_ZONE, businessToday } from "./lib";
+import {
+  ApiError, api, apiBlob, apiText, unwrapItem, unwrapList,
+} from "./api";
+import { BUSINESS_TIME_ZONE, businessToday, formatPrice } from "./lib";
+import {
+  getOrderMappings, getReadCache, listQueue, putReadCache,
+} from "./offline/db";
+import {
+  isLocalOrderId, isNetworkError, parseLocalOrderId,
+  projectOpenOrders, projectOrderDetail,
+} from "./offline/queue-core";
+import { enqueueOfflineOperation } from "./offline/sync";
 import type {
   AccentColor,
   AlertRule,
@@ -61,6 +71,9 @@ import type {
   TableStatus,
   TenantSettings,
   TenantSettingsPatch,
+  AdjustmentReasonCode,
+  OwnerReports,
+  ReasonInput,
   ThemeMode,
   UserPreferences,
   UserPreferencesPatch,
@@ -87,10 +100,104 @@ import type {
   StockCmv,
   StockMovement,
   StockMovementType,
+  AvailabilitySlot,
+  GuestNotification,
+  PublicReservationsInfo,
+  Reservation,
+  ReservationConfig,
+  ReservationConfigPatch,
+  ReservationStatus,
+  WaitlistBoard,
+  WaitlistEntry,
+  BenefitInput,
+  BenefitPreview,
+  Coupon,
+  CouponInput,
+  LoyaltyAccount,
+  LoyaltyConfig,
+  LoyaltyConfigPatch,
+  LoyaltyMovement,
+  LoyaltyRules,
+  PublicLoyaltyBalance,
+  PublicLoyaltyInfo,
+} from "./types";
+import type {
+  ComboDefinitionView as ComboDefinitionViewType,
+  ItemSelection as ItemSelectionType,
+  ModifierGroup as ModifierGroupType,
 } from "./types";
 import { ACCENT_COLORS, DELIVERY_CHANNEL_ORDER } from "./types";
 
 const base = (tenantId: string) => `/tenants/${tenantId}`;
+
+// ---- Offline-first: cache de leitura + fila de operações ----
+// Leituras do PDV (catálogo, salão, comandas) guardam a última
+// resposta boa por tenant e a devolvem quando a rede cai.
+// Escritas da comanda (abrir/lançar/pedir conta/fechar em
+// dinheiro/manual) entram na fila local e sincronizam depois;
+// o retorno é a projeção otimista. Ver docs/offline-pwa.md.
+
+async function cachedRead<T>(
+  tenantId: string, resource: string, load: () => Promise<T>,
+): Promise<T> {
+  try {
+    const data = await load();
+    void putReadCache(tenantId, resource, data).catch(() => undefined);
+    return data;
+  } catch (err) {
+    if (isNetworkError(err)) {
+      const cached = await getReadCache<T>(tenantId, resource)
+        .catch(() => null);
+      if (cached) return cached.data;
+    }
+    throw err;
+  }
+}
+
+const offlineUnsupported = (message: string): ApiError =>
+  new ApiError(0, "offline_unsupported", message);
+
+/** Referência à comanda no payload da fila (servidor ou local). */
+function orderRefPayload(
+  orderId: string,
+): { orderId: string } | { orderClientOperationId: string } {
+  const local = parseLocalOrderId(orderId);
+  return local ? { orderClientOperationId: local } : { orderId };
+}
+
+/**
+ * Já há operação desta comanda na fila? Então a próxima também
+ * entra na fila: ir online furaria a ordem (ex.: fechar no
+ * servidor antes do item enfileirado chegar).
+ */
+async function hasPendingForOrder(
+  tenantId: string, orderId: string,
+): Promise<boolean> {
+  const [queue, mappings] = await Promise.all([
+    listQueue(tenantId).catch(() => []),
+    getOrderMappings(tenantId).catch(() => new Map<string, string>()),
+  ]);
+  const localOpId = parseLocalOrderId(orderId);
+  const serverId = localOpId ? mappings.get(localOpId) : orderId;
+  return queue.some((op) => {
+    if (op.kind === "order.create")
+      return op.clientOperationId === localOpId ||
+        (serverId !== undefined &&
+          mappings.get(op.clientOperationId) === serverId);
+    if (op.payload.orderId === orderId) return true;
+    const dependency = op.payload.orderClientOperationId;
+    return typeof dependency === "string" &&
+      (dependency === localOpId ||
+        (serverId !== undefined && mappings.get(dependency) === serverId));
+  });
+}
+
+/** Atualiza caches de leitura após escrita online (sem travar a tela). */
+function refreshOrderCaches(tenantId: string, orderId?: string): void {
+  void listOpenOrders(tenantId).catch(() => undefined);
+  if (orderId && !isLocalOrderId(orderId))
+    void getOrder(tenantId, orderId).catch(() => undefined);
+}
 
 // ---- Categorias ----
 
@@ -105,17 +212,19 @@ export interface CategoryInput {
 }
 
 export async function listCategories(tenantId: string): Promise<Category[]> {
-  const data = await api<unknown>(`${base(tenantId)}/categories`);
-  return unwrapList<Category>(data, "categories")
-    .map((c) => ({
-      ...c,
-      sortOrder: Number(c.sortOrder) || 0,
-      productCount: Number(c.productCount) || 0,
-      ncm: c.ncm ?? null,
-      cfop: c.cfop ?? null,
-      csosn: c.csosn ?? null,
-    }))
-    .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, "pt-BR"));
+  return cachedRead(tenantId, "categories", async () => {
+    const data = await api<unknown>(`${base(tenantId)}/categories`);
+    return unwrapList<Category>(data, "categories")
+      .map((c) => ({
+        ...c,
+        sortOrder: Number(c.sortOrder) || 0,
+        productCount: Number(c.productCount) || 0,
+        ncm: c.ncm ?? null,
+        cfop: c.cfop ?? null,
+        csosn: c.csosn ?? null,
+      }))
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, "pt-BR"));
+  });
 }
 
 export async function createCategory(tenantId: string, input: CategoryInput): Promise<Category> {
@@ -146,6 +255,8 @@ export interface ProductInput {
   station: Station;
   active: boolean;
   imageUrl?: string | null;
+  kind?: Product["kind"];
+  pizzaPricingMode?: Product["pizzaPricingMode"];
   /** Classificação fiscal (fase 4, opcional). */
   ncm?: string | null;
   cfop?: string | null;
@@ -153,18 +264,24 @@ export interface ProductInput {
 }
 
 export async function listProducts(tenantId: string): Promise<Product[]> {
-  const data = await api<unknown>(`${base(tenantId)}/products`);
-  return unwrapList<Product>(data, "products")
-    .map((p) => ({
-      ...p,
-      priceCents: Number(p.priceCents) || 0,
-      description: p.description ?? null,
-      imageUrl: p.imageUrl ?? null,
-      ncm: p.ncm ?? null,
-      cfop: p.cfop ?? null,
-      csosn: p.csosn ?? null,
-    }))
-    .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+  return cachedRead(tenantId, "products", async () => {
+    const data = await api<unknown>(`${base(tenantId)}/products`);
+    return unwrapList<Product>(data, "products")
+      .map((p) => ({
+        ...p,
+        priceCents: Number(p.priceCents) || 0,
+        description: p.description ?? null,
+        imageUrl: p.imageUrl ?? null,
+        ncm: p.ncm ?? null,
+        cfop: p.cfop ?? null,
+        csosn: p.csosn ?? null,
+        kind: p.kind ?? "standard",
+        pizzaPricingMode: p.pizzaPricingMode ?? null,
+        modifierGroups: p.modifierGroups ?? [],
+        combo: p.combo ?? null,
+      }))
+      .sort((a, b) => a.name.localeCompare(b.name, "pt-BR"));
+  });
 }
 
 export async function createProduct(tenantId: string, input: ProductInput): Promise<Product> {
@@ -185,6 +302,143 @@ export async function deleteProduct(tenantId: string, id: string): Promise<void>
   await api(`${base(tenantId)}/products/${id}`, { method: "DELETE" });
 }
 
+// ---- Adicionais/opções/combos (0016) ----
+
+export interface ModifierGroupInput {
+  name: string;
+  required: boolean;
+  minSelect: number;
+  maxSelect: number | null;
+  sortOrder: number;
+  active: boolean;
+  productIds: string[];
+  categoryIds: string[];
+}
+
+export async function listModifierGroups(
+  tenantId: string,
+): Promise<ModifierGroupType[]> {
+  return cachedRead(tenantId, "modifier-groups", async () => {
+    const data = await api<unknown>(`${base(tenantId)}/modifier-groups`);
+    return unwrapList<ModifierGroupType>(data, "groups");
+  });
+}
+
+export async function createModifierGroup(
+  tenantId: string, input: ModifierGroupInput,
+): Promise<ModifierGroupType> {
+  const data = await api<unknown>(`${base(tenantId)}/modifier-groups`, {
+    method: "POST", body: input,
+  });
+  return unwrapItem<ModifierGroupType>(data, "group");
+}
+
+export async function updateModifierGroup(
+  tenantId: string, id: string, input: Partial<ModifierGroupInput>,
+): Promise<ModifierGroupType> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/modifier-groups/${id}`,
+    { method: "PATCH", body: input });
+  return unwrapItem<ModifierGroupType>(data, "group");
+}
+
+export async function deleteModifierGroup(
+  tenantId: string, id: string,
+): Promise<void> {
+  await api(`${base(tenantId)}/modifier-groups/${id}`,
+    { method: "DELETE" });
+}
+
+export interface ModifierOptionInput {
+  name: string;
+  priceCents: number;
+  sortOrder?: number;
+  active?: boolean;
+}
+
+export async function createModifierOption(
+  tenantId: string, groupId: string, input: ModifierOptionInput,
+): Promise<void> {
+  await api(`${base(tenantId)}/modifier-groups/${groupId}/options`, {
+    method: "POST", body: input,
+  });
+}
+
+export async function updateModifierOption(
+  tenantId: string, id: string, input: Partial<ModifierOptionInput>,
+): Promise<void> {
+  await api(`${base(tenantId)}/modifier-options/${id}`, {
+    method: "PATCH", body: input,
+  });
+}
+
+export async function deleteModifierOption(
+  tenantId: string, id: string,
+): Promise<void> {
+  await api(`${base(tenantId)}/modifier-options/${id}`,
+    { method: "DELETE" });
+}
+
+export interface ComboDefinitionInput {
+  components: Array<{ componentProductId: string; quantity: number }>;
+  slots: Array<{
+    name: string;
+    required: boolean;
+    minSelect: number;
+    maxSelect: number | null;
+    options: Array<{
+      componentProductId: string;
+      quantity: number;
+      extraPriceCents: number;
+    }>;
+  }>;
+}
+
+export async function getComboDefinition(
+  tenantId: string, productId: string,
+): Promise<ComboDefinitionViewType> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/products/${productId}/combo`);
+  return unwrapItem<ComboDefinitionViewType>(data, "combo");
+}
+
+export async function putComboDefinition(
+  tenantId: string, productId: string, input: ComboDefinitionInput,
+): Promise<ComboDefinitionViewType> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/products/${productId}/combo`,
+    { method: "PUT", body: input });
+  return unwrapItem<ComboDefinitionViewType>(data, "combo");
+}
+
+/** Ficha técnica da opção (estoque): mesmo formato da do produto. */
+export interface OptionRecipeItemView {
+  ingredientId: string;
+  ingredientName: string | null;
+  unit: string | null;
+  quantity: number;
+}
+
+export async function getOptionRecipe(
+  tenantId: string, optionId: string,
+): Promise<OptionRecipeItemView[]> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/modifier-options/${optionId}/recipe`);
+  const recipe = unwrapItem<{ items?: OptionRecipeItemView[] }>(
+    data, "recipe");
+  return Array.isArray(recipe?.items) ? recipe.items : [];
+}
+
+export async function putOptionRecipe(
+  tenantId: string, optionId: string,
+  items: Array<{ ingredientId: string; quantity: number }>,
+): Promise<unknown> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/modifier-options/${optionId}/recipe`,
+    { method: "PUT", body: { items } });
+  return unwrapItem<unknown>(data, "recipe");
+}
+
 // ---- Áreas / setores ----
 
 export interface AreaInput {
@@ -193,10 +447,12 @@ export interface AreaInput {
 }
 
 export async function listAreas(tenantId: string): Promise<Area[]> {
-  const data = await api<unknown>(`${base(tenantId)}/areas`);
-  return unwrapList<Area>(data, "areas")
-    .map((a) => ({ ...a, sortOrder: Number(a.sortOrder) || 0 }))
-    .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, "pt-BR"));
+  return cachedRead(tenantId, "areas", async () => {
+    const data = await api<unknown>(`${base(tenantId)}/areas`);
+    return unwrapList<Area>(data, "areas")
+      .map((a) => ({ ...a, sortOrder: Number(a.sortOrder) || 0 }))
+      .sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name, "pt-BR"));
+  });
 }
 
 export async function createArea(tenantId: string, input: AreaInput): Promise<Area> {
@@ -239,12 +495,14 @@ function normalizeTable(t: DiningTable): DiningTable {
 }
 
 export async function listTables(tenantId: string): Promise<DiningTable[]> {
-  const data = await api<unknown>(`${base(tenantId)}/tables`);
-  return unwrapList<DiningTable>(data, "tables")
-    .map(normalizeTable)
-    .sort((a, b) =>
-      a.label.localeCompare(b.label, "pt-BR", { numeric: true }),
-    );
+  return cachedRead(tenantId, "tables", async () => {
+    const data = await api<unknown>(`${base(tenantId)}/tables`);
+    return unwrapList<DiningTable>(data, "tables")
+      .map(normalizeTable)
+      .sort((a, b) =>
+        a.label.localeCompare(b.label, "pt-BR", { numeric: true }),
+      );
+  });
 }
 
 export async function createTable(tenantId: string, input: TableInput): Promise<DiningTable> {
@@ -373,6 +631,14 @@ function normalizeOrderDetail(raw: OrderDetail): OrderDetail {
       : [],
     subtotalCents: num(raw.subtotalCents),
     discountCents: num(raw.discountCents),
+    customerPhone: strOrNull(raw.customerPhone),
+    couponCode: strOrNull(raw.couponCode),
+    couponDiscountCents: num(raw.couponDiscountCents),
+    loyaltyPointsRedeemed: num(raw.loyaltyPointsRedeemed),
+    loyaltyDiscountCents: num(raw.loyaltyDiscountCents),
+    loyaltyPointsEarned: num(raw.loyaltyPointsEarned),
+    manualDiscountCents: num(raw.manualDiscountCents),
+    loyalty: raw.loyalty ?? null,
     discountPercent: numOrNull(raw.discountPercent),
     serviceFeePercent: numOrNull(raw.serviceFeePercent),
     serviceFeeCents: num(raw.serviceFeeCents),
@@ -390,51 +656,193 @@ export interface CreateOrderInput {
   customerName?: string;
 }
 
-/** 409 quando a mesa já tem comanda aberta (details.orderId). */
+/**
+ * 409 quando a mesa já tem comanda aberta (details.orderId).
+ * Sem conexão, mesa/balcão entram na fila offline e a comanda
+ * volta com id local (local:...) até sincronizar.
+ */
 export async function createOrder(
   tenantId: string,
   input: CreateOrderInput,
 ): Promise<OrderSummary> {
-  const data = await api<unknown>(`${base(tenantId)}/orders`, {
-    method: "POST",
-    body: input,
-  });
-  return normalizeOrderSummary(unwrapItem<OrderSummary>(data, "order"));
+  try {
+    const data = await api<unknown>(`${base(tenantId)}/orders`, {
+      method: "POST",
+      body: input,
+    });
+    const order = normalizeOrderSummary(
+      unwrapItem<OrderSummary>(data, "order"));
+    refreshOrderCaches(tenantId, order.id);
+    return order;
+  } catch (err) {
+    if (!isNetworkError(err)) throw err;
+    if (input.type !== "table" && input.type !== "counter")
+      throw offlineUnsupported(
+        "Sem conexão: comanda de retirada/delivery não abre offline. " +
+        "Mesa e balcão funcionam e sincronizam depois.");
+    const tables = await getReadCache<DiningTable[]>(tenantId, "tables")
+      .catch(() => null);
+    const tableLabel = input.tableId
+      ? tables?.data.find((t) => t.id === input.tableId)?.label ?? null
+      : null;
+    const op = await enqueueOfflineOperation({
+      tenantId,
+      kind: "order.create",
+      payload: {
+        type: input.type,
+        ...(input.tableId ? { tableId: input.tableId } : {}),
+        ...(input.customerName
+          ? { customerName: input.customerName } : {}),
+      },
+      snapshot: {
+        tableLabel, customerName: input.customerName ?? null,
+      },
+      summary: tableLabel ?? (input.customerName
+        ? `Balcão · ${input.customerName}` : "Balcão"),
+    });
+    return projectOpenOrders([], [op])[0]!;
+  }
 }
 
-export async function listOpenOrders(tenantId: string): Promise<OrderSummary[]> {
-  const data = await api<unknown>(`${base(tenantId)}/orders?status=open`);
-  return unwrapList<OrderSummary>(data, "orders")
-    .map(normalizeOrderSummary)
-    .sort((a, b) => a.openedAt.localeCompare(b.openedAt));
+export async function listOpenOrders(
+  tenantId: string,
+): Promise<OrderSummary[]> {
+  const [queue, mappings] = await Promise.all([
+    listQueue(tenantId).catch(() => []),
+    getOrderMappings(tenantId).catch(() => new Map<string, string>()),
+  ]);
+  try {
+    const server = await cachedRead(tenantId, "open-orders", async () => {
+      const data = await api<unknown>(
+        `${base(tenantId)}/orders?status=open`);
+      return unwrapList<OrderSummary>(data, "orders")
+        .map(normalizeOrderSummary)
+        .sort((a, b) => a.openedAt.localeCompare(b.openedAt));
+    });
+    return projectOpenOrders(server, queue, mappings);
+  } catch (err) {
+    // Sem rede e sem cache: pelo menos as comandas da fila aparecem.
+    if (isNetworkError(err) && queue.length > 0)
+      return projectOpenOrders([], queue, mappings);
+    throw err;
+  }
 }
 
-export async function getOrder(tenantId: string, orderId: string): Promise<OrderDetail> {
-  const data = await api<unknown>(`${base(tenantId)}/orders/${orderId}`);
-  return normalizeOrderDetail(unwrapItem<OrderDetail>(data, "order"));
+export async function getOrder(
+  tenantId: string, orderId: string,
+): Promise<OrderDetail> {
+  const [queue, mappings] = await Promise.all([
+    listQueue(tenantId).catch(() => []),
+    getOrderMappings(tenantId).catch(() => new Map<string, string>()),
+  ]);
+  const localOpId = parseLocalOrderId(orderId);
+  const serverId = localOpId ? mappings.get(localOpId) : orderId;
+  if (!serverId) {
+    // Comanda que só existe neste aparelho (ainda não sincronizou).
+    const projected = projectOrderDetail(null, queue, orderId, mappings);
+    if (projected) return projected;
+    throw new ApiError(404, "not_found",
+      "Comanda não encontrada neste aparelho. Ela pode ter sido " +
+      "recusada na sincronização — confira o painel de sincronização.");
+  }
+  const baseDetail = await cachedRead(
+    tenantId, `order:${serverId}`, async () => {
+      const data = await api<unknown>(
+        `${base(tenantId)}/orders/${serverId}`);
+      return normalizeOrderDetail(unwrapItem<OrderDetail>(data, "order"));
+    });
+  return projectOrderDetail(baseDetail, queue, serverId, mappings)
+    ?? baseDetail;
 }
 
 export async function addOrderItem(
   tenantId: string,
   orderId: string,
-  input: { productId: string; quantity: number; note?: string },
+  input: {
+    productId: string; quantity: number; note?: string;
+    selection?: ItemSelectionType;
+    /** Preço estimado c/ adicionais p/ projeção offline (exibição). */
+    estimatedUnitPriceCents?: number;
+    /** Resumo das escolhas p/ projeção offline (exibição). */
+    selectionSummary?: string;
+  },
 ): Promise<OrderItem> {
-  const data = await api<unknown>(`${base(tenantId)}/orders/${orderId}/items`, {
-    method: "POST",
-    body: input,
+  const localOpId = parseLocalOrderId(orderId);
+  const mappings = localOpId
+    ? await getOrderMappings(tenantId).catch(() => new Map())
+    : new Map<string, string>();
+  const serverId = localOpId ? mappings.get(localOpId) : orderId;
+  if (serverId && !(await hasPendingForOrder(tenantId, orderId))) {
+    try {
+      const data = await api<unknown>(
+        `${base(tenantId)}/orders/${serverId}/items`, {
+          method: "POST",
+          body: {
+            productId: input.productId, quantity: input.quantity,
+            ...(input.note ? { note: input.note } : {}),
+            ...(input.selection ? { selection: input.selection } : {}),
+          },
+        });
+      const item = normalizeOrderItem(unwrapItem<OrderItem>(data, "item"));
+      refreshOrderCaches(tenantId, serverId);
+      return item;
+    } catch (err) {
+      if (!isNetworkError(err)) throw err;
+    }
+  }
+  // Offline (ou comanda ainda local): entra na fila em ordem.
+  const products = await getReadCache<Product[]>(tenantId, "products")
+    .catch(() => null);
+  const product = products?.data.find((p) => p.id === input.productId);
+  const op = await enqueueOfflineOperation({
+    tenantId,
+    kind: "order.add_item",
+    payload: {
+      ...orderRefPayload(orderId),
+      productId: input.productId,
+      quantity: input.quantity,
+      ...(input.note ? { note: input.note } : {}),
+      // Escolhas vão no payload: o servidor valida/precifica ao
+      // sincronizar (o preço estimado abaixo é só exibição local).
+      ...(input.selection ? { selection: input.selection } : {}),
+    },
+    snapshot: {
+      productName: product?.name ?? "Item",
+      unitPriceCents: input.estimatedUnitPriceCents ??
+        product?.priceCents ?? 0,
+      station: product?.station ?? "none",
+      selectionSummary: input.selectionSummary,
+    },
+    summary: `${input.quantity}× ${product?.name ?? "item"}` +
+      (input.selectionSummary ? ` (${input.selectionSummary})` : ""),
   });
-  return normalizeOrderItem(unwrapItem<OrderItem>(data, "item"));
+  return {
+    id: `local-item:${op.clientOperationId}`,
+    productId: input.productId,
+    productName: product?.name ?? "Item",
+    unitPriceCents: input.estimatedUnitPriceCents ??
+      product?.priceCents ?? 0,
+    quantity: input.quantity,
+    note: input.note ?? null,
+    station: product?.station ?? "none",
+    status: (product?.station ?? "none") === "none"
+      ? "delivered" : "pending",
+    createdAt: op.clientCreatedAt,
+    source: "staff",
+    authorName: null,
+  };
 }
 
-/** Cancela o item (o servidor só aceita se ainda estiver pendente). */
+/** Cancela o item pendente; motivo é obrigatório (0019). */
 export async function cancelOrderItem(
   tenantId: string,
   orderId: string,
   itemId: string,
+  reason: ReasonInput,
 ): Promise<OrderItem> {
   const data = await api<unknown>(
     `${base(tenantId)}/orders/${orderId}/items/${itemId}`,
-    { method: "DELETE" },
+    { method: "DELETE", body: reason },
   );
   return normalizeOrderItem(unwrapItem<OrderItem>(data, "item"));
 }
@@ -455,22 +863,44 @@ export async function requestBill(
   tenantId: string,
   orderId: string,
 ): Promise<OrderDetail> {
-  const data = await api<unknown>(
-    `${base(tenantId)}/orders/${orderId}/request-bill`,
-    { method: "POST", body: {} },
-  );
-  return normalizeOrderDetail(unwrapItem<OrderDetail>(data, "order"));
+  const localOpId = parseLocalOrderId(orderId);
+  const mappings = localOpId
+    ? await getOrderMappings(tenantId).catch(() => new Map())
+    : new Map<string, string>();
+  const serverId = localOpId ? mappings.get(localOpId) : orderId;
+  if (serverId && !(await hasPendingForOrder(tenantId, orderId))) {
+    try {
+      const data = await api<unknown>(
+        `${base(tenantId)}/orders/${serverId}/request-bill`,
+        { method: "POST", body: {} },
+      );
+      const detail = normalizeOrderDetail(
+        unwrapItem<OrderDetail>(data, "order"));
+      refreshOrderCaches(tenantId, serverId);
+      return detail;
+    } catch (err) {
+      if (!isNetworkError(err)) throw err;
+    }
+  }
+  await enqueueOfflineOperation({
+    tenantId,
+    kind: "order.request_bill",
+    payload: { ...orderRefPayload(orderId) },
+    snapshot: {},
+    summary: "Conta pedida",
+  });
+  return getOrder(tenantId, orderId);
 }
 
-/** Cancelar comanda: só dono/gerente (servidor impõe). */
+/** Cancelar comanda: só dono/gerente, motivo obrigatório (0019). */
 export async function cancelOrder(
   tenantId: string,
   orderId: string,
-  reason?: string,
+  reason: ReasonInput,
 ): Promise<OrderDetail> {
   const data = await api<unknown>(`${base(tenantId)}/orders/${orderId}/cancel`, {
     method: "POST",
-    body: reason ? { reason } : {},
+    body: reason,
   });
   return normalizeOrderDetail(unwrapItem<OrderDetail>(data, "order"));
 }
@@ -478,22 +908,94 @@ export async function cancelOrder(
 export interface CloseOrderInput {
   discountPercent?: number;
   discountCents?: number;
+  /** Motivo do desconto manual (obrigatório acima do limite). */
+  discountReasonCode?: AdjustmentReasonCode;
+  discountReasonText?: string;
   serviceFeePercent?: number;
   splitCount?: number;
   payments: { method: PaymentMethod; amountCents: number }[];
+  /** Fidelidade (0018): telefone ganha pontos; cupom/pontos só online. */
+  customerPhone?: string;
+  customerName?: string;
+  customerBirthday?: string;
+  couponCode?: string;
+  redeemPoints?: number;
 }
 
-/** Fechar: dono/gerente/caixa; 409 se houver item não entregue. */
+/**
+ * Fechar: dono/gerente/caixa; 409 se houver item não entregue.
+ * Sem conexão, só dinheiro/manual entra na fila (Pix/cartão
+ * exigem provedor); itens ainda pendentes são marcados entregues
+ * na sincronização — o cliente pagou e saiu durante a queda.
+ */
 export async function closeOrder(
   tenantId: string,
   orderId: string,
   input: CloseOrderInput,
 ): Promise<OrderDetail> {
-  const data = await api<unknown>(`${base(tenantId)}/orders/${orderId}/close`, {
-    method: "POST",
-    body: input,
+  const localOpId = parseLocalOrderId(orderId);
+  const mappings = localOpId
+    ? await getOrderMappings(tenantId).catch(() => new Map())
+    : new Map<string, string>();
+  const serverId = localOpId ? mappings.get(localOpId) : orderId;
+  if (serverId && !(await hasPendingForOrder(tenantId, orderId))) {
+    try {
+      const data = await api<unknown>(
+        `${base(tenantId)}/orders/${serverId}/close`, {
+          method: "POST",
+          body: input,
+        });
+      const detail = normalizeOrderDetail(
+        unwrapItem<OrderDetail>(data, "order"));
+      refreshOrderCaches(tenantId);
+      return detail;
+    } catch (err) {
+      if (!isNetworkError(err)) throw err;
+    }
+  }
+  if (input.couponCode || (input.redeemPoints ?? 0) > 0)
+    throw offlineUnsupported(
+      "Sem conexão: cupom e resgate de pontos não validam offline " +
+      "(saldo, limites e validade são conferidos no servidor). " +
+      "Remova o cupom/pontos para fechar offline ou aguarde a " +
+      "conexão — nada foi lançado na fila.");
+  if (input.payments.some(
+    (p) => p.method === "pix" || p.method === "card"))
+    throw offlineUnsupported(
+      "Sem conexão: Pix e cartão não fecham offline. Troque o " +
+      "pagamento para dinheiro/manual (“Outro”) ou aguarde a " +
+      "conexão voltar — nada foi lançado na fila.");
+  const paidCents = input.payments
+    .reduce((sum, p) => sum + p.amountCents, 0);
+  await enqueueOfflineOperation({
+    tenantId,
+    kind: "order.close",
+    payload: {
+      ...orderRefPayload(orderId),
+      ...(input.discountPercent !== undefined
+        ? { discountPercent: input.discountPercent } : {}),
+      ...(input.discountCents !== undefined
+        ? { discountCents: input.discountCents } : {}),
+      ...(input.discountReasonCode
+        ? { discountReasonCode: input.discountReasonCode } : {}),
+      ...(input.discountReasonText
+        ? { discountReasonText: input.discountReasonText } : {}),
+      ...(input.serviceFeePercent !== undefined
+        ? { serviceFeePercent: input.serviceFeePercent } : {}),
+      ...(input.splitCount !== undefined
+        ? { splitCount: input.splitCount } : {}),
+      ...(input.customerPhone
+        ? { customerPhone: input.customerPhone } : {}),
+      ...(input.customerName
+        ? { customerName: input.customerName } : {}),
+      payments: input.payments,
+      deliverPendingItems: true,
+    },
+    snapshot: {},
+    summary: `Fechamento · ${formatPrice(paidCents)} em ` +
+      "dinheiro/manual",
   });
-  return normalizeOrderDetail(unwrapItem<OrderDetail>(data, "order"));
+  return getOrder(tenantId, orderId);
 }
 
 // ---- Fase 3: KDS ----
@@ -652,6 +1154,10 @@ export async function getPublicMenu(token: string): Promise<PublicMenu> {
       station: p.station ?? "none",
       active: p.active !== false,
       imageUrl: strOrNull(p.imageUrl),
+      kind: p.kind ?? "standard",
+      pizzaPricingMode: p.pizzaPricingMode ?? null,
+      modifierGroups: p.modifierGroups ?? [],
+      combo: p.combo ?? null,
     })),
   };
 }
@@ -663,7 +1169,10 @@ const participantHeaders = (participantToken?: string | null) =>
 
 export async function submitPublicOrder(
   token: string,
-  items: { productId: string; quantity: number; note?: string }[],
+  items: Array<{
+    productId: string; quantity: number; note?: string;
+    selection?: ItemSelectionType;
+  }>,
   participantToken?: string | null,
 ): Promise<{ session: PublicSession | null }> {
   const data = await api<{ session: PublicSession | null }>(
@@ -1324,6 +1833,18 @@ function normalizeTenantSettings(
         ? data.suggestedTipPercent
         : 0,
     menuMode: normalizeMenuMode(data.menuMode),
+    pizzaPricingMode: data.pizzaPricingMode === "average"
+      ? "average" : "highest",
+    discountReasonThresholdPercent:
+      typeof data.discountReasonThresholdPercent === "number" &&
+      Number.isFinite(data.discountReasonThresholdPercent)
+        ? data.discountReasonThresholdPercent
+        : 10,
+    discountReasonThresholdCents:
+      typeof data.discountReasonThresholdCents === "number" &&
+      Number.isFinite(data.discountReasonThresholdCents)
+        ? data.discountReasonThresholdCents
+        : null,
     pinAutoLockMinutes:
       typeof data.pinAutoLockMinutes === "number" &&
       Number.isInteger(data.pinAutoLockMinutes) &&
@@ -1358,6 +1879,9 @@ function normalizePublicMenuSettings(
         ? raw.suggestedTipPercent
         : 0,
     menuMode: normalizeMenuMode(raw.menuMode),
+    pizzaPricingMode: raw.pizzaPricingMode === "average"
+      ? "average" : "highest",
+    loyalty: raw.loyalty,
   };
 }
 
@@ -1639,6 +2163,11 @@ function normalizeAlert(raw: Partial<SalonAlert>): SalonAlert {
     resolvedAt: strOrNull(raw.resolvedAt),
     acknowledgedBy,
     silencedUntil: strOrNull(raw.silencedUntil),
+    waitlistSuggestion:
+      raw.waitlistSuggestion &&
+      typeof raw.waitlistSuggestion === "object"
+        ? (raw.waitlistSuggestion as SalonAlert["waitlistSuggestion"])
+        : null,
   };
 }
 
@@ -2154,6 +2683,10 @@ function normalizeDeliveryItems(
         unitPriceCents: pickNum(item, "unitPriceCents"),
         note: pickStr(item, "note"),
         status: pickStr(item, "status"),
+        modifiers: Array.isArray(item.modifiers)
+          ? item.modifiers : [],
+        components: Array.isArray(item.components)
+          ? item.components : [],
       };
     })
     .filter((item) => item.status !== "cancelled")
@@ -2220,8 +2753,15 @@ function normalizeDeliveryOrder(raw: unknown): DeliveryOrder {
     customerPhone: pickStr(customer, "phone"),
     address: normalizeDeliveryAddress(item),
     items,
-    subtotalCents: totalCents - deliveryFeeCents,
+    subtotalCents: totalCents - deliveryFeeCents +
+      pickNum(order, "discountCents"),
     deliveryFeeCents,
+    discountCents: pickNum(order, "discountCents"),
+    couponCode: pickStr(order, "couponCode"),
+    couponDiscountCents: pickNum(order, "couponDiscountCents"),
+    loyaltyPointsRedeemed: pickNum(order, "loyaltyPointsRedeemed"),
+    loyaltyDiscountCents: pickNum(order, "loyaltyDiscountCents"),
+    loyaltyPointsEarned: pickNum(order, "loyaltyPointsEarned"),
     totalCents,
     paymentMethod: pickStr(item, "paymentMethod"),
     prepaid: pickStr(item, "paymentChannel") === "online",
@@ -2258,11 +2798,11 @@ export async function deliveryOrderAction(
   tenantId: string,
   orderId: string,
   action: DeliveryOrderAction,
-  reason?: string,
+  reason?: ReasonInput,
 ): Promise<DeliveryOrder | null> {
   const data = await api<unknown>(
     `${base(tenantId)}/delivery-orders/${orderId}/${action}`,
-    { method: "POST", body: reason ? { reason } : {} },
+    { method: "POST", body: reason ?? {} },
   );
   const normalized = normalizeDeliveryOrder(
     unwrapItem<unknown>(data, "deliveryOrder"),
@@ -2365,6 +2905,8 @@ export async function getPublicDelivery(
       opensAt,
       closesAt,
       estimatedMinutes: pickNumOrNull(config, "estimatedMinutes"),
+      loyalty: (config.loyalty ?? undefined) as
+        LoyaltyRules | undefined,
     },
     categories: unwrapList<unknown>(root.categories, "categories")
       .map((raw) => {
@@ -2387,6 +2929,14 @@ export async function getPublicDelivery(
           priceCents: pickNum(product, "priceCents"),
           active: true,
           imageUrl: pickStr(product, "imageUrl"),
+          kind: (pickStr(product, "kind") ?? "standard") as
+            Product["kind"],
+          pizzaPricingMode:
+            (product.pizzaPricingMode ?? null) as
+              Product["pizzaPricingMode"],
+          modifierGroups: Array.isArray(product.modifierGroups)
+            ? product.modifierGroups : [],
+          combo: (product.combo ?? null) as Product["combo"],
         };
       })
       .filter((product) => product.id !== ""),
@@ -2406,7 +2956,14 @@ export interface PublicDeliveryOrderInput {
   } | null;
   paymentMethod?: string;
   note?: string;
-  items: { productId: string; quantity: number; note?: string }[];
+  birthday?: string;
+  couponCode?: string;
+  redeemPoints?: number;
+  loyaltyCode?: string;
+  items: Array<{
+    productId: string; quantity: number; note?: string;
+    selection?: ItemSelectionType;
+  }>;
 }
 
 export async function submitPublicDeliveryOrder(
@@ -2430,10 +2987,17 @@ export async function submitPublicDeliveryOrder(
           ? { paymentMethod: input.paymentMethod }
           : {}),
         ...(input.note ? { note: input.note } : {}),
+        ...(input.birthday ? { birthday: input.birthday } : {}),
+        ...(input.couponCode ? { couponCode: input.couponCode } : {}),
+        ...(input.redeemPoints
+          ? { redeemPoints: input.redeemPoints } : {}),
+        ...(input.loyaltyCode
+          ? { loyaltyCode: input.loyaltyCode } : {}),
         items: input.items.map((item) => ({
           productId: item.productId,
           quantity: item.quantity,
           ...(item.note ? { note: item.note } : {}),
+          ...(item.selection ? { selection: item.selection } : {}),
         })),
       },
     },
@@ -2450,6 +3014,12 @@ export async function submitPublicDeliveryOrder(
         : null,
     totalCents: pickNumOrNull(order, "totalCents"),
     estimatedMinutes: pickNumOrNull(order, "estimatedMinutes"),
+    discountCents: pickNum(order, "discountCents"),
+    couponCode: pickStr(order, "couponCode"),
+    couponDiscountCents: pickNum(order, "couponDiscountCents"),
+    loyaltyPointsRedeemed: pickNum(order, "loyaltyPointsRedeemed"),
+    loyaltyDiscountCents: pickNum(order, "loyaltyDiscountCents"),
+    pointsToEarnEstimate: pickNum(order, "pointsToEarnEstimate"),
   };
 }
 
@@ -2473,8 +3043,15 @@ export async function getPublicDeliveryTracking(
     fulfillmentType:
       pickStr(root, "fulfillment") === "pickup" ? "pickup" : "delivery",
     items,
-    subtotalCents: totalCents - deliveryFeeCents,
+    subtotalCents: totalCents - deliveryFeeCents +
+      pickNum(root, "discountCents"),
     deliveryFeeCents,
+    discountCents: pickNum(root, "discountCents"),
+    couponCode: pickStr(root, "couponCode"),
+    couponDiscountCents: pickNum(root, "couponDiscountCents"),
+    loyaltyPointsRedeemed: pickNum(root, "loyaltyPointsRedeemed"),
+    loyaltyDiscountCents: pickNum(root, "loyaltyDiscountCents"),
+    loyaltyPointsEarned: pickNum(root, "loyaltyPointsEarned"),
     totalCents,
     estimatedMinutes: pickNumOrNull(root, "estimatedMinutes"),
     courierName: pickStr(rec(root.courier), "name"),
@@ -3020,4 +3597,558 @@ export async function downloadFinancialCsv(
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---- Reservas e fila de espera (0017) ----
+
+export async function getReservationConfig(
+  tenantId: string,
+): Promise<ReservationConfig> {
+  const data = await api<{ config: ReservationConfig }>(
+    `${base(tenantId)}/reservations/config`);
+  return data.config;
+}
+
+export async function updateReservationConfig(
+  tenantId: string, patch: ReservationConfigPatch,
+): Promise<ReservationConfig> {
+  const data = await api<{ config: ReservationConfig }>(
+    `${base(tenantId)}/reservations/config`,
+    { method: "PUT", body: patch });
+  return data.config;
+}
+
+export async function getReservationPublicTokenState(
+  tenantId: string,
+): Promise<{ exists: boolean }> {
+  return api(`${base(tenantId)}/reservations/public-token`);
+}
+
+/** Gira o link público; o token em claro só vem nesta resposta. */
+export async function rotateReservationPublicToken(
+  tenantId: string,
+): Promise<{ token: string; path: string; exists: boolean }> {
+  return api(`${base(tenantId)}/reservations/public-token`, {
+    method: "POST", body: {},
+  });
+}
+
+export interface ReservationListResult {
+  date: string | null;
+  from: string;
+  to: string;
+  timezone: string;
+  reservations: Reservation[];
+}
+
+export async function listReservations(
+  tenantId: string,
+  opts: { date?: string; from?: string; to?: string;
+          status?: ReservationStatus | "all" } = {},
+): Promise<ReservationListResult> {
+  const params = new URLSearchParams();
+  if (opts.date) params.set("date", opts.date);
+  if (opts.from) params.set("from", opts.from);
+  if (opts.to) params.set("to", opts.to);
+  if (opts.status) params.set("status", opts.status);
+  const query = params.toString();
+  return api(
+    `${base(tenantId)}/reservations${query ? `?${query}` : ""}`);
+}
+
+export interface ReservationInput {
+  name: string;
+  phone: string;
+  partySize: number;
+  reservedAt: string;
+  notes?: string;
+  tableId?: string | null;
+  status?: "pendente" | "confirmada";
+  overrideCapacity?: boolean;
+}
+
+export async function createReservation(
+  tenantId: string, input: ReservationInput,
+): Promise<{ reservation: Reservation; trackingToken: string }> {
+  return api(`${base(tenantId)}/reservations`, {
+    method: "POST", body: input,
+  });
+}
+
+export async function getReservationDetail(
+  tenantId: string, id: string,
+): Promise<{ reservation: Reservation;
+             notifications: GuestNotification[] }> {
+  return api(`${base(tenantId)}/reservations/${id}`);
+}
+
+export async function updateReservation(
+  tenantId: string, id: string,
+  patch: Partial<ReservationInput>,
+): Promise<Reservation> {
+  const data = await api<{ reservation: Reservation }>(
+    `${base(tenantId)}/reservations/${id}`,
+    { method: "PATCH", body: patch });
+  return data.reservation;
+}
+
+export type ReservationAction = "confirm" | "no-show" | "cancel";
+
+export async function reservationAction(
+  tenantId: string, id: string, action: ReservationAction,
+  body: { reason?: string; force?: boolean } = {},
+): Promise<Reservation> {
+  const data = await api<{ reservation: Reservation }>(
+    `${base(tenantId)}/reservations/${id}/${action}`,
+    { method: "POST", body });
+  return data.reservation;
+}
+
+export async function seatReservation(
+  tenantId: string, id: string, tableId?: string,
+): Promise<{ reservation: Reservation; order: OrderDetail }> {
+  return api(`${base(tenantId)}/reservations/${id}/seat`, {
+    method: "POST", body: tableId ? { tableId } : {},
+  });
+}
+
+export async function getWaitlistBoard(
+  tenantId: string, includeFinished = false,
+): Promise<WaitlistBoard> {
+  return api(
+    `${base(tenantId)}/waitlist` +
+    (includeFinished ? "?includeFinished=true" : ""));
+}
+
+export interface WaitlistInput {
+  name: string;
+  phone?: string | null;
+  partySize: number;
+  notes?: string;
+}
+
+export async function createWaitlistEntry(
+  tenantId: string, input: WaitlistInput,
+): Promise<{ entry: WaitlistEntry; trackingToken: string }> {
+  return api(`${base(tenantId)}/waitlist`, {
+    method: "POST", body: input,
+  });
+}
+
+export async function updateWaitlistEntry(
+  tenantId: string, id: string, patch: Partial<WaitlistInput>,
+): Promise<WaitlistEntry> {
+  const data = await api<{ entry: WaitlistEntry }>(
+    `${base(tenantId)}/waitlist/${id}`,
+    { method: "PATCH", body: patch });
+  return data.entry;
+}
+
+export async function callNextWaitlist(
+  tenantId: string, tableId?: string,
+): Promise<{ entry: WaitlistEntry; tableId: string | null }> {
+  return api(`${base(tenantId)}/waitlist/call-next`, {
+    method: "POST", body: tableId ? { tableId } : {},
+  });
+}
+
+export type WaitlistAction = "call" | "requeue" | "cancel";
+
+export async function waitlistAction(
+  tenantId: string, id: string, action: WaitlistAction,
+): Promise<WaitlistEntry> {
+  const data = await api<{ entry: WaitlistEntry }>(
+    `${base(tenantId)}/waitlist/${id}/${action}`,
+    { method: "POST", body: {} });
+  return data.entry;
+}
+
+export async function seatWaitlistEntry(
+  tenantId: string, id: string, tableId: string,
+): Promise<{ entry: WaitlistEntry; order: OrderDetail }> {
+  return api(`${base(tenantId)}/waitlist/${id}/seat`, {
+    method: "POST", body: { tableId },
+  });
+}
+
+// ---- Público: reserva + fila da porta (sem login) ----
+
+const publicReservationsBase = (token: string) =>
+  `/public/reservations/${encodeURIComponent(token)}`;
+
+export async function getPublicReservationsInfo(
+  token: string,
+): Promise<PublicReservationsInfo> {
+  return api(publicReservationsBase(token), { auth: false });
+}
+
+export async function getPublicAvailability(
+  token: string, date: string, partySize: number,
+): Promise<{ date: string; timezone: string;
+             reservationsEnabled: boolean; withinAdvance: boolean;
+             slots: AvailabilitySlot[] }> {
+  const params = new URLSearchParams({
+    date, partySize: String(partySize),
+  });
+  return api(
+    `${publicReservationsBase(token)}/availability?${params}`,
+    { auth: false });
+}
+
+export async function submitPublicReservation(
+  token: string,
+  input: { name: string; phone: string; partySize: number;
+           reservedAt: string; notes?: string },
+): Promise<{ reservation: Reservation; trackingToken: string;
+             trackingPath: string }> {
+  return api(`${publicReservationsBase(token)}/reservations`, {
+    method: "POST", body: input, auth: false,
+  });
+}
+
+export async function getPublicReservationTracking(
+  token: string, trackingToken: string,
+): Promise<{ tenant: { name: string };
+             settings: PublicReservationsInfo["settings"];
+             reservation: Reservation; toleranceMinutes: number;
+             timezone: string }> {
+  return api(
+    `${publicReservationsBase(token)}/reservations/` +
+    encodeURIComponent(trackingToken),
+    { auth: false });
+}
+
+export async function cancelPublicReservation(
+  token: string, trackingToken: string,
+): Promise<{ reservation: Reservation }> {
+  return api(
+    `${publicReservationsBase(token)}/reservations/` +
+    `${encodeURIComponent(trackingToken)}/cancel`,
+    { method: "POST", body: {}, auth: false });
+}
+
+export async function submitPublicWaitlist(
+  token: string,
+  input: { name: string; phone: string; partySize: number;
+           notes?: string },
+): Promise<{ entry: WaitlistEntry; trackingToken: string;
+             trackingPath: string }> {
+  return api(`${publicReservationsBase(token)}/waitlist`, {
+    method: "POST", body: input, auth: false,
+  });
+}
+
+export async function getPublicWaitlistTracking(
+  token: string, trackingToken: string,
+): Promise<{ tenant: { name: string };
+             settings: PublicReservationsInfo["settings"];
+             entry: WaitlistEntry;
+             waitlist: PublicReservationsInfo["waitlist"] }> {
+  return api(
+    `${publicReservationsBase(token)}/waitlist/` +
+    encodeURIComponent(trackingToken),
+    { auth: false });
+}
+
+export async function cancelPublicWaitlist(
+  token: string, trackingToken: string,
+): Promise<{ entry: WaitlistEntry }> {
+  return api(
+    `${publicReservationsBase(token)}/waitlist/` +
+    `${encodeURIComponent(trackingToken)}/cancel`,
+    { method: "POST", body: {}, auth: false });
+}
+
+// ---- Fidelidade e cupons (0018) ----
+// Gestão (config/cupons/clientes/sumidos/link): dono/gerente.
+// Aplicar na comanda: dono/gerente/caixa/garçom. Cozinha: 403.
+// Saldo público só com telefone + código de acesso.
+
+export async function getLoyaltyConfig(
+  tenantId: string,
+): Promise<LoyaltyConfig> {
+  const data = await api<{ config: LoyaltyConfig }>(
+    `${base(tenantId)}/loyalty/config`);
+  return data.config;
+}
+export async function updateLoyaltyConfig(
+  tenantId: string, patch: LoyaltyConfigPatch,
+): Promise<LoyaltyConfig> {
+  const data = await api<{ config: LoyaltyConfig }>(
+    `${base(tenantId)}/loyalty/config`,
+    { method: "PUT", body: patch });
+  return data.config;
+}
+export async function getLoyaltyPublicTokenState(
+  tenantId: string,
+): Promise<{ exists: boolean }> {
+  return api(`${base(tenantId)}/loyalty/public-token`);
+}
+export async function rotateLoyaltyPublicToken(
+  tenantId: string,
+): Promise<{ token: string; path: string; exists: boolean }> {
+  return api(`${base(tenantId)}/loyalty/public-token`,
+    { method: "POST", body: {} });
+}
+
+export async function listCoupons(
+  tenantId: string,
+): Promise<Coupon[]> {
+  const data = await api<{ coupons: Coupon[] }>(
+    `${base(tenantId)}/loyalty/coupons`);
+  return data.coupons;
+}
+export async function createCoupon(
+  tenantId: string, input: CouponInput,
+): Promise<Coupon> {
+  const data = await api<{ coupon: Coupon }>(
+    `${base(tenantId)}/loyalty/coupons`,
+    { method: "POST", body: input });
+  return data.coupon;
+}
+export async function updateCoupon(
+  tenantId: string, id: string, patch: Partial<CouponInput>,
+): Promise<Coupon> {
+  const data = await api<{ coupon: Coupon }>(
+    `${base(tenantId)}/loyalty/coupons/${id}`,
+    { method: "PATCH", body: patch });
+  return data.coupon;
+}
+export async function deleteCoupon(
+  tenantId: string, id: string,
+): Promise<void> {
+  await api(`${base(tenantId)}/loyalty/coupons/${id}`,
+    { method: "DELETE" });
+}
+
+export async function listLoyaltyAccounts(
+  tenantId: string, q?: string,
+): Promise<LoyaltyAccount[]> {
+  const query = q?.trim()
+    ? `?q=${encodeURIComponent(q.trim())}` : "";
+  const data = await api<{ accounts: LoyaltyAccount[] }>(
+    `${base(tenantId)}/loyalty/accounts${query}`);
+  return data.accounts;
+}
+export async function createLoyaltyAccount(
+  tenantId: string,
+  input: { phone: string; name?: string | null;
+           birthday?: string | null },
+): Promise<{ account: LoyaltyAccount; accessCode: string }> {
+  return api(`${base(tenantId)}/loyalty/accounts`,
+    { method: "POST", body: input });
+}
+export async function getLoyaltyAccount(
+  tenantId: string, id: string,
+): Promise<{ account: LoyaltyAccount;
+             movements: LoyaltyMovement[] }> {
+  return api(`${base(tenantId)}/loyalty/accounts/${id}`);
+}
+export async function updateLoyaltyAccount(
+  tenantId: string, id: string,
+  patch: { name?: string | null; birthday?: string | null },
+): Promise<LoyaltyAccount> {
+  const data = await api<{ account: LoyaltyAccount }>(
+    `${base(tenantId)}/loyalty/accounts/${id}`,
+    { method: "PATCH", body: patch });
+  return data.account;
+}
+export async function adjustLoyaltyPoints(
+  tenantId: string, id: string,
+  input: { points: number; reason: string },
+): Promise<{ account: LoyaltyAccount;
+             movement: LoyaltyMovement }> {
+  return api(`${base(tenantId)}/loyalty/accounts/${id}/adjust`,
+    { method: "POST", body: input });
+}
+export async function resetLoyaltyAccessCode(
+  tenantId: string, id: string,
+): Promise<{ account: LoyaltyAccount; accessCode: string }> {
+  return api(
+    `${base(tenantId)}/loyalty/accounts/${id}/access-code`,
+    { method: "POST", body: {} });
+}
+export async function listLapsedLoyaltyAccounts(
+  tenantId: string, days: number,
+): Promise<{ days: number; accounts: LoyaltyAccount[] }> {
+  return api(`${base(tenantId)}/loyalty/lapsed?days=${days}`);
+}
+export async function createReturnCoupon(
+  tenantId: string, accountId: string,
+  input: { discountType?: "percent" | "fixed";
+           discountValue?: number; minOrderCents?: number;
+           validDays?: number } = {},
+): Promise<{ coupon: Coupon; message: string }> {
+  return api(
+    `${base(tenantId)}/loyalty/accounts/${accountId}/return-coupon`,
+    { method: "POST", body: input });
+}
+
+/** Confere cupom/pontos sem gravar (equipe). */
+export async function previewBenefits(
+  tenantId: string,
+  input: BenefitInput & { orderId?: string;
+    subtotalCents?: number;
+    channel?: "salao" | "qr" | "delivery" },
+): Promise<BenefitPreview> {
+  return api(`${base(tenantId)}/loyalty/preview`,
+    { method: "POST", body: input });
+}
+export async function applyOrderBenefits(
+  tenantId: string, orderId: string, input: BenefitInput,
+): Promise<OrderDetail> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/orders/${orderId}/benefits`,
+    { method: "POST", body: input });
+  const detail = normalizeOrderDetail(
+    unwrapItem<OrderDetail>(data, "order"));
+  refreshOrderCaches(tenantId, orderId);
+  return detail;
+}
+export async function removeOrderBenefits(
+  tenantId: string, orderId: string,
+): Promise<OrderDetail> {
+  const data = await api<unknown>(
+    `${base(tenantId)}/orders/${orderId}/benefits`,
+    { method: "DELETE" });
+  const detail = normalizeOrderDetail(
+    unwrapItem<OrderDetail>(data, "order"));
+  refreshOrderCaches(tenantId, orderId);
+  return detail;
+}
+export async function identifyOrderCustomer(
+  tenantId: string, orderId: string,
+  input: { phone: string; name?: string | null;
+           birthday?: string | null },
+): Promise<{ order: OrderDetail; accessCode: string | null;
+             created: boolean }> {
+  const data = await api<{ order: OrderDetail;
+    accessCode: string | null; created: boolean }>(
+    `${base(tenantId)}/orders/${orderId}/identify`,
+    { method: "POST", body: input });
+  refreshOrderCaches(tenantId, orderId);
+  return { order: normalizeOrderDetail(data.order),
+           accessCode: data.accessCode, created: data.created };
+}
+
+// Público: cardápio QR (identificar/conferir/aplicar/remover).
+export async function identifyPublicMenuCustomer(
+  token: string, participantToken: string,
+  input: { phone: string; name?: string | null;
+           birthday?: string | null;
+           loyaltyCode?: string | null },
+): Promise<{ identified: boolean; phoneMasked: string;
+             pointsBalance: number | null;
+             loyalty: LoyaltyRules; session: PublicSession }> {
+  return api(
+    `/public/menu/${encodeURIComponent(token)}/loyalty/identify`,
+    { method: "POST", body: input, auth: false,
+      headers: participantHeaders(participantToken) });
+}
+export async function previewPublicMenuBenefits(
+  token: string, participantToken: string,
+  input: BenefitInput & { loyaltyCode?: string | null },
+): Promise<BenefitPreview> {
+  return api(
+    `/public/menu/${encodeURIComponent(token)}/loyalty/preview`,
+    { method: "POST", body: input, auth: false,
+      headers: participantHeaders(participantToken) });
+}
+export async function applyPublicMenuBenefits(
+  token: string, participantToken: string,
+  input: BenefitInput & { loyaltyCode?: string | null },
+): Promise<{ session: PublicSession }> {
+  return api(
+    `/public/menu/${encodeURIComponent(token)}/loyalty/apply`,
+    { method: "POST", body: input, auth: false,
+      headers: participantHeaders(participantToken) });
+}
+export async function removePublicMenuBenefits(
+  token: string, participantToken: string,
+): Promise<{ session: PublicSession }> {
+  return api(
+    `/public/menu/${encodeURIComponent(token)}/loyalty/apply`,
+    { method: "DELETE", auth: false,
+      headers: participantHeaders(participantToken) });
+}
+
+// Público: delivery (conferir antes de enviar).
+export async function previewPublicDeliveryBenefits(
+  token: string,
+  input: BenefitInput & { loyaltyCode?: string | null;
+    items: Array<{ productId: string; quantity: number;
+                   selection?: ItemSelectionType }> },
+): Promise<BenefitPreview & { subtotalCents: number;
+                              discountCents: number }> {
+  return api(
+    `/public/delivery/${encodeURIComponent(token)}/loyalty/preview`,
+    { method: "POST", body: input, auth: false });
+}
+
+// Público: link de saldo (/fidelidade/:token), telefone + código.
+export async function getPublicLoyaltyInfo(
+  token: string,
+): Promise<PublicLoyaltyInfo> {
+  return api(`/public/loyalty/${encodeURIComponent(token)}`,
+    { auth: false });
+}
+export async function getPublicLoyaltyBalance(
+  token: string, phone: string, code: string,
+): Promise<PublicLoyaltyBalance> {
+  return api(
+    `/public/loyalty/${encodeURIComponent(token)}/balance`,
+    { method: "POST", body: { phone, code }, auth: false });
+}
+
+// ---- Relatórios do dono + pacote do contador (0019) ----
+
+export type ReportCsvKind =
+  | "comparativo" | "abc" | "heatmap" | "garcons"
+  | "cancelamentos-descontos" | "mesas" | "margem" | "canais";
+
+const reportParams = (from: string, to: string) =>
+  new URLSearchParams({ from, to, tz: BUSINESS_TIME_ZONE });
+
+/** Relatórios do período com comparativo (só dono/gerente). */
+export async function getOwnerReports(
+  tenantId: string, from: string, to: string,
+): Promise<OwnerReports> {
+  return api<OwnerReports>(
+    `${base(tenantId)}/reports?${reportParams(from, to).toString()}`);
+}
+
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** Baixa o CSV de um relatório (servidor neutraliza fórmula). */
+export async function downloadReportCsv(
+  tenantId: string, kind: ReportCsvKind, from: string, to: string,
+): Promise<void> {
+  const csv = await apiText(
+    `${base(tenantId)}/reports/${kind}.csv?` +
+    reportParams(from, to).toString());
+  downloadBlob(
+    new Blob([csv], { type: "text/csv;charset=utf-8" }),
+    `olho-certo-relatorio-${kind}-${from}-a-${to}.csv`);
+}
+
+/** Baixa o ZIP mensal do contador (CSVs + README; fiscal simulado). */
+export async function downloadAccountantPackage(
+  tenantId: string, month: string,
+): Promise<void> {
+  const params = new URLSearchParams({
+    month, tz: BUSINESS_TIME_ZONE,
+  });
+  const blob = await apiBlob(
+    `${base(tenantId)}/reports/accountant-package.zip?` +
+    params.toString());
+  downloadBlob(blob, `olho-certo-pacote-contador-${month}.zip`);
 }
