@@ -20,7 +20,7 @@ import {
   TenantAvatar,
 } from "../components";
 import { Icon } from "../icons";
-import { copyText, formatPrice, formatPercent } from "../lib";
+import { copyText, formatPrice, formatPercent, safeImageUrl } from "../lib";
 import {
   callFromTable,
   createPublicPix,
@@ -1033,14 +1033,16 @@ function ProductCard({
   onQuantity: (quantity: number) => void;
 }) {
   const [imageFailed, setImageFailed] = useState(false);
-  const showImage = Boolean(product.imageUrl) && !imageFailed;
+  const imageSrc = safeImageUrl(product.imageUrl);
+  const showImage = Boolean(imageSrc) && !imageFailed;
   return (
     <li className={quantity > 0
       ? "public-product public-product-selected" : "public-product"}>
       {showImage ? (
         <img
           className="public-product-photo"
-          src={product.imageUrl!}
+          src={imageSrc!}
+          referrerPolicy="no-referrer"
           alt=""
           loading="lazy"
           decoding="async"

@@ -12,7 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import { Icon, type IconName } from "./icons";
-import { initials } from "./lib";
+import { initials, safeImageUrl } from "./lib";
 
 /**
  * Logo Olho Certo: olho suave com check na íris. A íris usa a cor de
@@ -74,12 +74,14 @@ export function TenantAvatar({
   size?: number;
 }) {
   const [failed, setFailed] = useState(false);
-  useEffect(() => setFailed(false), [logoUrl]);
-  if (logoUrl && !failed) {
+  const safeLogo = safeImageUrl(logoUrl);
+  useEffect(() => setFailed(false), [safeLogo]);
+  if (safeLogo && !failed) {
     return (
       <img
         className="tenant-avatar tenant-avatar-img"
-        src={logoUrl}
+        src={safeLogo}
+        referrerPolicy="no-referrer"
         alt=""
         width={size}
         height={size}

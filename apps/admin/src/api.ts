@@ -1,7 +1,10 @@
 // Cliente da API do painel master (apps/admin, separado do cliente).
 //
 // - Base: VITE_API_URL ou o mesmo host do web na porta 3333 (rede local).
-// - Tokens em localStorage; access token vai no header Authorization.
+// - Tokens em sessionStorage (só nesta aba; fechar a aba encerra a
+//   sessão do master — diferente do web do cliente, que precisa
+//   sobreviver ao turno no terminal). Access token vai no header
+//   Authorization, nunca em URL. Ver docs/seguranca-frontend-lgpd.md.
 // - Ao receber 401 numa rota autenticada, tenta UM refresh (rotativo) e
 //   repete a requisição uma vez. Requisições simultâneas compartilham o
 //   mesmo refresh em andamento (fila simples via promise compartilhada) —
@@ -81,22 +84,30 @@ export function errorMessage(err: unknown): string {
   return "Algo deu errado. Tente novamente.";
 }
 
+// Versões antigas guardavam os tokens do master em localStorage
+// (sobrevivia a fechar o navegador). Limpa o legado na carga do
+// módulo: sessão antiga não é reaproveitada.
+try {
+  localStorage.removeItem(ACCESS_KEY);
+  localStorage.removeItem(REFRESH_KEY);
+} catch { /* storage indisponível: segue sem sessão */ }
+
 export function getAccessToken(): string | null {
-  return localStorage.getItem(ACCESS_KEY);
+  return sessionStorage.getItem(ACCESS_KEY);
 }
 
 export function getRefreshToken(): string | null {
-  return localStorage.getItem(REFRESH_KEY);
+  return sessionStorage.getItem(REFRESH_KEY);
 }
 
 export function setTokens(accessToken: string, refreshToken: string): void {
-  localStorage.setItem(ACCESS_KEY, accessToken);
-  localStorage.setItem(REFRESH_KEY, refreshToken);
+  sessionStorage.setItem(ACCESS_KEY, accessToken);
+  sessionStorage.setItem(REFRESH_KEY, refreshToken);
 }
 
 export function clearTokens(): void {
-  localStorage.removeItem(ACCESS_KEY);
-  localStorage.removeItem(REFRESH_KEY);
+  sessionStorage.removeItem(ACCESS_KEY);
+  sessionStorage.removeItem(REFRESH_KEY);
 }
 
 // O AuthProvider registra aqui o que fazer quando a sessão morre de vez

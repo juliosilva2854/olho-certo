@@ -56,7 +56,7 @@ export function AuthForm({
   /** Texto extra no cadastro (ex.: convite cria conta + loja própria). */
   registerHint?: string;
 }) {
-  const { login, register } = useAuth();
+  const { login, completeTotpLogin, register } = useAuth();
   const [mode, setMode] = useState<AuthMode>("login");
   const [tenantName, setTenantName] = useState("");
   const [name, setName] = useState("");
@@ -65,6 +65,9 @@ export function AuthForm({
   const [error, setError] = useState<string | null>(null);
   const [forgotSent, setForgotSent] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
+  // 2FA (admin da plataforma): desafio + código do autenticador.
+  const [totpChallenge, setTotpChallenge] = useState<string | null>(null);
+  const [totpCode, setTotpCode] = useState("");
   const [busy, setBusy] = useState(false);
 
   async function handleSubmit(e: FormEvent) {
@@ -72,8 +75,14 @@ export function AuthForm({
     setError(null);
     setBusy(true);
     try {
-      if (mode === "login") {
-        await login(email.trim(), password);
+      if (mode === "login" && totpChallenge) {
+        await completeTotpLogin(totpChallenge, totpCode.trim());
+      } else if (mode === "login") {
+        const challenge = await login(email.trim(), password);
+        if (challenge) {
+          setTotpChallenge(challenge);
+          setPassword("");
+        }
       } else if (mode === "register") {
         await register({
           tenantName: tenantName.trim(),
@@ -98,6 +107,8 @@ export function AuthForm({
     setMode(next);
     setError(null);
     setForgotSent(false);
+    setTotpChallenge(null);
+    setTotpCode("");
   }
 
   if (mode === "forgot") {
@@ -231,6 +242,27 @@ export function AuthForm({
             </label>
           </>
         )}
+        {totpChallenge ? (
+          <>
+            <p className="muted">
+              Senha conferida. Informe o código de 6 dígitos do seu
+              app autenticador — ou um código de recuperação.
+            </p>
+            <label className="field">
+              <span>Código de verificação</span>
+              <input
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                placeholder="000000"
+                autoComplete="one-time-code"
+                inputMode="numeric"
+                autoFocus
+                required
+              />
+            </label>
+          </>
+        ) : (
+        <>
         <label className="field">
           <span>E-mail</span>
           <input
@@ -270,7 +302,9 @@ export function AuthForm({
               </span>
         </label>
 
-        {mode === "login" && (
+        </>
+        )}
+        {mode === "login" && !totpChallenge && (
           <p className="auth-forgot-row">
             <button
               type="button"
@@ -295,9 +329,11 @@ export function AuthForm({
         >
           {busy
             ? "Aguarde…"
-            : mode === "login"
-              ? "Entrar"
-              : "Criar conta e estabelecimento"}
+            : totpChallenge
+              ? "Confirmar código"
+              : mode === "login"
+                ? "Entrar"
+                : "Criar conta e estabelecimento"}
         </button>
 
         <p className="auth-switch">

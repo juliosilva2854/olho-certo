@@ -7,7 +7,8 @@ import {
   DUPLICATE_INGREDIENT_MSG, DUPLICATE_PLAN_MSG, DUPLICATE_TABLE_MSG,
   INGREDIENT_IN_USE_MSG, MAX_CENTS, MAX_STOCK_QUANTITY,
   OPEN_ORDER_ON_TABLE_MSG, ORDER_NOT_OPEN_MSG, SEED_PLANS,
-  TABLE_HAS_ORDERS_MSG, TRIAL_DAYS,
+  TABLE_HAS_ORDERS_MSG, TRIAL_DAYS, ANONYMIZED_CUSTOMER_NAME,
+  anonymizedPhone,
 } from "./store.js";
 import {
   isValidDeliveryTransition, newDeliveryCode, roundQty,
@@ -28,7 +29,7 @@ import type {
   FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
   IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberInvite,
   MemberView, Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
-  PasswordReset, PlatformRole,
+  PasswordReset, PlatformRole, RetentionPruneResult, UserTotp,
   OrderParticipant, OrderStatus, OrderType, OrderView, ParticipantMode,
   Payment, PaymentInput, TableSessionView,
   PaymentIntent, PaymentIntentInput, PaymentMethod, PrintJob,
@@ -75,6 +76,13 @@ const toMemberInvite = (r: Row): MemberInvite => ({
 const toPasswordReset = (r: Row): PasswordReset => ({
   id: r.id, userId: r.user_id, tokenHash: r.token_hash,
   expiresAt: r.expires_at, usedAt: r.used_at, createdAt: r.created_at,
+});
+const toUserTotp = (r: Row): UserTotp => ({
+  userId: r.user_id, secretEncrypted: r.secret_encrypted,
+  enabledAt: asDate(r.enabled_at),
+  lastUsedStep: r.last_used_step === null || r.last_used_step === undefined
+    ? null : Number(r.last_used_step),
+  createdAt: r.created_at, updatedAt: r.updated_at,
 });
 const toMembership = (r: Row): Membership => ({
   tenantId: r.tenant_id, userId: r.user_id, role: r.role,
@@ -768,12 +776,13 @@ export class PgStore implements Store {
   }
 
   async revokeRefreshToken(id: string, replacedById?: string) {
-    await this.pool.query(
+    const { rowCount } = await this.pool.query(
       `UPDATE refresh_tokens
        SET revoked_at = now(), replaced_by_id = $2
        WHERE id = $1 AND revoked_at IS NULL`,
       [id, replacedById ?? null],
     );
+    return (rowCount ?? 0) > 0;
   }
 
   async revokeAllRefreshTokens(userId: string) {
@@ -2694,6 +2703,133 @@ export class PgStore implements Store {
     });
   }
 
+  // ---- 2FA TOTP do admin da plataforma (0013) ----
+
+  async getUserTotp(userId: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM user_totp WHERE user_id = $1", [userId]);
+    return rows[0] ? toUserTotp(rows[0]) : null;
+  }
+
+  async savePendingTotp(userId: string, secretEncrypted: string) {
+    const { rows } = await this.pool.query(
+      `INSERT INTO user_totp (user_id, secret_encrypted)
+       VALUES ($1,$2)
+       ON CONFLICT (user_id) DO UPDATE SET
+         secret_encrypted = EXCLUDED.secret_encrypted,
+         enabled_at = NULL, last_used_step = NULL,
+         updated_at = now()
+       RETURNING *`, [userId, secretEncrypted]);
+    return toUserTotp(rows[0]);
+  }
+
+  async enableTotp(
+    userId: string, lastUsedStep: number, recoveryCodeHashes: string[],
+  ) {
+    return this.tx(async (c) => {
+      const { rows } = await c.query(
+        `UPDATE user_totp
+         SET enabled_at = now(), last_used_step = $2, updated_at = now()
+         WHERE user_id = $1 AND enabled_at IS NULL
+         RETURNING user_id`, [userId, lastUsedStep]);
+      if (!rows[0]) return false;
+      await c.query(
+        "DELETE FROM user_recovery_codes WHERE user_id = $1", [userId]);
+      for (const codeHash of recoveryCodeHashes) {
+        await c.query(
+          `INSERT INTO user_recovery_codes (user_id, code_hash)
+           VALUES ($1,$2)`, [userId, codeHash]);
+      }
+      return true;
+    });
+  }
+
+  async recordTotpUse(userId: string, step: number) {
+    // Anti-replay atômico: só avança p/ passo maior que o gravado.
+    const { rowCount } = await this.pool.query(
+      `UPDATE user_totp SET last_used_step = $2, updated_at = now()
+       WHERE user_id = $1 AND enabled_at IS NOT NULL
+         AND (last_used_step IS NULL OR last_used_step < $2)`,
+      [userId, step]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async consumeRecoveryCode(userId: string, codeHash: string) {
+    const { rowCount } = await this.pool.query(
+      `UPDATE user_recovery_codes SET used_at = now()
+       WHERE user_id = $1 AND code_hash = $2 AND used_at IS NULL`,
+      [userId, codeHash]);
+    return (rowCount ?? 0) > 0;
+  }
+
+  async countRecoveryCodes(userId: string) {
+    const { rows } = await this.pool.query(
+      `SELECT count(*)::int AS total FROM user_recovery_codes
+       WHERE user_id = $1 AND used_at IS NULL`, [userId]);
+    return rows[0]?.total ?? 0;
+  }
+
+  async replaceRecoveryCodes(
+    userId: string, recoveryCodeHashes: string[],
+  ) {
+    await this.tx(async (c) => {
+      await c.query(
+        "DELETE FROM user_recovery_codes WHERE user_id = $1", [userId]);
+      for (const codeHash of recoveryCodeHashes) {
+        await c.query(
+          `INSERT INTO user_recovery_codes (user_id, code_hash)
+           VALUES ($1,$2)`, [userId, codeHash]);
+      }
+    });
+  }
+
+  async deleteUserTotp(userId: string) {
+    return this.tx(async (c) => {
+      await c.query(
+        "DELETE FROM user_recovery_codes WHERE user_id = $1", [userId]);
+      const { rowCount } = await c.query(
+        "DELETE FROM user_totp WHERE user_id = $1", [userId]);
+      return (rowCount ?? 0) > 0;
+    });
+  }
+
+  async pruneRetention(input: {
+    occupancyBefore: Date; resolvedAlertsBefore: Date;
+    auditBefore: Date; now: Date;
+  }): Promise<RetentionPruneResult> {
+    const del = async (sql: string, params: unknown[]) => {
+      const { rowCount } = await this.pool.query(sql, params);
+      return rowCount ?? 0;
+    };
+    return {
+      occupancyEvents: await del(
+        "DELETE FROM occupancy_events WHERE created_at < $1",
+        [input.occupancyBefore]),
+      resolvedAlerts: await del(
+        `DELETE FROM alerts
+         WHERE status = 'resolved' AND resolved_at < $1`,
+        [input.resolvedAlertsBefore]),
+      auditLog: await del(
+        "DELETE FROM audit_log WHERE created_at < $1",
+        [input.auditBefore]),
+      platformAuditLog: await del(
+        "DELETE FROM platform_audit_log WHERE created_at < $1",
+        [input.auditBefore]),
+      // Refresh expirado não serve mais (revogado ou não); o
+      // registro de reuso só importa enquanto o token valeria.
+      expiredRefreshTokens: await del(
+        "DELETE FROM refresh_tokens WHERE expires_at <= $1",
+        [input.now]),
+      expiredPasswordResets: await del(
+        `DELETE FROM password_resets
+         WHERE used_at IS NOT NULL OR expires_at <= $1`, [input.now]),
+      expiredInvites: await del(
+        `DELETE FROM member_invites
+         WHERE used_at IS NOT NULL OR revoked_at IS NOT NULL
+           OR expires_at <= $1`, [input.now]),
+    };
+  }
+
   // ---- Customização do tenant / preferências do usuário (0007) ----
   // Upsert parcial atômico: cada campo vai com uma flag "veio no
   // patch" p/ distinguir ausente (não mexe) de null (limpa). Sem
@@ -3185,8 +3321,9 @@ export class PgStore implements Store {
     const { rows } = await this.pool.query(
       `SELECT * FROM delivery_channels
        WHERE type = $1 AND enabled AND config->>'merchantId' = $2
-       ORDER BY created_at LIMIT 1`, [type, merchantId]);
-    return rows[0] ? toDeliveryChannel(rows[0]) : null;
+       ORDER BY created_at LIMIT 2`, [type, merchantId]);
+    // Ambíguo (2+ tenants, mesmo merchantId) = null: ver MemoryStore.
+    return rows.length === 1 ? toDeliveryChannel(rows[0]) : null;
   }
   async findProprioChannelByPublicTokenHash(hash: string) {
     const { rows } = await this.pool.query(
@@ -3257,6 +3394,41 @@ export class PgStore implements Store {
        WHERE c.tenant_id = $1 AND c.id = $2 GROUP BY c.id`,
       [tenantId, id]);
     return rows[0] ? toCustomer(rows[0]) : null;
+  }
+  async anonymizeCustomer(tenantId: string, id: string) {
+    const done = await this.tx(async (c) => {
+      const { rows } = await c.query(
+        `UPDATE customers
+         SET name = $3, phone = $4, address = '{}'::jsonb,
+             updated_at = now()
+         WHERE tenant_id = $1 AND id = $2 RETURNING id`,
+        [tenantId, id, ANONYMIZED_CUSTOMER_NAME, anonymizedPhone(id)]);
+      if (!rows[0]) return false;
+      // Snapshots dos pedidos + nome na comanda: limpa o que
+      // identifica; valores/status ficam (fiscal).
+      await c.query(
+        `UPDATE delivery_orders
+         SET address = '{}'::jsonb, neighborhood = NULL, note = '',
+             updated_at = now()
+         WHERE tenant_id = $1 AND customer_id = $2`, [tenantId, id]);
+      await c.query(
+        `UPDATE orders o SET customer_name = $3
+         FROM delivery_orders d
+         WHERE d.tenant_id = o.tenant_id AND d.order_id = o.id
+           AND d.tenant_id = $1 AND d.customer_id = $2`,
+        [tenantId, id, ANONYMIZED_CUSTOMER_NAME]);
+      return true;
+    });
+    return done ? this.getCustomer(tenantId, id) : null;
+  }
+  async listDeliveryOrdersByCustomer(
+    tenantId: string, customerId: string,
+  ) {
+    const { rows } = await this.pool.query(
+      `SELECT * FROM delivery_orders
+       WHERE tenant_id = $1 AND customer_id = $2
+       ORDER BY received_at DESC`, [tenantId, customerId]);
+    return rows.map(toDeliveryOrder);
   }
 
   async listCouriers(tenantId: string) {

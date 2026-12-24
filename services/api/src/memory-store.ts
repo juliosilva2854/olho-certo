@@ -7,7 +7,8 @@ import {
   DUPLICATE_INGREDIENT_MSG, DUPLICATE_TABLE_MSG, INGREDIENT_IN_USE_MSG,
   MAX_CENTS, MAX_STOCK_QUANTITY, OPEN_ORDER_ON_TABLE_MSG,
   ORDER_NOT_OPEN_MSG, SEED_PLANS,
-  TABLE_HAS_ORDERS_MSG, TRIAL_DAYS,
+  TABLE_HAS_ORDERS_MSG, TRIAL_DAYS, ANONYMIZED_CUSTOMER_NAME,
+  anonymizedPhone,
 } from "./store.js";
 import {
   isValidDeliveryTransition, newDeliveryCode, roundQty,
@@ -27,7 +28,8 @@ import type {
   FiscalDocument, FiscalDocumentInput, FiscalDocumentPatch,
   IntegrationInput, IntegrationType, ItemStatus, KdsItemView, MemberInvite,
   MemberView, Membership, Order, OrderDetailView, OrderItem, OrderItemInput,
-  PasswordReset, PlatformRole,
+  PasswordReset, PlatformRole, RecoveryCode, RetentionPruneResult,
+  UserTotp,
   OrderParticipant, OrderStatus, OrderType, OrderView, ParticipantMode,
   Payment, PaymentInput, TableSessionView,
   PaymentIntent, PaymentIntentInput, PaymentMethod, PrintJob,
@@ -82,6 +84,8 @@ export class MemoryStore implements Store {
   printJobs: PrintJob[] = [];
   memberInvites: MemberInvite[] = [];
   passwordResets: PasswordReset[] = [];
+  userTotps = new Map<string, UserTotp>();
+  recoveryCodes: RecoveryCode[] = [];
   tenantSettings = new Map<string, TenantSettings>();
   userPreferences = new Map<string, UserPreferences>();
   cameras: Camera[] = [];
@@ -322,10 +326,10 @@ export class MemoryStore implements Store {
 
   async revokeRefreshToken(id: string, replacedById?: string) {
     const record = this.refreshTokens.get(id);
-    if (record && !record.revokedAt) {
-      record.revokedAt = new Date();
-      record.replacedById = replacedById ?? null;
-    }
+    if (!record || record.revokedAt) return false;
+    record.revokedAt = new Date();
+    record.replacedById = replacedById ?? null;
+    return true;
   }
 
   async revokeAllRefreshTokens(userId: string) {
@@ -1786,6 +1790,125 @@ export class MemoryStore implements Store {
     return true;
   }
 
+  // ---- 2FA TOTP do admin da plataforma (0013) ----
+
+  async getUserTotp(userId: string) {
+    const found = this.userTotps.get(userId);
+    return found ? { ...found } : null;
+  }
+
+  async savePendingTotp(userId: string, secretEncrypted: string) {
+    const now = new Date();
+    const existing = this.userTotps.get(userId);
+    const totp: UserTotp = {
+      userId, secretEncrypted, enabledAt: null, lastUsedStep: null,
+      createdAt: existing?.createdAt ?? now, updatedAt: now,
+    };
+    this.userTotps.set(userId, totp);
+    return { ...totp };
+  }
+
+  async enableTotp(
+    userId: string, lastUsedStep: number, recoveryCodeHashes: string[],
+  ) {
+    const totp = this.userTotps.get(userId);
+    if (!totp || totp.enabledAt) return false;
+    totp.enabledAt = new Date();
+    totp.lastUsedStep = lastUsedStep;
+    totp.updatedAt = new Date();
+    await this.replaceRecoveryCodes(userId, recoveryCodeHashes);
+    return true;
+  }
+
+  async recordTotpUse(userId: string, step: number) {
+    const totp = this.userTotps.get(userId);
+    if (!totp || !totp.enabledAt) return false;
+    if (totp.lastUsedStep !== null && step <= totp.lastUsedStep)
+      return false;
+    totp.lastUsedStep = step;
+    totp.updatedAt = new Date();
+    return true;
+  }
+
+  async consumeRecoveryCode(userId: string, codeHash: string) {
+    const code = this.recoveryCodes.find(
+      (c) => c.userId === userId && c.codeHash === codeHash && !c.usedAt);
+    if (!code) return false;
+    code.usedAt = new Date();
+    return true;
+  }
+
+  async countRecoveryCodes(userId: string) {
+    return this.recoveryCodes.filter(
+      (c) => c.userId === userId && !c.usedAt).length;
+  }
+
+  async replaceRecoveryCodes(
+    userId: string, recoveryCodeHashes: string[],
+  ) {
+    this.recoveryCodes = this.recoveryCodes.filter(
+      (c) => c.userId !== userId);
+    const now = new Date();
+    for (const codeHash of recoveryCodeHashes) {
+      this.recoveryCodes.push({
+        id: randomUUID(), userId, codeHash, usedAt: null,
+        createdAt: now,
+      });
+    }
+  }
+
+  async deleteUserTotp(userId: string) {
+    const existed = this.userTotps.delete(userId);
+    this.recoveryCodes = this.recoveryCodes.filter(
+      (c) => c.userId !== userId);
+    return existed;
+  }
+
+  async pruneRetention(input: {
+    occupancyBefore: Date; resolvedAlertsBefore: Date;
+    auditBefore: Date; now: Date;
+  }): Promise<RetentionPruneResult> {
+    const prune = <T,>(rows: T[], keep: (row: T) => boolean) => {
+      const kept = rows.filter(keep);
+      return { kept, removed: rows.length - kept.length };
+    };
+    const occupancy = prune(this.occupancyEvents,
+      (e) => e.createdAt >= input.occupancyBefore);
+    this.occupancyEvents = occupancy.kept;
+    const alerts = prune(this.alerts, (a) =>
+      !(a.status === "resolved" && a.resolvedAt !== null &&
+        a.resolvedAt < input.resolvedAlertsBefore));
+    this.alerts = alerts.kept;
+    const audit = prune(this.auditLog, (e) =>
+      !(e.at instanceof Date && e.at < input.auditBefore));
+    this.auditLog = audit.kept;
+    const platformAudit = prune(this.platformAuditLog,
+      (e) => e.createdAt >= input.auditBefore);
+    this.platformAuditLog = platformAudit.kept;
+    let expiredRefreshTokens = 0;
+    for (const [id, record] of this.refreshTokens) {
+      if (record.expiresAt <= input.now) {
+        this.refreshTokens.delete(id);
+        expiredRefreshTokens += 1;
+      }
+    }
+    const resets = prune(this.passwordResets,
+      (r) => !r.usedAt && r.expiresAt > input.now);
+    this.passwordResets = resets.kept;
+    const invites = prune(this.memberInvites,
+      (i) => !i.usedAt && !i.revokedAt && i.expiresAt > input.now);
+    this.memberInvites = invites.kept;
+    return {
+      occupancyEvents: occupancy.removed,
+      resolvedAlerts: alerts.removed,
+      auditLog: audit.removed,
+      platformAuditLog: platformAudit.removed,
+      expiredRefreshTokens,
+      expiredPasswordResets: resets.removed,
+      expiredInvites: invites.removed,
+    };
+  }
+
   // ---- Customização do tenant / preferências do usuário (0007) ----
 
   async getTenantSettings(tenantId: string) {
@@ -2157,10 +2280,12 @@ export class MemoryStore implements Store {
   async findDeliveryChannelByMerchant(
     type: DeliveryChannelType, merchantId: string,
   ) {
-    const c = this.deliveryChannels.find((x) =>
+    const matches = this.deliveryChannels.filter((x) =>
       x.type === type && x.enabled &&
       x.config.merchantId === merchantId);
-    return c ? this.cloneChannel(c) : null;
+    // merchantId não é único entre tenants: ambíguo = null, p/ o
+    // pedido não cair na loja errada (webhook pode mandar tenantId).
+    return matches.length === 1 ? this.cloneChannel(matches[0]!) : null;
   }
   async findProprioChannelByPublicTokenHash(hash: string) {
     const channel = this.deliveryChannels.find(
@@ -2217,6 +2342,38 @@ export class MemoryStore implements Store {
     const c = this.customers.find(
       (x) => x.tenantId === tenantId && x.id === id);
     return c ? this.customerView(c) : null;
+  }
+  async anonymizeCustomer(tenantId: string, id: string) {
+    const c = this.customers.find(
+      (x) => x.tenantId === tenantId && x.id === id);
+    if (!c) return null;
+    c.name = ANONYMIZED_CUSTOMER_NAME;
+    c.phone = anonymizedPhone(c.id);
+    c.address = {};
+    c.updatedAt = touch(c.updatedAt);
+    // Snapshots dos pedidos: endereço/bairro/observação podem
+    // identificar a pessoa; valores e status ficam (fiscal).
+    for (const d of this.deliveryOrders) {
+      if (d.tenantId === tenantId && d.customerId === id) {
+        d.address = {};
+        d.neighborhood = null;
+        d.note = "";
+        d.updatedAt = touch(d.updatedAt);
+        const order = this.orders.find(
+          (o) => o.tenantId === tenantId && o.id === d.orderId);
+        if (order) order.customerName = ANONYMIZED_CUSTOMER_NAME;
+      }
+    }
+    return this.customerView(c);
+  }
+  async listDeliveryOrdersByCustomer(
+    tenantId: string, customerId: string,
+  ) {
+    return this.deliveryOrders
+      .filter((d) => d.tenantId === tenantId &&
+        d.customerId === customerId)
+      .sort((a, b) => b.receivedAt.getTime() - a.receivedAt.getTime())
+      .map((d) => ({ ...d, address: { ...d.address } }));
   }
   private upsertCustomerSync(
     tenantId: string,

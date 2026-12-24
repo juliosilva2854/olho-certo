@@ -315,8 +315,12 @@ export function computeAccounts(
 }
 
 const csvField = (value: string | number): string => {
-  const text = String(value);
-  return /[";\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+  let text = String(value);
+  // Injeção de fórmula (CSV injection): nome de cliente/categoria
+  // começando com = + - @ (ou tab/CR antes) viraria fórmula ao abrir
+  // no Excel/Sheets. Prefixo "'" neutraliza sem mudar o texto visível.
+  if (/^[\t\r ]*[=+\-@]/.test(text)) text = `'${text}`;
+  return /[";\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 };
 const reais = (cents: number) =>
   (cents / 100).toFixed(2).replace(".", ",");

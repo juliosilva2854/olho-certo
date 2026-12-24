@@ -181,3 +181,27 @@ export async function copyText(text: string): Promise<boolean> {
     }
   }
 }
+
+/**
+ * URL de imagem vinda de cadastro (logo/foto/snapshot): só http(s)
+ * ou caminho relativo da própria origem. Barra javascript:, data:
+ * (SVG com script), blob: de terceiros e protocol-relative (//host)
+ * mesmo se um registro antigo/importado escapar da validação da API
+ * — defesa em profundidade contra XSS armazenado via image_url.
+ * Retorna null p/ o componente cair no placeholder/iniciais.
+ */
+export function safeImageUrl(
+  value: string | null | undefined,
+): string | null {
+  const trimmed = value?.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//"))
+    return trimmed;
+  try {
+    const url = new URL(trimmed);
+    return url.protocol === "http:" || url.protocol === "https:"
+      ? trimmed : null;
+  } catch {
+    return null;
+  }
+}

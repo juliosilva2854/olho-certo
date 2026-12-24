@@ -27,8 +27,12 @@ Exemplo de arquivo (ver config.example.json):
 """
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
+import stat
+import sys
+import urllib.parse
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -65,6 +69,7 @@ class EdgeConfig:
     def validate(self, *, require_token: bool = True) -> "EdgeConfig":
         if not self.api_url:
             raise ValueError("api_url vazia (OLHO_CERTO_API_URL)")
+        _validar_api_url(self.api_url)
         if require_token and not self.edge_token:
             raise ValueError(
                 "token do edge ausente: defina OLHO_CERTO_EDGE_TOKEN "
@@ -85,6 +90,36 @@ class EdgeConfig:
             if not camera.camera_id:
                 raise ValueError("câmera sem camera_id na config")
         return self
+
+
+def _validar_api_url(api_url: str) -> None:
+    """O token do edge vai no header: HTTPS fora da rede local.
+
+    HTTP puro só para loopback/rede privada/.local (o cenário do
+    iniciador na loja); host público por HTTP exporia o token e os
+    eventos a qualquer MITM no caminho.
+    """
+    partes = urllib.parse.urlsplit(api_url)
+    if partes.scheme.lower() not in ("http", "https") or not partes.hostname:
+        raise ValueError(
+            "api_url inválida: use https://seu-dominio (ou "
+            "http://localhost:3333 / IP da rede local em desenvolvimento)")
+    if partes.scheme.lower() == "https":
+        return
+    host = partes.hostname.lower()
+    if host in ("localhost",) or host.endswith(".local"):
+        return
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and (ip.is_loopback or ip.is_private
+                           or ip.is_link_local):
+        return
+    raise ValueError(
+        "api_url http:// para host público não é aceita (o token do "
+        "edge iria em texto puro): use https:// ou um endereço da "
+        "rede local")
 
 
 def _camera_from_dict(raw: dict[str, Any]) -> CameraConfig:
@@ -126,6 +161,20 @@ def config_from_dict(raw: dict[str, Any]) -> EdgeConfig:
     )
 
 
+def _avisar_se_config_aberta(caminho: Path) -> None:
+    """A config guarda token do edge e senha de câmera (RTSP): se o
+    arquivo estiver legível por outros usuários (POSIX), avisa."""
+    try:
+        modo = caminho.stat().st_mode
+    except OSError:
+        return
+    if os.name == "posix" and (modo & (stat.S_IRWXG | stat.S_IRWXO)):
+        print(
+            f"aviso: {caminho} está acessível a outros usuários e "
+            "contém token/senha de câmera; rode: "
+            f"chmod 600 {caminho}", file=sys.stderr)
+
+
 def load_config(
     path: str | Path | None = None,
     env: Mapping[str, str] | None = None,
@@ -140,6 +189,7 @@ def load_config(
     env = os.environ if env is None else env
     config_path = path or env.get("OLHO_CERTO_EDGE_CONFIG")
     if config_path:
+        _avisar_se_config_aberta(Path(config_path))
         raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
         config = config_from_dict(raw)
     else:

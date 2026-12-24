@@ -10,10 +10,15 @@ import {
 import {
   hashOpaqueToken, hashPassword, hashRefreshToken, newOpaqueToken,
   newRefreshToken, signAccessToken, signEventTicket,
-  pinLookup, signImpersonationToken, verifyAccessToken,
-  verifyEventTicket,
-  verifyImpersonationToken, verifyPassword,
+  pinLookup, signImpersonationToken, signTotpChallenge,
+  verifyAccessToken, verifyEventTicket, verifyImpersonationToken,
+  verifyPassword, verifyTotpChallenge,
 } from "./security.js";
+import {
+  decryptTotpSecret, encryptTotpSecret, hashRecoveryCode,
+  looksLikeRecoveryCode, newRecoveryCode, newTotpSecret, totpUri,
+  verifyTotpCode,
+} from "./totp.js";
 import {
   SANDBOX_BILLING_WEBHOOK_SECRET, SimulatedBillingProvider,
   addDays, assertPlanFeature, assertPlanLimit, assignPlan,
@@ -32,7 +37,9 @@ import {
   type FinancePeriod,
 } from "./finance.js";
 import { LogEmailAdapter, type EmailAdapter } from "./email.js";
-import { isPrivateLanOrigin, primaryLanIp } from "./network.js";
+import {
+  isNonPublicHost, isPrivateLanOrigin, primaryLanIp,
+} from "./network.js";
 import {
   SANDBOX_DELIVERY_WEBHOOK_SECRET, SANDBOX_WEBHOOK_SECRET,
   SimulatedFiscalProvider, SimulatedPixProvider,
@@ -140,10 +147,39 @@ export interface AppConfig {
   now?: () => Date;
   /** Log estruturado do Fastify (server liga; testes desligam). */
   logger?: boolean;
+  /**
+   * Material da chave que cifra o segredo TOTP do admin em repouso
+   * (env TOTP_ENCRYPTION_KEY). Ausente = deriva do jwtSecret.
+   */
+  totpEncryptionKey?: string;
+  /** Poda de retenção LGPD: varredura em segundos; 0/ausente desliga. */
+  retentionScanSeconds?: number;
+  /** Retenção (dias) de occupancy_events; padrão 90. */
+  occupancyRetentionDays?: number;
+  /** Retenção (dias) de alertas resolvidos; padrão 180. */
+  resolvedAlertRetentionDays?: number;
+  /** Retenção (dias) da auditoria; padrão 365. */
+  auditRetentionDays?: number;
+  /**
+   * X-Forwarded-For confiável (env TRUST_PROXY no server). Ausente =
+   * não confiar (req.ip = IP da conexão). Só ligar atrás de proxy
+   * reverso próprio; senão o cliente forja o IP do rate-limit.
+   */
+  trustProxy?: boolean | number | string;
 }
 
 const emailSchema = z.string().trim().toLowerCase().email().max(254);
-const passwordSchema = z.string().min(8).max(200);
+// Senhas óbvias recusadas mesmo com 8+ caracteres (credential
+// stuffing usa exatamente estas). Lista curta de propósito.
+const COMMON_PASSWORDS = new Set([
+  "12345678", "123456789", "1234567890", "87654321", "11111111",
+  "00000000", "password", "password1", "senha123", "senha1234",
+  "qwerty123", "abc12345", "admin123", "letmein1", "iloveyou",
+  "futebol1", "brasil123", "mudar123", "trocar123",
+]);
+const passwordSchema = z.string().min(8).max(200).refine(
+  (v) => !COMMON_PASSWORDS.has(v.toLowerCase()),
+  "Senha muito comum; escolha uma senha menos óbvia");
 const nameSchema = z.string().trim().min(1).max(120);
 const slugSchema = z.string().regex(/^[a-z0-9][a-z0-9-]{1,62}$/);
 const roleSchema = z.enum(ROLES as [Role, ...Role[]]);
@@ -206,14 +242,24 @@ const patchCategorySchema = nonEmptyPatch({
   ncm: ncmSchema, cfop: cfopSchema, csosn: csosnSchema,
 });
 
-const imageUrlSchema = z.string().trim().max(500)
-  .refine((v) => {
-    try {
-      const url = new URL(v);
-      return url.protocol === "http:" || url.protocol === "https:";
-    } catch { return false; }
-  }, "imageUrl deve ser uma URL http(s) válida")
-  .nullable().optional();
+/**
+ * URL de imagem exibida p/ cliente/equipe (logo, foto do produto):
+ * só http(s), sem credencial embutida (user:pass@) e sem host
+ * não-público — senão o navegador de quem abre o cardápio busca
+ * endereço da rede interna (SSRF via <img>/tracking).
+ */
+const publicImageUrlSchema = (field: string) =>
+  z.string().trim().max(500)
+    .refine((v) => {
+      try {
+        const url = new URL(v);
+        return (url.protocol === "http:" || url.protocol === "https:") &&
+          !url.username && !url.password &&
+          !isNonPublicHost(url.hostname);
+      } catch { return false; }
+    }, `${field} deve ser uma URL http(s) pública, sem credencial`)
+    .nullable().optional();
+const imageUrlSchema = publicImageUrlSchema("imageUrl");
 const menuModeSchema = z.enum(MENU_MODES as [MenuMode, ...MenuMode[]]);
 const createProductSchema = z.object({
   name: productNameSchema,
@@ -572,14 +618,7 @@ const accentColorSchema = z.enum(
 const themeSchema = z.enum(
   THEME_PREFERENCES as [ThemePreference, ...ThemePreference[]]);
 const densitySchema = z.enum(DENSITIES as [Density, ...Density[]]);
-const logoUrlSchema = z.string().trim().max(500)
-  .refine((v) => {
-    try {
-      const url = new URL(v);
-      return url.protocol === "http:" || url.protocol === "https:";
-    } catch { return false; }
-  }, "logoUrl deve ser uma URL http(s) válida")
-  .nullable().optional();
+const logoUrlSchema = publicImageUrlSchema("logoUrl");
 const putTenantSettingsSchema = z.object({
   displayName: z.string().trim().min(1).max(80).nullable().optional(),
   logoUrl: logoUrlSchema,
@@ -1259,6 +1298,15 @@ const publicPlatformAudit = (entry: PlatformAuditEntry) => ({
   details: entry.details, createdAt: entry.createdAt.toISOString(),
 });
 
+/** URL sem token p/ log: rotas públicas carregam segredo no caminho. */
+function maskUrlForLog(url: string): string {
+  return url.split("?")[0]!
+    .replace(
+      /\/(public\/(?:menu|delivery|invites))\/[^/]+/g, "/$1/[token]")
+    .replace(/(\/orders)\/[^/]+$/, "$1/[token]")
+    .replace(/\/redefinir-senha\/[^/]+/g, "/redefinir-senha/[token]");
+}
+
 export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   const platformAdminEmails = new Set(
     (config.platformAdminEmails ?? [])
@@ -1270,14 +1318,31 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   const accessTtl = config.accessTokenTtlSeconds ?? 15 * 60;
   const refreshTtlMs = (config.refreshTokenTtlDays ?? 30) * 24 * 3600 * 1000;
   const app = Fastify({
+    // Sem TRUST_PROXY, X-Forwarded-For é ignorado (req.ip real).
+    // Cast: a união boolean|number|string alarga os generics do
+    // Fastify; em runtime o valor passa como veio da config.
+    trustProxy: (config.trustProxy ?? false) as boolean,
     logger: config.logger
       ? {
           level: process.env.LOG_LEVEL ?? "info",
-          // Nunca logar credencial/token, mesmo em erro.
+          // Nunca logar credencial/token, mesmo em erro. A URL vai
+          // mascarada: token público mora no caminho/query.
           redact: [
             "req.headers.authorization", "req.headers['x-edge-token']",
             "req.headers['x-signature']", "req.headers.cookie",
+            "req.headers['x-participant-token']",
           ],
+          serializers: {
+            req: (req: {
+              method: string; url: string; ip?: string;
+              headers: Record<string, unknown>;
+            }) => ({
+              method: req.method,
+              url: maskUrlForLog(req.url ?? ""),
+              remoteAddress: req.ip,
+              headers: req.headers,
+            }),
+          },
         }
       : false,
     // Corpo acima de 1 MiB vira 413 tratado (ver setErrorHandler).
@@ -1343,6 +1408,32 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     app.addHook("onClose", async () => clearInterval(scan));
   }
 
+  // Poda de retenção (LGPD): apaga ocupação/alertas resolvidos/
+  // auditoria além do prazo e tokens/convites expirados. Nunca
+  // toca dado operacional/financeiro. Varredura diária no server
+  // (RETENTION_SCAN_SECONDS); o admin pode rodar na mão em
+  // POST /admin/retention/run. Falha da poda nunca derruba a API.
+  async function runRetentionPrune(at = nowFn()) {
+    const dayMs = 24 * 3600 * 1000;
+    const before = (days: number) =>
+      new Date(at.getTime() - days * dayMs);
+    return store.pruneRetention({
+      occupancyBefore: before(config.occupancyRetentionDays ?? 90),
+      resolvedAlertsBefore: before(
+        config.resolvedAlertRetentionDays ?? 180),
+      auditBefore: before(config.auditRetentionDays ?? 365),
+      now: at,
+    });
+  }
+  const retentionScanSeconds = config.retentionScanSeconds ?? 0;
+  if (retentionScanSeconds > 0) {
+    const scan = setInterval(() => {
+      runRetentionPrune().catch((err) => app.log.error(err));
+    }, retentionScanSeconds * 1000);
+    scan.unref?.();
+    app.addHook("onClose", async () => clearInterval(scan));
+  }
+
   // Corpo cru guardado p/ conferir a assinatura HMAC do webhook Pix
   // (a assinatura é sobre os bytes recebidos, não do JSON reserializado).
   app.addContentTypeParser(
@@ -1369,6 +1460,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // Em produção, confirmação simulada de pagamento NÃO existe: sem
   // provedor real, ninguém fecha conta "como se tivesse pago" e os
   // segredos sandbox conhecidos não assinam webhook nenhum.
+  function webhookSecret(
+    configured: string | undefined, sandboxSecret: string,
+    sandboxAllowed: boolean,
+  ): string | null {
+    if (configured)
+      return isProduction && configured === sandboxSecret
+        ? null : configured;
+    return sandboxAllowed && !isProduction ? sandboxSecret : null;
+  }
   function forbidSimulatedPaymentConfirmation() {
     if (isProduction)
       throw new ApiError(403, "simulated_disabled",
@@ -1384,6 +1484,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     reply.header("X-Frame-Options", "DENY");
     reply.header("Referrer-Policy", "no-referrer");
     reply.header("Cache-Control", "no-store");
+    // API só devolve JSON/CSV/texto: nada aqui deve executar como
+    // página nem ser embutido (DANFE HTML vai dentro do JSON).
+    reply.header(
+      "Content-Security-Policy",
+      "default-src 'none'; frame-ancestors 'none'; base-uri 'none'");
+    if (isProduction)
+      reply.header(
+        "Strict-Transport-Security",
+        "max-age=31536000; includeSubDomains");
     const origin = req.headers.origin;
     // Fora de produção, qualquer origem da rede local é liberada: o
     // web aberto pelo IP (celular/outro PC) tem origem
@@ -1393,9 +1502,9 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     const originAllowed = origin !== undefined &&
       (corsOrigins.includes(origin) ||
         (!isProduction && isPrivateLanOrigin(origin)));
+    if (origin) reply.header("Vary", "Origin");
     if (origin && originAllowed) {
       reply.header("Access-Control-Allow-Origin", origin);
-      reply.header("Vary", "Origin");
       reply.header(
         "Access-Control-Allow-Methods",
         "GET, POST, PUT, PATCH, DELETE, OPTIONS",
@@ -1475,7 +1584,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       const [status, message] = pgMessages[pgCode];
       console.error(JSON.stringify({
         level: "warn", msg: "erro de banco tratado", pgCode,
-        method: req.method, url: req.url.split("?")[0],
+        method: req.method, url: maskUrlForLog(req.url),
         constraint: (err as { constraint?: string }).constraint,
       }));
       return reply.status(status).send({
@@ -1486,7 +1595,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     // headers, sem segredo) e mensagem genérica p/ o cliente.
     console.error(JSON.stringify({
       level: "error", msg: "erro interno",
-      method: req.method, url: req.url.split("?")[0],
+      method: req.method, url: maskUrlForLog(req.url),
       error: err instanceof Error ? err.message : String(err),
       stack: err instanceof Error ? err.stack : undefined,
     }));
@@ -1524,12 +1633,21 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
    */
   function pinBlockedPath(method: string, path: string): boolean {
     if (path.startsWith("/admin/") || path === "/admin") return true;
+    // Ações de conta (não do terminal): criar estabelecimento e
+    // aceitar convite pedem senha completa — PIN é sessão presa a
+    // UM tenant e não pode ganhar acesso a outro.
+    if (path === "/tenants" && method !== "GET") return true;
+    if (path.startsWith("/public/invites/")) return true;
     const seg = path.split("/").filter(Boolean);
     if (seg[0] !== "tenants" || !seg[2]) return false;
     const resource = seg[2];
     if (["finance", "members", "invites", "integrations"].includes(resource))
       return true;
     if (resource === "settings" && method !== "GET") return true;
+    // LGPD: exportar/anonimizar cliente de delivery pede senha
+    // completa (PIN de terminal não abre).
+    if (resource === "customers" &&
+        (method !== "GET" || seg[4] === "export")) return true;
     return false;
   }
 
@@ -1561,6 +1679,10 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         throw new ApiError(403, "IMPERSONATION_READ_ONLY",
           "Visão somente leitura da plataforma: nenhuma alteração " +
           "pode ser feita como o cliente");
+      // Preso às rotas do tenant: /me, /tenants e /admin não abrem
+      // com o token "ver como" (nem a identidade do admin vaza).
+      const path = req.url.split("?")[0] ?? "";
+      if (!/^\/tenants\/[^/]+\//.test(path)) throw notFound();
       const admin = await store.findUserById(impersonation.adminId);
       if (!admin || admin.platformRole !== "admin")
         throw unauthorized("Token inválido ou expirado");
@@ -1675,6 +1797,40 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     return user;
   }
 
+  // ---- 2FA TOTP do admin da plataforma (0013) ----
+  const totpKeyMaterial = config.totpEncryptionKey ?? config.jwtSecret;
+
+  /**
+   * Confere código TOTP ou de recuperação de um usuário com 2FA
+   * ativo, com anti-replay/uso único no store. Retorna como entrou
+   * ("totp" | "recovery") ou null. Segredo ilegível (chave trocada)
+   * só aceita código de recuperação — caminho p/ reconfigurar.
+   */
+  async function verifySecondFactor(
+    userId: string, code: string,
+  ): Promise<"totp" | "recovery" | null> {
+    const totp = await store.getUserTotp(userId);
+    if (!totp?.enabledAt) return null;
+    if (looksLikeRecoveryCode(code)) {
+      return await store.consumeRecoveryCode(
+        userId, hashRecoveryCode(code)) ? "recovery" : null;
+    }
+    const secret = decryptTotpSecret(
+      totp.secretEncrypted, totpKeyMaterial);
+    if (!secret) return null;
+    const step = verifyTotpCode(secret, code, nowFn().getTime());
+    if (step === null) return null;
+    // Anti-replay atômico: mesmo código duas vezes = segunda falha.
+    return await store.recordTotpUse(userId, step) ? "totp" : null;
+  }
+
+  /** Senha atual confere? (reautenticação p/ mexer no 2FA). */
+  async function passwordMatches(userId: string, password: string) {
+    const user = await store.findUserById(userId);
+    return user !== null &&
+      await verifyPassword(password, user.passwordHash);
+  }
+
   /**
    * Bootstrap PLATFORM_ADMIN_EMAILS: promove no cadastro e no login.
    * Só promove (tirar da lista não rebaixa); nenhum endpoint público.
@@ -1697,26 +1853,22 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     return { user, membership };
   }
 
-  // Rate-limit simples de login (por processo; Redis quando escalar).
-  const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-  function checkLoginRate(key: string) {
-    const now = Date.now();
-    const entry = loginAttempts.get(key);
-    if (!entry || entry.resetAt <= now) {
-      loginAttempts.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
-      return;
-    }
-    entry.count += 1;
-    if (entry.count > 10)
-      throw new ApiError(429, "rate_limited",
-        "Muitas tentativas de login; tente novamente em alguns minutos");
-  }
-
-  // Rate-limit genérico em memória (forgot/reset; mesmo espírito do
-  // login e dos endpoints públicos do QR).
+  // Rate-limit em memória (por processo; Redis quando escalar).
+  // Dois usos: checkRate conta toda tentativa (endpoint público);
+  // peek/record conta só FALHA (login/PIN/TOTP), p/ sucesso legítimo
+  // não consumir a cota e o bloqueio valer mesmo p/ a credencial
+  // certa depois de força bruta.
   const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+  function pruneRateBuckets(now: number) {
+    // Sem poda, chave nova por IP/e-mail/token = crescimento sem
+    // limite (DoS de memória). Varre expirados quando fica grande.
+    if (rateBuckets.size < 10_000) return;
+    for (const [key, entry] of rateBuckets)
+      if (entry.resetAt <= now) rateBuckets.delete(key);
+  }
   function checkRate(key: string, limit: number, windowMs: number) {
     const now = Date.now();
+    pruneRateBuckets(now);
     const entry = rateBuckets.get(key);
     if (!entry || entry.resetAt <= now) {
       rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
@@ -1727,6 +1879,21 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       throw new ApiError(429, "rate_limited",
         "Muitas requisições; tente novamente em alguns instantes");
   }
+  function rateExceeded(key: string, limit: number): boolean {
+    const entry = rateBuckets.get(key);
+    return Boolean(entry && entry.resetAt > Date.now() &&
+      entry.count >= limit);
+  }
+  function recordRate(key: string, windowMs: number) {
+    const now = Date.now();
+    pruneRateBuckets(now);
+    const entry = rateBuckets.get(key);
+    if (!entry || entry.resetAt <= now)
+      rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    else entry.count += 1;
+  }
+  const rateLimited = (msg: string) =>
+    new ApiError(429, "rate_limited", msg);
 
   app.get("/health", async (_req, reply) => {
     const db = await store.ping();
@@ -1746,6 +1913,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
 
   app.post("/auth/register", async (req, reply) => {
     const body = registerSchema.parse(req.body);
+    checkRate(`register:${req.ip}`, 30, 15 * 60 * 1000);
+    checkRate(`register-email:${body.email}`, 5, 15 * 60 * 1000);
     const created = await store.createAccount({
       tenantName: body.tenantName,
       tenantSlug: body.tenantSlug ?? slugify(body.tenantName),
@@ -1764,17 +1933,45 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     });
   });
 
+  // Hash descartável p/ gastar o mesmo scrypt quando o e-mail não
+  // existe (sem ele, o tempo de resposta revela conta cadastrada).
+  const DUMMY_PASSWORD_HASH =
+    "scrypt$16384$8$1$" + "A".repeat(22) + "$" + "A".repeat(86);
   app.post("/auth/login", async (req) => {
     const body = loginSchema.parse(req.body);
-    checkLoginRate(`${req.ip}:${body.email}`);
+    const loginWindow = 15 * 60 * 1000;
+    if (rateExceeded(`login:${req.ip}:${body.email}`, 10) ||
+        rateExceeded(`login-ip:${req.ip}`, 30) ||
+        rateExceeded(`login-email:${body.email}`, 50))
+      throw rateLimited(
+        "Muitas tentativas de login; tente novamente em alguns minutos");
     const found = await store.findUserByEmail(body.email);
+    const passwordOk = await verifyPassword(
+      body.password, found?.passwordHash ?? DUMMY_PASSWORD_HASH);
     // Erro genérico: não revela se o e-mail existe.
-    if (!found || !(await verifyPassword(body.password, found.passwordHash)))
+    if (!found || !passwordOk) {
+      recordRate(`login:${req.ip}:${body.email}`, loginWindow);
+      recordRate(`login-ip:${req.ip}`, loginWindow);
+      recordRate(`login-email:${body.email}`, loginWindow);
       throw unauthorized("E-mail ou senha inválidos");
-    // Login certo zera o contador: o limite é p/ força bruta, não
-    // p/ quem entra e sai várias vezes no dia.
-    loginAttempts.delete(`${req.ip}:${body.email}`);
+    }
+    // Login certo zera o contador deste IP+e-mail: o limite é p/
+    // força bruta, não p/ quem entra e sai várias vezes no dia.
+    rateBuckets.delete(`login:${req.ip}:${body.email}`);
     const user = await maybePromotePlatformAdmin(found);
+    // 2FA ativo (admin da plataforma): senha certa NÃO emite token;
+    // devolve um desafio curto e o login só fecha em
+    // POST /auth/login/totp com o código. Vale p/ qualquer tela
+    // (painel master e web) — não há caminho sem o segundo fator.
+    const totp = await store.getUserTotp(user.id);
+    if (totp?.enabledAt) {
+      await store.audit(null, user.id, "auth.totp_challenge");
+      return {
+        totpRequired: true as const,
+        challengeToken: signTotpChallenge(user.id, config.jwtSecret),
+        expiresIn: 5 * 60,
+      };
+    }
     await store.audit(null, user.id, "auth.login");
     const tenants = await store.listTenantsForUser(user.id);
     return {
@@ -1784,7 +1981,42 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     };
   });
 
+  const totpLoginSchema = z.object({
+    challengeToken: z.string().min(10).max(500),
+    code: z.string().trim().min(6).max(40),
+  });
+  app.post("/auth/login/totp", async (req) => {
+    const body = totpLoginSchema.parse(req.body);
+    const challenge = verifyTotpChallenge(
+      body.challengeToken, config.jwtSecret);
+    if (!challenge)
+      throw unauthorized(
+        "Desafio expirado; faça login com e-mail e senha de novo");
+    // Força bruta no código: mesmo espírito do rate-limit de login,
+    // com teto global por usuário (trocar de IP não zera a conta).
+    checkRate(`totp:${req.ip}:${challenge.userId}`, 10, 15 * 60 * 1000);
+    if (rateExceeded(`totp-fail:${challenge.userId}`, 20))
+      throw rateLimited(
+        "Muitas tentativas de código; tente novamente em alguns minutos");
+    const user = await store.findUserById(challenge.userId);
+    if (!user) throw unauthorized("Usuário não existe mais");
+    const method = await verifySecondFactor(user.id, body.code);
+    if (!method) {
+      recordRate(`totp-fail:${challenge.userId}`, 15 * 60 * 1000);
+      await store.audit(null, user.id, "auth.totp_failed");
+      throw unauthorized("Código inválido ou já usado");
+    }
+    await store.audit(null, user.id, "auth.login", { secondFactor: method });
+    const tenants = await store.listTenantsForUser(user.id);
+    return {
+      user: publicUser(user),
+      tenants: tenants.map(({ tenant, role }) => publicTenant(tenant, role)),
+      ...(await issueTokens(user.id)),
+    };
+  });
+
   app.post("/auth/refresh", async (req) => {
+    checkRate(`refresh:${req.ip}`, 300, 15 * 60 * 1000);
     const body = refreshSchema.parse(req.body);
     const record = await store.findRefreshTokenByHash(
       hashRefreshToken(body.refreshToken),
@@ -1802,7 +2034,16 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     const replacement = await store.createRefreshToken(
       record.userId, hash, new Date(Date.now() + refreshTtlMs),
     );
-    await store.revokeRefreshToken(record.id, replacement.id);
+    // Claim atômico: duas rotações simultâneas do mesmo token não
+    // podem gerar duas sessões válidas. Quem perde a corrida é
+    // tratado como reuso (revoga tudo, incl. o substituto).
+    const claimed = await store.revokeRefreshToken(
+      record.id, replacement.id);
+    if (!claimed) {
+      await store.revokeAllRefreshTokens(record.userId);
+      await store.audit(null, record.userId, "auth.refresh_reuse_detected");
+      throw unauthorized("Sessão revogada; faça login novamente");
+    }
     return {
       accessToken: signAccessToken(record.userId, config.jwtSecret, accessTtl),
       refreshToken: token, tokenType: "Bearer" as const, expiresIn: accessTtl,
@@ -1810,6 +2051,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   });
 
   app.post("/auth/logout", async (req, reply) => {
+    checkRate(`logout:${req.ip}`, 300, 15 * 60 * 1000);
     const body = refreshSchema.parse(req.body);
     const record = await store.findRefreshTokenByHash(
       hashRefreshToken(body.refreshToken),
@@ -1858,8 +2100,12 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   app.get("/tenants", async (req) => {
     const user = await requireUser(req);
     const tenants = await store.listTenantsForUser(user.id);
+    // Sessão de PIN: só o estabelecimento do terminal (como em /me).
+    const visible = user.pinSession
+      ? tenants.filter(({ tenant }) => tenant.id === user.pinSession!.tenantId)
+      : tenants;
     return {
-      tenants: tenants.map(({ tenant, role }) => publicTenant(tenant, role)),
+      tenants: visible.map(({ tenant, role }) => publicTenant(tenant, role)),
     };
   });
 
@@ -2025,6 +2271,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
    * sem listar equipe) e devolve o bloqueio automático configurado. */
   app.get<{ Params: { slug: string } }>(
     "/public/terminal/:slug", async (req) => {
+      checkRate(`terminal:${req.ip}`, 120, 60 * 1000);
       const tenant = await store.getTenantBySlug(
         req.params.slug.trim().toLowerCase());
       if (!tenant || tenant.status === "suspended") throw notFound(
@@ -2044,14 +2291,35 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     }).strict().parse(req.body);
     const slug = body.tenantSlug.toLowerCase();
     checkRate(`pin:${req.ip}:${slug}`, 20, 15 * 60 * 1000);
+    // Trava por FALHAS: o lookup é pelo PIN exato, então PIN errado
+    // nunca chega à trava por pessoa — sem estes tetos, força bruta
+    // distribuída varre os 10 mil PINs de 4 dígitos. Teto por IP e
+    // teto global do estabelecimento (trocar de IP não zera).
+    const pinWindow = 15 * 60 * 1000;
+    const pinLocked = () => new ApiError(429, "pin_locked",
+      "Muitas tentativas de PIN; aguarde alguns minutos ou peça " +
+      "ao dono para redefinir");
+    if (rateExceeded(`pin-fail-ip:${req.ip}:${slug}`, 10) ||
+        rateExceeded(`pin-fail-tenant:${slug}`, 20))
+      throw pinLocked();
+    const recordPinFailure = () => {
+      recordRate(`pin-fail-ip:${req.ip}:${slug}`, pinWindow);
+      recordRate(`pin-fail-tenant:${slug}`, pinWindow);
+    };
     const tenant = await store.getTenantBySlug(slug);
     // Erro genérico: não revela estabelecimento nem pessoa.
     const invalid = () => unauthorized("PIN inválido para este estabelecimento");
-    if (!tenant || tenant.status === "suspended") throw invalid();
+    if (!tenant || tenant.status === "suspended") {
+      recordPinFailure();
+      throw invalid();
+    }
     const found = await store.findMemberByPinLookup(
       tenant.id, pinLookup(tenant.id, body.pin, config.jwtSecret));
     const pinHash = found?.membership.pinHash;
     if (!found || !pinHash) {
+      // Mesmo custo scrypt do PIN existente (tempo não revela acerto).
+      await verifyPassword(body.pin, DUMMY_PASSWORD_HASH);
+      recordPinFailure();
       await store.audit(tenant.id, null, "auth.pin_login_failed",
         { reason: "unknown_pin" });
       throw invalid();
@@ -2067,6 +2335,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         "aguarde alguns minutos ou peça ao dono para redefinir");
     }
     if (!(await verifyPassword(body.pin, pinHash))) {
+      recordPinFailure();
       const failures = (membership.pinFailedAttempts ?? 0) + 1;
       const lockedUntil = failures >= PIN_MAX_FAILURES
         ? new Date(now.getTime() + PIN_LOCK_MINUTES * 60 * 1000)
@@ -2081,6 +2350,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       throw invalid();
     }
     await store.registerPinAttempt(tenant.id, user.id, true, null);
+    rateBuckets.delete(`pin-fail-ip:${req.ip}:${slug}`);
     await store.audit(tenant.id, user.id, "auth.pin_login",
       { role: membership.role });
     const settings = await store.getTenantSettings(tenant.id);
@@ -2955,24 +3225,21 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // POST. Participante (0011) se identifica pelo header
   // x-participant-token (opaco; no banco só o hash) — token de outra
   // mesa/pessoa não acessa esta sessão (404).
-  const publicAttempts = new Map<string, { count: number; resetAt: number }>();
   function checkPublicRate(req: FastifyRequest, token: string) {
-    const key = `${req.ip}:${hashOpaqueToken(token)}`;
-    const now = Date.now();
-    const entry = publicAttempts.get(key);
-    if (!entry || entry.resetAt <= now) {
-      publicAttempts.set(key, { count: 1, resetAt: now + 60 * 1000 });
-      return;
-    }
-    entry.count += 1;
-    if (entry.count > 60)
-      throw new ApiError(429, "rate_limited",
-        "Muitas requisições; tente novamente em alguns instantes");
+    checkRate(
+      `public:${req.ip}:${hashOpaqueToken(token)}`, 60, 60 * 1000);
+  }
+  /** Leitura pública (polling do cardápio/tracking): teto maior. */
+  function checkPublicReadRate(req: FastifyRequest, token: string) {
+    checkRate(
+      `public-read:${req.ip}:${hashOpaqueToken(token)}`, 300, 60 * 1000);
   }
   async function resolveQrTable(token: string) {
     if (token.length < 10 || token.length > 200) throw notFound();
     const found = await store.findTableByQrTokenHash(hashOpaqueToken(token));
-    if (!found) throw notFound();
+    // Tenant suspenso não vende nem pelo QR (404 genérico, como no
+    // delivery público e no terminal de PIN).
+    if (!found || found.tenant.status === "suspended") throw notFound();
     // Cardápio QR fora do plano: link público responde 404 genérico.
     await assertPublicPlanFeature(found.tenant.id, "qr");
     return found;
@@ -3003,6 +3270,11 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     // Token de outra mesa/tenant: 404 genérico (isolamento).
     if (!found || found.tenant.id !== ctx.tenant.id ||
         found.table.id !== ctx.table.id)
+      throw notFound();
+    // Participante expira em 24 h: token esquecido no aparelho não
+    // expõe a comanda/nomes da sessão para sempre.
+    if (found.participant.createdAt.getTime() <
+        Date.now() - 24 * 3600 * 1000)
       throw notFound();
     return found.participant;
   }
@@ -3083,6 +3355,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
 
   app.get<{ Params: { token: string } }>(
     "/public/menu/:token", async (req) => {
+      checkPublicReadRate(req, req.params.token);
       const ctx = await menuContext(req.params.token);
       const [categories, products] = await Promise.all([
         store.listCategories(ctx.tenant.id),
@@ -3159,6 +3432,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // Minha comanda / comanda da mesa ao vivo (polling do cardápio).
   app.get<{ Params: { token: string } }>(
     "/public/menu/:token/session", async (req) => {
+      checkPublicReadRate(req, req.params.token);
       const ctx = await menuContext(req.params.token);
       const participant = await requireParticipant(req, ctx);
       return { session: await sessionPayload(ctx, participant) };
@@ -3405,6 +3679,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
 
   app.get<{ Params: { token: string; intentId: string } }>(
     "/public/menu/:token/pix/:intentId", async (req) => {
+      checkPublicReadRate(req, req.params.token);
       const ctx = await menuContext(req.params.token);
       const participant = await requireParticipant(req, ctx);
       requireUuidId(req.params.intentId, "Cobrança não encontrada");
@@ -3456,6 +3731,10 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   );
 
   // ---- SSE (tempo real) ----
+  // Teto de streams abertos (ticket de 60 s é reutilizável na
+  // janela; sem teto, um membro abre milhares de sockets).
+  const sseByTenant = new Map<string, number>();
+  const sseByUser = new Map<string, number>();
   app.post<{ Params: TenantParams }>(
     "/tenants/:tenantId/events/ticket", async (req) => {
       const { user } = await requireMembership(req, req.params.tenantId);
@@ -3481,6 +3760,23 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       if (sseTenant?.status === "suspended")
         throw new ApiError(403, "TENANT_SUSPENDED",
           "Estabelecimento suspenso; fale com o suporte da plataforma");
+      if ((sseByTenant.get(req.params.tenantId) ?? 0) >= 200 ||
+          (sseByUser.get(claims.userId) ?? 0) >= 20)
+        throw new ApiError(429, "rate_limited",
+          "Muitas conexões em tempo real abertas; feche alguma aba");
+      sseByTenant.set(req.params.tenantId,
+        (sseByTenant.get(req.params.tenantId) ?? 0) + 1);
+      sseByUser.set(claims.userId,
+        (sseByUser.get(claims.userId) ?? 0) + 1);
+      let sseReleased = false;
+      const releaseSse = () => {
+        if (sseReleased) return;
+        sseReleased = true;
+        sseByTenant.set(req.params.tenantId,
+          Math.max(0, (sseByTenant.get(req.params.tenantId) ?? 1) - 1));
+        sseByUser.set(claims.userId,
+          Math.max(0, (sseByUser.get(claims.userId) ?? 1) - 1));
+      };
 
       reply.hijack();
       const headers: Record<string, string> = {
@@ -3513,6 +3809,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       req.raw.on("close", () => {
         clearInterval(heartbeat);
         unsubscribe();
+        releaseSse();
       });
     },
   );
@@ -3827,10 +4124,11 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // ---- Webhook Pix (sem auth; HMAC do corpo cru) ----
   app.post<{ Params: { provider: string } }>(
     "/webhooks/pix/:provider", async (req) => {
+      checkRate(`webhook-pix:${req.ip}`, 600, 60 * 1000);
       const provider = req.params.provider;
-      const secret = config.pixWebhookSecret ??
-        (provider === "simulated" && !isProduction
-          ? SANDBOX_WEBHOOK_SECRET : null);
+      const secret = webhookSecret(
+        config.pixWebhookSecret, SANDBOX_WEBHOOK_SECRET,
+        provider === "simulated");
       if (!secret)
         throw new ApiError(503, "webhook_not_configured",
           "Webhook Pix sem segredo configurado (PIX_WEBHOOK_SECRET)");
@@ -4236,7 +4534,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (!found) throw notFound();
     const { invite, tenant } = found;
     if (invite.usedAt || invite.revokedAt ||
-        invite.expiresAt.getTime() <= Date.now())
+        invite.expiresAt.getTime() <= Date.now() ||
+        tenant.status === "suspended")
       throw notFound();
     return { invite, tenant };
   }
@@ -4301,6 +4600,126 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     await store.addPlatformAudit(
       admin.id, "billing.evaluate_manual", null, { ...result });
     return { ok: true, ...result, simulated: true };
+  });
+
+  /** Poda de retenção LGPD agora (a varredura diária também roda). */
+  app.post("/admin/retention/run", async (req) => {
+    const admin = await requirePlatformAdmin(req);
+    const result = await runRetentionPrune();
+    await store.addPlatformAudit(
+      admin.id, "retention.prune_manual", null, { ...result });
+    return { ok: true, pruned: result };
+  });
+
+  // ---- 2FA TOTP do próprio admin (painel master) ----
+  // Setup exige a senha de novo; ativar exige um código válido do
+  // app autenticador; desativar/regenerar exige senha + código.
+  // Ativar/desativar revoga os refresh tokens: o próximo login já
+  // passa (ou deixa de passar) pelo segundo fator, provando o fluxo.
+  const totpPasswordSchema = z.object({
+    password: z.string().min(1).max(200),
+  });
+  const totpCodeSchema = z.object({
+    code: z.string().trim().min(6).max(40),
+  });
+  const totpPasswordCodeSchema = totpPasswordSchema.extend({
+    code: z.string().trim().min(6).max(40),
+  });
+
+  app.get("/admin/totp", async (req) => {
+    const admin = await requirePlatformAdmin(req);
+    const totp = await store.getUserTotp(admin.id);
+    return {
+      enabled: Boolean(totp?.enabledAt),
+      enabledAt: totp?.enabledAt?.toISOString() ?? null,
+      recoveryCodesRemaining: totp?.enabledAt
+        ? await store.countRecoveryCodes(admin.id) : 0,
+    };
+  });
+
+  app.post("/admin/totp/setup", async (req) => {
+    const admin = await requirePlatformAdmin(req);
+    const body = totpPasswordSchema.parse(req.body ?? {});
+    checkRate(`totp-setup:${req.ip}:${admin.id}`, 10, 15 * 60 * 1000);
+    if (!await passwordMatches(admin.id, body.password))
+      throw unauthorized("Senha inválida");
+    const existing = await store.getUserTotp(admin.id);
+    if (existing?.enabledAt)
+      throw conflict(
+        "O 2FA já está ativo; desative (senha + código) antes de " +
+        "configurar um novo autenticador");
+    const secret = newTotpSecret();
+    await store.savePendingTotp(
+      admin.id, encryptTotpSecret(secret, totpKeyMaterial));
+    await store.audit(null, admin.id, "auth.totp_setup_started");
+    // O segredo em claro só aparece NESTA resposta (QR/manual);
+    // no banco fica cifrado e ele só vale após a confirmação.
+    return {
+      secret, otpauthUri: totpUri(secret, admin.email),
+      issuer: "Olho Certo", account: admin.email,
+    };
+  });
+
+  app.post("/admin/totp/confirm", async (req) => {
+    const admin = await requirePlatformAdmin(req);
+    const body = totpCodeSchema.parse(req.body ?? {});
+    checkRate(`totp-confirm:${req.ip}:${admin.id}`, 10, 15 * 60 * 1000);
+    const totp = await store.getUserTotp(admin.id);
+    if (!totp || totp.enabledAt)
+      throw conflict("Nenhuma configuração de 2FA pendente");
+    const secret = decryptTotpSecret(
+      totp.secretEncrypted, totpKeyMaterial);
+    const step = secret
+      ? verifyTotpCode(secret, body.code, nowFn().getTime()) : null;
+    if (step === null) throw unauthorized("Código inválido");
+    const recoveryCodes = Array.from(
+      { length: 8 }, () => newRecoveryCode());
+    // step - 1: o código da confirmação ainda vale UMA vez no
+    // login imediato (ativar revoga as sessões); depois disso o
+    // anti-replay barra reuso normalmente.
+    const enabled = await store.enableTotp(
+      admin.id, step - 1, recoveryCodes.map(hashRecoveryCode));
+    if (!enabled) throw conflict("Nenhuma configuração de 2FA pendente");
+    await store.revokeAllRefreshTokens(admin.id);
+    await store.audit(null, admin.id, "auth.totp_enabled");
+    await store.addPlatformAudit(admin.id, "totp.enabled", null, {});
+    // Códigos de recuperação em claro só nesta resposta, uma vez.
+    return { enabled: true, recoveryCodes };
+  });
+
+  app.post("/admin/totp/disable", async (req) => {
+    const admin = await requirePlatformAdmin(req);
+    const body = totpPasswordCodeSchema.parse(req.body ?? {});
+    checkRate(`totp-disable:${req.ip}:${admin.id}`, 10, 15 * 60 * 1000);
+    const totp = await store.getUserTotp(admin.id);
+    if (!totp?.enabledAt) throw conflict("O 2FA não está ativo");
+    if (!await passwordMatches(admin.id, body.password))
+      throw unauthorized("Senha inválida");
+    if (!await verifySecondFactor(admin.id, body.code))
+      throw unauthorized("Código inválido ou já usado");
+    await store.deleteUserTotp(admin.id);
+    await store.revokeAllRefreshTokens(admin.id);
+    await store.audit(null, admin.id, "auth.totp_disabled");
+    await store.addPlatformAudit(admin.id, "totp.disabled", null, {});
+    return { enabled: false };
+  });
+
+  app.post("/admin/totp/recovery-codes", async (req) => {
+    const admin = await requirePlatformAdmin(req);
+    const body = totpPasswordCodeSchema.parse(req.body ?? {});
+    checkRate(`totp-recovery:${req.ip}:${admin.id}`, 10, 15 * 60 * 1000);
+    const totp = await store.getUserTotp(admin.id);
+    if (!totp?.enabledAt) throw conflict("O 2FA não está ativo");
+    if (!await passwordMatches(admin.id, body.password))
+      throw unauthorized("Senha inválida");
+    if (!await verifySecondFactor(admin.id, body.code))
+      throw unauthorized("Código inválido ou já usado");
+    const recoveryCodes = Array.from(
+      { length: 8 }, () => newRecoveryCode());
+    await store.replaceRecoveryCodes(
+      admin.id, recoveryCodes.map(hashRecoveryCode));
+    await store.audit(null, admin.id, "auth.totp_recovery_regenerated");
+    return { recoveryCodes };
   });
 
   // ---- Planos ----
@@ -4748,10 +5167,11 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // billing_webhook_events) e por fatura já paga.
   app.post<{ Params: { provider: string } }>(
     "/webhooks/billing/:provider", async (req) => {
+      checkRate(`webhook-billing:${req.ip}`, 600, 60 * 1000);
       const provider = req.params.provider;
-      const secret = config.billingWebhookSecret ??
-        (provider === "simulated" && !isProduction
-          ? SANDBOX_BILLING_WEBHOOK_SECRET : undefined);
+      const secret = webhookSecret(
+        config.billingWebhookSecret, SANDBOX_BILLING_WEBHOOK_SECRET,
+        provider === "simulated");
       if (!secret)
         throw new ApiError(503, "webhook_not_configured",
           "Webhook de cobrança sem segredo configurado " +
@@ -4776,17 +5196,22 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
           expectedCents: invoice.amountCents,
           receivedCents: body.amountCents,
         });
-      const isNewEvent = await store.recordBillingWebhookEvent(
-        provider, body.eventId, body.externalId);
-      if (!isNewEvent || invoice.status === "paga")
+      if (invoice.status === "paga")
         return {
           ok: true, duplicate: true, invoiceId: invoice.id,
           simulated: provider === "simulated",
         };
+      // Cancelada: 409 sem registrar o evento — registrar antes de
+      // pagar envenenaria a idempotência (replay viraria "duplicate"
+      // 200 com a fatura nunca paga).
+      if (invoice.status === "cancelada")
+        throw conflict("Fatura cancelada não pode ser paga");
       const result = await payInvoice(store, invoice, {
         method: body.method, paidAt: body.paidAt ?? nowFn(),
         actorId: null, source: "webhook",
       });
+      await store.recordBillingWebhookEvent(
+        provider, body.eventId, body.externalId);
       return {
         ok: true, duplicate: result.duplicate,
         invoiceId: result.invoice.id, tenantId: result.invoice.tenantId,
@@ -4805,6 +5230,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   app.post("/auth/forgot", async (req) => {
     const body = forgotPasswordSchema.parse(req.body);
     checkRate(`forgot:${req.ip}:${body.email}`, 10, 15 * 60 * 1000);
+    checkRate(`forgot-email:${body.email}`, 10, 15 * 60 * 1000);
+    checkRate(`forgot-ip:${req.ip}`, 30, 15 * 60 * 1000);
     const user = await store.findUserByEmail(body.email);
     if (user) {
       const token = newOpaqueToken(32);
@@ -4824,6 +5251,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     checkRate(
       `reset:${req.ip}:${hashOpaqueToken(body.token)}`,
       10, 15 * 60 * 1000);
+    checkRate(`reset-ip:${req.ip}`, 30, 15 * 60 * 1000);
     const invalid = () => new ApiError(400, "invalid_token",
       "Token inválido ou expirado; peça um novo link de recuperação");
     const reset = await store.findPasswordResetByTokenHash(
@@ -4871,19 +5299,45 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (rtspHost.length > 255 || rtspPath.length > 500)
       throw badRequest(
         "rtspUrl longa demais; informe rtspHost e rtspPath separados");
-    return { rtspHost, rtspPath };
+    return {
+      rtspHost: validateRtspHost(rtspHost),
+      rtspPath: validateRtspPath(rtspPath),
+    };
   }
   function validateRtspHost(host: string): string {
     if (host === "") return host;
-    if (/[\s/@]/.test(host) || host.includes("://"))
-      throw badRequest(
-        "rtspHost deve ser só host[:porta], sem credencial nem caminho; " +
-        "use secretRef para a senha");
+    const invalid = () => badRequest(
+      "rtspHost deve ser só host[:porta], sem credencial nem caminho; " +
+      "use secretRef para a senha");
+    // host[:porta] ou [ipv6][:porta]; câmera é LAN por desenho, mas
+    // metadata de nuvem e 0.0.0.0 nunca são câmera.
+    const match = host.match(
+      /^(\[[0-9a-fA-F:]+\]|[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?)(?::(\d{1,5}))?$/);
+    if (!match) throw invalid();
+    const hostname = match[1]!.replace(/^\[|\]$/g, "").toLowerCase();
+    if (hostname === "169.254.169.254" || hostname === "0.0.0.0" ||
+        hostname === "::")
+      throw invalid();
+    if (match[2] !== undefined) {
+      const port = Number(match[2]);
+      if (port < 1 || port > 65_535) throw invalid();
+    }
     return host;
   }
   function validateRtspPath(path: string): string {
-    if (!path.startsWith("/") || /\s/.test(path))
+    if (!path.startsWith("/") || /[\s\\]/.test(path) ||
+        /[\u0000-\u001f\u007f]/.test(path))
       throw badRequest("rtspPath deve começar com / e não ter espaços");
+    // Credencial disfarçada na query (?password=...) também não
+    // pode ser gravada/devolvida: senha só via secretRef.
+    const query = path.split("?")[1] ?? "";
+    for (const pair of query.split("&")) {
+      const key = decodeURIComponent(pair.split("=")[0] ?? "")
+        .toLowerCase();
+      if (["user", "username", "pass", "password", "pwd", "token",
+           "secret", "auth"].includes(key))
+        throw badRequest(RTSP_CREDENTIAL_MSG);
+    }
     return path;
   }
   /** rtspUrl (sem credencial) vira host/path; campo explícito vence. */
@@ -5549,6 +6003,51 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     },
   );
 
+  // LGPD do cliente de delivery: exportar os dados dele e
+  // anonimizar (direito de acesso/eliminação). Só dono/gerente,
+  // PIN de terminal não abre (pinBlockedPath), tudo auditado sem
+  // gravar nome/telefone na auditoria.
+  app.get<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/customers/:id/export", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Cliente não encontrado");
+      const customer = await store.getCustomer(
+        req.params.tenantId, req.params.id);
+      if (!customer) throw notFound("Cliente não encontrado");
+      const orders = await store.listDeliveryOrdersByCustomer(
+        req.params.tenantId, req.params.id);
+      await store.audit(req.params.tenantId, user.id,
+        "customer.export", { customerId: customer.id });
+      return {
+        exportedAt: nowFn().toISOString(),
+        customer: publicCustomer(customer),
+        deliveryOrders: orders.map((d) => ({
+          id: d.id, code: d.code, channelType: d.channelType,
+          fulfillment: d.fulfillment, status: d.status,
+          address: d.address, neighborhood: d.neighborhood,
+          deliveryFeeCents: d.deliveryFeeCents, note: d.note,
+          receivedAt: d.receivedAt.toISOString(),
+          deliveredAt: iso(d.deliveredAt),
+          cancelledAt: iso(d.cancelledAt),
+        })),
+      };
+    },
+  );
+  app.post<{ Params: TenantResourceParams }>(
+    "/tenants/:tenantId/customers/:id/anonymize", async (req) => {
+      const { user } = await requireRoles(
+        req, req.params.tenantId, MANAGER_STAFF);
+      requireUuidId(req.params.id, "Cliente não encontrado");
+      const customer = await store.anonymizeCustomer(
+        req.params.tenantId, req.params.id);
+      if (!customer) throw notFound("Cliente não encontrado");
+      await store.audit(req.params.tenantId, user.id,
+        "customer.anonymize", { customerId: customer.id });
+      return { customer: publicCustomer(customer) };
+    },
+  );
+
   // ---- Operação de pedidos de delivery ----
   app.get<{ Params: TenantParams }>(
     "/tenants/:tenantId/delivery-orders", async (req) => {
@@ -5762,13 +6261,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   // ou tenantId+tipo; canal inexistente/desabilitado = 404 genérico.
   app.post<{ Params: { channelType: string } }>(
     "/webhooks/delivery/:channelType", async (req, reply) => {
+      checkRate(`webhook-delivery:${req.ip}`, 600, 60 * 1000);
       const channelType = req.params.channelType;
       if (!DELIVERY_CHANNEL_TYPES.includes(
           channelType as DeliveryChannelType) ||
           channelType === "proprio")
         throw notFound();
-      const secret = config.deliveryWebhookSecret ??
-        (isProduction ? null : SANDBOX_DELIVERY_WEBHOOK_SECRET);
+      const secret = webhookSecret(
+        config.deliveryWebhookSecret, SANDBOX_DELIVERY_WEBHOOK_SECRET,
+        true);
       if (!secret)
         throw new ApiError(503, "webhook_not_configured",
           "Webhook de delivery sem segredo configurado " +
@@ -5784,12 +6285,17 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         throw unauthorized("Assinatura inválida");
       const body = deliveryWebhookSchema.parse(req.body ?? {});
       let channel: DeliveryChannel | null = null;
-      if (body.merchantId) {
+      if (body.merchantId && body.tenantId) {
+        channel = await store.getDeliveryChannelByType(
+          body.tenantId, channelType as DeliveryChannelType);
+        if (channel && (!channel.enabled ||
+            channel.config.merchantId !== body.merchantId))
+          channel = null;
+      } else if (body.merchantId) {
+        // merchantId repetido em 2 tenants = ambíguo: store devolve
+        // null (pedido não cai na loja errada).
         channel = await store.findDeliveryChannelByMerchant(
           channelType as DeliveryChannelType, body.merchantId);
-        if (channel && body.tenantId &&
-            channel.tenantId !== body.tenantId)
-          channel = null;
       } else if (body.tenantId) {
         channel = await store.getDeliveryChannelByType(
           body.tenantId, channelType as DeliveryChannelType);

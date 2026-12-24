@@ -1,5 +1,14 @@
 # Infra local de desenvolvimento. Os serviços de app entram aqui conforme
 # forem implementados (api, web, camera-edge).
+#
+# SEGURANÇA: todas as portas abaixo escutam SÓ em 127.0.0.1 (esta
+# máquina). Antes era 0.0.0.0: qualquer aparelho da rede local podia
+# tentar conectar no Postgres/Redis/MediaMTX — e a senha do banco é a
+# de desenvolvimento, conhecida de quem lê este arquivo. NÃO remova o
+# "127.0.0.1:" sem antes trocar a senha do banco (e o DATABASE_URL do
+# services/api/.env junto) e configurar autenticação no serviço.
+# Em produção, banco/Redis nem devem ter porta publicada: só a API,
+# atrás de HTTPS, fala com eles pela rede interna do compose.
 services:
   db:
     image: postgres:16-alpine
@@ -8,19 +17,35 @@ services:
       POSTGRES_USER: pdv
       POSTGRES_PASSWORD: pdv_dev_only
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - pdv_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pdv -d pdv"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
   redis:
+    # Sem senha: por isso localhost apenas, nunca rede local/internet.
     image: redis:7-alpine
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
   mediamtx:
     # Recebe RTSP das câmeras e redistribui (WebRTC/HLS) sem expor a câmera.
+    # Sem arquivo de config/autenticação aqui, quem alcança a porta pode
+    # publicar e assistir stream: por isso localhost apenas. Para câmera
+    # de verdade na rede da loja, configure auth no mediamtx.yml (usuário/
+    # senha por path) ANTES de abrir a porta para a rede local — e fixe a
+    # versão da imagem (troque :latest por uma versão testada) ao adotar.
     image: bluenviron/mediamtx:latest
     ports:
-      - "8554:8554"   # RTSP
-      - "8889:8889"   # WebRTC
-      - "8888:8888"   # HLS
+      - "127.0.0.1:8554:8554"   # RTSP
+      - "127.0.0.1:8889:8889"   # WebRTC
+      - "127.0.0.1:8888:8888"   # HLS
 volumes:
   pdv_db:

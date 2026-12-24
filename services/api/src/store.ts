@@ -595,6 +595,53 @@ export interface MemberInvite {
   createdAt: Date;
 }
 
+/**
+ * 2FA TOTP do admin da plataforma (migration 0013). O segredo fica
+ * CIFRADO (AES-256-GCM, ver src/totp.ts); enabledAt null = setup
+ * pendente (ainda não confirmado com um código válido).
+ * lastUsedStep é o anti-replay: código de passo <= ele nunca vale.
+ */
+export interface UserTotp {
+  userId: string;
+  secretEncrypted: string;
+  enabledAt: Date | null;
+  lastUsedStep: number | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
+/** Código de recuperação do 2FA; só o hash, uso único. */
+export interface RecoveryCode {
+  id: string;
+  userId: string;
+  codeHash: string;
+  usedAt: Date | null;
+  createdAt: Date;
+}
+
+/**
+ * Telefone placeholder da anonimização: só dígitos (CHECK da
+ * tabela), derivado do id p/ manter o UNIQUE (tenant, phone) sem
+ * guardar o número real. Prefixo 0000 = claramente fictício.
+ */
+export function anonymizedPhone(customerId: string): string {
+  const digits = customerId.replace(/\D/g, "").padEnd(11, "0");
+  return `0000${digits.slice(0, 11)}`;
+}
+
+export const ANONYMIZED_CUSTOMER_NAME = "Cliente anonimizado";
+
+/** Contadores da poda de retenção (LGPD), por tabela podada. */
+export interface RetentionPruneResult {
+  occupancyEvents: number;
+  resolvedAlerts: number;
+  auditLog: number;
+  platformAuditLog: number;
+  expiredRefreshTokens: number;
+  expiredPasswordResets: number;
+  expiredInvites: number;
+}
+
 /** Token de recuperação de senha; guardado só como hash, uso único. */
 export interface PasswordReset {
   id: string;
@@ -1597,7 +1644,8 @@ export interface Store {
     expiresAt: Date,
   ): Promise<RefreshTokenRecord>;
   findRefreshTokenByHash(hash: string): Promise<RefreshTokenRecord | null>;
-  revokeRefreshToken(id: string, replacedById?: string): Promise<void>;
+  /** true = esta chamada revogou (claim atômico da rotação). */
+  revokeRefreshToken(id: string, replacedById?: string): Promise<boolean>;
   revokeAllRefreshTokens(userId: string): Promise<void>;
   audit(
     tenantId: string | null,
@@ -1939,6 +1987,43 @@ export interface Store {
     resetId: string, newPasswordHash: string,
   ): Promise<boolean>;
 
+  // 2FA TOTP do admin da plataforma (migration 0013).
+  getUserTotp(userId: string): Promise<UserTotp | null>;
+  /** Grava/substitui o setup PENDENTE (enabledAt null). */
+  savePendingTotp(userId: string, secretEncrypted: string): Promise<UserTotp>;
+  /**
+   * Ativa o TOTP pendente e grava os hashes dos códigos de
+   * recuperação (substituindo os anteriores), atômico.
+   * false = não há setup pendente.
+   */
+  enableTotp(
+    userId: string, lastUsedStep: number, recoveryCodeHashes: string[],
+  ): Promise<boolean>;
+  /** Anti-replay: só avança se o passo for maior que o gravado. */
+  recordTotpUse(userId: string, step: number): Promise<boolean>;
+  /** Consome um código de recuperação (uso único). */
+  consumeRecoveryCode(userId: string, codeHash: string): Promise<boolean>;
+  countRecoveryCodes(userId: string): Promise<number>;
+  /** Substitui todos os códigos de recuperação (regeneração). */
+  replaceRecoveryCodes(
+    userId: string, recoveryCodeHashes: string[],
+  ): Promise<void>;
+  /** Desativa o 2FA: apaga segredo e códigos de recuperação. */
+  deleteUserTotp(userId: string): Promise<boolean>;
+
+  /**
+   * Poda de retenção (LGPD): apaga eventos de ocupação e alertas
+   * resolvidos anteriores ao corte, auditoria antiga e tokens/
+   * convites expirados ou usados. Nunca toca dado operacional
+   * (pedidos, clientes, financeiro).
+   */
+  pruneRetention(input: {
+    occupancyBefore: Date;
+    resolvedAlertsBefore: Date;
+    auditBefore: Date;
+    now: Date;
+  }): Promise<RetentionPruneResult>;
+
   // Customização/preferências (migration 0007). Linha opcional:
   // get devolve null sem linha (a rota aplica os defaults); upsert
   // parcial cria com defaults + patch ou mescla na linha existente
@@ -2075,6 +2160,19 @@ export interface Store {
 
   listCustomers(tenantId: string, q?: string): Promise<Customer[]>;
   getCustomer(tenantId: string, id: string): Promise<Customer | null>;
+  /**
+   * Anonimização LGPD do cliente de delivery: nome/telefone/endereço
+   * viram placeholders irreversíveis e os snapshots de endereço/
+   * observação dos pedidos dele são limpos. Totais e histórico
+   * financeiro ficam (obrigação fiscal/contábil). null = inexistente.
+   */
+  anonymizeCustomer(
+    tenantId: string, id: string,
+  ): Promise<Customer | null>;
+  /** Pedidos de delivery de um cliente (exportação LGPD). */
+  listDeliveryOrdersByCustomer(
+    tenantId: string, customerId: string,
+  ): Promise<DeliveryOrder[]>;
 
   listCouriers(tenantId: string): Promise<Courier[]>;
   getCourier(tenantId: string, id: string): Promise<Courier | null>;

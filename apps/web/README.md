@@ -14,7 +14,7 @@ Pré-requisitos: Node 24+ e a API rodando (`services/api`, porta 3333).
 
 ```bash
 cd apps/web
-npm install
+npm ci
 npm run dev        # http://localhost:5173
 ```
 

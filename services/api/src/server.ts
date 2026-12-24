@@ -38,6 +38,12 @@ const app = buildApp(store, {
   publicBaseUrl: config.publicBaseUrl,
   nodeEnv: config.nodeEnv,
   alertScanSeconds: config.alertScanSeconds,
+  totpEncryptionKey: config.totpEncryptionKey,
+  retentionScanSeconds: config.retentionScanSeconds,
+  occupancyRetentionDays: config.occupancyRetentionDays,
+  resolvedAlertRetentionDays: config.resolvedAlertRetentionDays,
+  auditRetentionDays: config.auditRetentionDays,
+  trustProxy: config.trustProxy,
   logger: true,
 });
 await app.listen({ port: config.port, host: config.host });

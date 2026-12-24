@@ -15,7 +15,7 @@ recebe **404** em todas as rotas `/admin/*` da API.
 
 Local: o `iniciar-olho-certo.bat` sobe os três (API 3333, cliente
 5173, master 5174) em segundo plano e mostra os endereços em
-`localhost` e no IP da rede. Manual: `cd apps/admin && npm install
+`localhost` e no IP da rede. Manual: `cd apps/admin && npm ci
 && npm run dev`.
 
 **Hospedagem depois (subdomínios):** publique cada front no seu

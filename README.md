@@ -138,20 +138,20 @@ separada, `apps/admin` — não é uma aba do sistema do cliente).
 ```bash
 # terminal 1 — API (Node 24 + Fastify + PostgreSQL 16)
 cd services/api
-npm install
+npm ci                                    # instala exatamente o package-lock
 npm test                                  # 111 testes, store em memória
-cp .env.example .env                      # ajuste DATABASE_URL/JWT_SECRET
-export $(grep -v '^#' .env | xargs)
+cp .env.example .env                      # ajuste DATABASE_URL e gere um JWT_SECRET forte (openssl rand -hex 32)
+set -a; . ./.env; set +a                  # carrega o .env (só o SEU .env: ele é executado pelo shell)
 npm run migrate && npm run dev            # http://localhost:3333/health
 
 # terminal 2 — web do cliente (React + Vite)
 cd apps/web
-npm install
+npm ci
 npm run dev                               # http://localhost:5173
 
 # terminal 3 — painel master (só admin da plataforma)
 cd apps/admin
-npm install
+npm ci
 npm run dev                               # http://localhost:5174
 ```
 
@@ -172,9 +172,12 @@ Clone o projeto em qualquer pasta e dê dois cliques em
 **`iniciar-olho-certo.bat`** na raiz. Ele é portátil (tudo relativo à
 pasta do script, sem caminho fixo) e faz o caminho inteiro: confere
 git, Node.js (≥ 20; o projeto usa Node 24), npm e Docker — avisando o
-que instalar, com link, se faltar algo —, pergunta se quer `git pull`,
-cria o `services/api/.env` na primeira vez pedindo o e-mail do admin da
-plataforma (`PLATFORM_ADMIN_EMAILS`), roda `npm install` onde faltar,
+que instalar, com link, se faltar algo —, pergunta se quer atualizar
+(`git pull --ff-only`, sem merge surpresa), cria o `services/api/.env`
+na primeira vez pedindo o e-mail do admin da plataforma
+(`PLATFORM_ADMIN_EMAILS`) e gera um `JWT_SECRET` forte e único daquela
+máquina (o do `.env.example` é conhecido — nunca use ele de verdade),
+roda `npm ci` onde faltar dependência (exatamente o `package-lock`,
 sobe o banco (`docker compose up -d db`) e espera ele ficar pronto,
 roda as migrations e sobe **API (3333), web do cliente (5173) e painel
 master (5174) em segundo plano, sem janela de terminal visível** — logs
@@ -191,6 +194,39 @@ Para parar tudo (API, web, painel master e banco):
 na máquina: [Node.js 24 LTS](https://nodejs.org),
 [Docker Desktop](https://www.docker.com/products/docker-desktop) aberto
 e, para atualizar pelo iniciador, [Git](https://git-scm.com/download/win).
+
+## Segurança (rede local × produção)
+
+O modo de rodar acima é **desenvolvimento/rede da loja**: API (3333),
+web (5173) e painel master (5174) escutam na rede local por HTTP, para
+o celular abrir pelo IP e os QRs funcionarem. Isso tem consequências:
+
+- **Qualquer aparelho da mesma rede** alcança as telas de login — e o
+  painel master também. Use rede Wi-Fi da loja separada da dos
+  clientes, senhas fortes e, se não for usar o master pelo celular,
+  prefira abri-lo só neste PC. Tráfego HTTP na rede pode ser lido por
+  quem estiver nela (login/token): é aceitável para testar na loja,
+  **não** é o desenho de produção.
+- **Banco, Redis e MediaMTX** do `docker-compose.yml` escutam só em
+  `127.0.0.1`. A senha do banco é a de desenvolvimento (conhecida de
+  quem lê o repositório): não abra a porta 5432 para a rede sem trocar
+  a senha no compose **e** no `DATABASE_URL` do `services/api/.env`
+  (banco já criado: troque também dentro dele, `ALTER USER`, ou recrie
+  o volume perdendo os dados de teste).
+- **Segredos de exemplo/sandbox** (`.env.example`, segredos HMAC
+  documentados dos webhooks simulados) são públicos de propósito e só
+  valem para provedor simulado. Provedor real exige segredo próprio
+  forte no `.env`; em produção (`NODE_ENV=production`) a API exige
+  `JWT_SECRET` de 32+ caracteres e não aceita o comportamento sandbox.
+- **Nunca commite** `services/api/.env`, `logs/` (o log de dev pode
+  conter link de recuperação de senha) nem
+  `services/camera-edge/config.json` (token do edge + senha de
+  câmera). O `.gitignore` já cobre os três.
+- **Produção de verdade** (quando sair da loja): HTTPS com domínio
+  (`PUBLIC_BASE_URL`/`VITE_PUBLIC_BASE_URL`, `CORS_ORIGINS` fechado),
+  `NODE_ENV=production`, segredos fortes e únicos por instalação,
+  banco sem porta publicada, backup do volume e `npm audit` limpo
+  antes de cada publicação.
 
 ## Roadmap
 

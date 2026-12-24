@@ -1815,13 +1815,17 @@ function escapeHtml(text: string): string {
   return text
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 /** Imprime texto monoespaçado numa janela nova (DANFE/prévia). */
 function printMonospaceText(title: string, text: string): boolean {
   const win = window.open("", "_blank", "width=480,height=720");
   if (!win) return false;
+  // A janela de impressão não precisa (nem deve) alcançar o PDV.
+  win.opener = null;
   win.document.write(
     `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8">` +
       `<title>${escapeHtml(title)}</title>` +

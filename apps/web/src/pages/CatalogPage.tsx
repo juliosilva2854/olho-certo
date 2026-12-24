@@ -11,7 +11,9 @@ import {
   useToast,
 } from "../components";
 import { Icon } from "../icons";
-import { centsToInput, formatPrice, parsePriceToCents } from "../lib";
+import {
+  centsToInput, formatPrice, parsePriceToCents, safeImageUrl,
+} from "../lib";
 import {
   createCategory,
   createProduct,
@@ -642,9 +644,10 @@ function ProductForm({
             inputMode="url"
           />
           <small>Aparece no cardápio QR. Sem foto, mostramos um placeholder bonito.</small>
-          {imageUrl.trim() && (
+          {safeImageUrl(imageUrl) && (
             <img
-              src={imageUrl.trim()}
+              src={safeImageUrl(imageUrl)!}
+              referrerPolicy="no-referrer"
               alt="Prévia da foto do produto"
               loading="lazy"
               decoding="async"

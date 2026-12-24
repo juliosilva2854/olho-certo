@@ -12,9 +12,9 @@ na raiz do repo, na máquina com Docker).
 
 ```bash
 cd services/api
-npm install
-cp .env.example .env        # ajuste DATABASE_URL e JWT_SECRET
-export $(grep -v '^#' .env | xargs)   # ou use seu gerenciador de env
+npm ci
+cp .env.example .env        # ajuste DATABASE_URL e gere um JWT_SECRET forte (openssl rand -hex 32)
+set -a; . ./.env; set +a    # carrega o .env (só o SEU: ele é executado pelo shell)
 npm run migrate             # aplica migrations/*.sql (idempotente)
 npm run dev                 # API em http://localhost:3333
 ```

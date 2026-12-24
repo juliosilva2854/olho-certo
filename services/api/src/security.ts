@@ -39,13 +39,27 @@ export async function verifyPassword(
     string, string, string, string, string, string,
   ];
   const expected = Buffer.from(hashB64, "base64url");
-  const actual = await scryptAsync(
-    password,
-    Buffer.from(saltB64, "base64url"),
-    expected.length,
-    { N: Number(n), r: Number(r), p: Number(p) },
-  );
-  return actual.length === expected.length && timingSafeEqual(actual, expected);
+  const salt = Buffer.from(saltB64, "base64url");
+  // Parâmetros vêm do registro gravado: sem teto, um hash adulterado
+  // (N gigante) viraria DoS de CPU/memória no login. Faixas cobrem o
+  // que hashPassword gera hoje e upgrades razoáveis futuros.
+  const N = Number(n), rNum = Number(r), pNum = Number(p);
+  if (!Number.isInteger(N) || N < 1024 || N > 1_048_576 ||
+      (N & (N - 1)) !== 0 ||
+      !Number.isInteger(rNum) || rNum < 1 || rNum > 32 ||
+      !Number.isInteger(pNum) || pNum < 1 || pNum > 16 ||
+      salt.length < 8 || salt.length > 64 ||
+      expected.length < 16 || expected.length > 128)
+    return false;
+  try {
+    const actual = await scryptAsync(
+      password, salt, expected.length, { N, r: rNum, p: pNum },
+    );
+    return actual.length === expected.length &&
+      timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
 }
 
 // JWT HS256 mínimo, sem dependência: claims sub/iat/exp apenas.
@@ -85,6 +99,7 @@ export function verifyAccessToken(
   secret: string,
   now = Math.floor(Date.now() / 1000),
 ): AccessTokenClaims | null {
+  if (token.length > 4096) return null;
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const [header, payload, signature] = parts as [string, string, string];
@@ -95,12 +110,28 @@ export function verifyAccessToken(
   if (given.length !== expected.length || !timingSafeEqual(given, expected))
     return null;
   try {
+    // Algoritmo fixo no servidor (HMAC acima já ignora o header), mas
+    // recusar header divergente evita confusão de algoritmo em
+    // qualquer consumidor futuro do token.
+    const head = JSON.parse(
+      Buffer.from(header, "base64url").toString("utf8"),
+    ) as { alg?: unknown; typ?: unknown };
+    if (head.alg !== "HS256" || head.typ !== "JWT") return null;
     const claims = JSON.parse(
       Buffer.from(payload, "base64url").toString("utf8"),
-    ) as { sub?: unknown; exp?: unknown; amr?: unknown; tid?: unknown };
-    if (typeof claims.sub !== "string" || typeof claims.exp !== "number")
+    ) as {
+      sub?: unknown; exp?: unknown; iat?: unknown;
+      amr?: unknown; tid?: unknown;
+    };
+    if (typeof claims.sub !== "string" || claims.sub.length === 0 ||
+        claims.sub.length > 200 || typeof claims.exp !== "number" ||
+        typeof claims.iat !== "number")
       return null;
     if (claims.exp <= now) return null;
+    // iat no futuro (além de skew) ou vida útil absurda: token não
+    // foi emitido por esta API (access = 15 min, PIN = 1 h).
+    if (claims.iat > now + 60 || claims.exp - claims.iat > 24 * 3600)
+      return null;
     return {
       userId: claims.sub,
       authMethod: claims.amr === "pin" ? "pin" : "password",
@@ -145,6 +176,7 @@ export function verifyEventTicket(
   secret: string,
   now = Math.floor(Date.now() / 1000),
 ): { userId: string; tenantId: string } | null {
+  if (ticket.length > 4096) return null;
   const parts = ticket.split(".");
   if (parts.length !== 2) return null;
   const [payload, signature] = parts as [string, string];
@@ -208,6 +240,7 @@ export function verifyImpersonationToken(
   secret: string,
   now = Math.floor(Date.now() / 1000),
 ): { adminId: string; tenantId: string } | null {
+  if (token.length > 4096) return null;
   const parts = token.split(".");
   if (parts.length !== 2) return null;
   const [payload, signature] = parts as [string, string];
@@ -244,4 +277,55 @@ export function pinLookup(
   return createHmac("sha256", secret)
     .update(`pin:${tenantId}:${pin}`)
     .digest("hex");
+}
+
+/**
+ * Desafio do 2FA no login (admin da plataforma com TOTP ativo): a
+ * senha já conferiu, falta o código. Assinado, curto (5 min), preso
+ * ao usuário; NÃO é access nem refresh token e só vale em
+ * POST /auth/login/totp, que ainda exige o código (TOTP ou de
+ * recuperação) e aplica rate-limit + anti-replay.
+ */
+export function signTotpChallenge(
+  userId: string,
+  secret: string,
+  ttlSeconds = 5 * 60,
+  now = Math.floor(Date.now() / 1000),
+): string {
+  const payload = b64url(JSON.stringify({
+    typ: "totp-challenge", sub: userId, iat: now, exp: now + ttlSeconds,
+  }));
+  const signature = createHmac("sha256", secret)
+    .update(`totp-challenge.${payload}`)
+    .digest("base64url");
+  return `${payload}.${signature}`;
+}
+
+export function verifyTotpChallenge(
+  token: string,
+  secret: string,
+  now = Math.floor(Date.now() / 1000),
+): { userId: string } | null {
+  const parts = token.split(".");
+  if (parts.length !== 2) return null;
+  const [payload, signature] = parts as [string, string];
+  const expected = createHmac("sha256", secret)
+    .update(`totp-challenge.${payload}`)
+    .digest();
+  const given = Buffer.from(signature, "base64url");
+  if (given.length !== expected.length || !timingSafeEqual(given, expected))
+    return null;
+  try {
+    const claims = JSON.parse(
+      Buffer.from(payload, "base64url").toString("utf8"),
+    ) as { typ?: unknown; sub?: unknown; exp?: unknown };
+    if (claims.typ !== "totp-challenge" ||
+        typeof claims.sub !== "string" ||
+        typeof claims.exp !== "number")
+      return null;
+    if (claims.exp <= now) return null;
+    return { userId: claims.sub };
+  } catch {
+    return null;
+  }
 }

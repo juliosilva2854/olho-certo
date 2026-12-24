@@ -28,7 +28,15 @@ interface AuthState {
   user: User | null;
   tenants: Tenant[];
   activeTenant: Tenant | null;
-  login: (email: string, password: string) => Promise<void>;
+  /**
+   * Retorna o desafio do 2FA quando a conta tem TOTP ativo
+   * (admin da plataforma); null = login fechado.
+   */
+  login: (email: string, password: string) => Promise<string | null>;
+  /** Fecha o login com o código do autenticador/recuperação. */
+  completeTotpLogin: (
+    challengeToken: string, code: string,
+  ) => Promise<void>;
   /** Login rápido por PIN no terminal compartilhado. */
   pinLogin: (tenantSlug: string, pin: string) => Promise<void>;
   /** "pin" = sessão curta de terminal (sem áreas sensíveis). */
@@ -190,9 +198,28 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const login = useCallback(
     async (email: string, password: string) => {
-      const data = await api<SessionResponse>("/auth/login", {
+      const data = await api<SessionResponse & {
+        totpRequired?: boolean; challengeToken?: string;
+      }>("/auth/login", {
         method: "POST",
         body: { email, password },
+        auth: false,
+      });
+      if (data.totpRequired && data.challengeToken)
+        return data.challengeToken;
+      setTokens(data.accessToken, data.refreshToken);
+      setAuthMethod("password");
+      applySession(data.user, data.tenants ?? []);
+      return null;
+    },
+    [applySession],
+  );
+
+  const completeTotpLogin = useCallback(
+    async (challengeToken: string, code: string) => {
+      const data = await api<SessionResponse>("/auth/login/totp", {
+        method: "POST",
+        body: { challengeToken, code },
         auth: false,
       });
       setTokens(data.accessToken, data.refreshToken);
@@ -296,6 +323,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       tenants,
       activeTenant: tenants.find((t) => t.id === activeTenantId) ?? null,
       login,
+      completeTotpLogin,
       pinLogin,
       authMethod,
       pinAutoLockMinutes,
@@ -317,6 +345,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       tenants,
       activeTenantId,
       login,
+      completeTotpLogin,
       pinLogin,
       authMethod,
       pinAutoLockMinutes,

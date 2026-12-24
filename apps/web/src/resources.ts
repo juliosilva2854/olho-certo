@@ -2113,6 +2113,29 @@ export async function listDeliveryCustomers(
   });
 }
 
+/**
+ * LGPD: exporta os dados de um cliente (cadastro + pedidos) em
+ * JSON. Só dono/gerente; a API audita a exportação.
+ */
+export async function exportDeliveryCustomer(
+  tenantId: string, customerId: string,
+): Promise<unknown> {
+  return api<unknown>(
+    `${base(tenantId)}/customers/${encodeURIComponent(customerId)}/export`);
+}
+
+/**
+ * LGPD: anonimiza o cliente (nome/telefone/endereço e snapshots
+ * dos pedidos). Irreversível; histórico financeiro fica.
+ */
+export async function anonymizeDeliveryCustomer(
+  tenantId: string, customerId: string,
+): Promise<void> {
+  await api(
+    `${base(tenantId)}/customers/${encodeURIComponent(customerId)}/anonymize`,
+    { method: "POST", body: {} });
+}
+
 // ---- Pedidos de delivery ----
 
 function normalizeDeliveryItems(

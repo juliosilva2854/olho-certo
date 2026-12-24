@@ -106,9 +106,20 @@ function Test-HttpOk {
 function Carregar-Env {
     param([string]$Caminho)
     if (-not (Test-Path $Caminho)) { return }
+    # Lista fechada: so as variaveis que a API conhece entram no processo.
+    # Sem isso, um .env adulterado (ex.: vindo num ZIP) podia definir
+    # PATH, NODE_OPTIONS, ComSpec etc. e sequestrar os comandos que este
+    # iniciador roda em seguida (git, npm, docker, node).
+    $permitidas = @(
+        "DATABASE_URL", "JWT_SECRET", "PORT", "HOST", "NODE_ENV",
+        "CORS_ORIGINS", "ALLOW_MEMORY_STORE", "PIX_WEBHOOK_SECRET",
+        "DELIVERY_WEBHOOK_SECRET", "BILLING_WEBHOOK_SECRET",
+        "PLATFORM_ADMIN_EMAILS", "PUBLIC_BASE_URL", "APP_BASE_URL",
+        "ALERT_SCAN_SECONDS", "BILLING_SCAN_SECONDS")
     foreach ($linha in (Get-Content $Caminho)) {
         if ($linha -match '^\s*([^#=\s]+)\s*=(.*)$') {
             $nome = $matches[1].Trim()
+            if ($permitidas -notcontains $nome) { continue }
             $valor = $matches[2].Trim()
             if ($valor.Length -ge 2) {
                 $primeiro = $valor.Substring(0, 1)
@@ -202,8 +213,10 @@ if ($faltando.Count -gt 0) {
 # ------------------------------------------------------------ git pull
 if ($temGit -and (Test-Path (Join-Path $root ".git"))) {
     if (Perguntar-SimNao "Atualizar o codigo antes (git pull)?" $true) {
-        Write-Host "Rodando git pull..."
-        & git pull
+        Write-Host "Rodando git pull --ff-only..."
+        # --ff-only: nunca cria merge nem executa codigo de um historico
+        # divergente sem voce ver; se nao der fast-forward, ele para aqui.
+        & git pull --ff-only
         if ($LASTEXITCODE -ne 0) {
             Write-Host "O git pull falhou (sem internet, conflito ou alteracao local?)." -ForegroundColor Yellow
             if (-not (Perguntar-SimNao "Continuar mesmo assim, com o codigo atual?" $true)) {
@@ -238,7 +251,9 @@ if (-not (Test-Path $envFile)) {
         $utf8SemBom = New-Object System.Text.UTF8Encoding($false)
         $conteudo = [System.IO.File]::ReadAllText($envFile, [System.Text.Encoding]::UTF8)
         if ($conteudo -match '(?m)^PLATFORM_ADMIN_EMAILS=.*$') {
-            $conteudo = $conteudo -replace '(?m)^PLATFORM_ADMIN_EMAILS=.*$', "PLATFORM_ADMIN_EMAILS=$emailAdmin"
+            # $ no e-mail e padrao de substituicao do -replace: escapa.
+            $emailSeguro = $emailAdmin.Replace('$', '$$')
+            $conteudo = $conteudo -replace '(?m)^PLATFORM_ADMIN_EMAILS=.*$', "PLATFORM_ADMIN_EMAILS=$emailSeguro"
         } else {
             $conteudo = $conteudo.TrimEnd() + "`r`nPLATFORM_ADMIN_EMAILS=$emailAdmin`r`n"
         }
@@ -248,6 +263,40 @@ if (-not (Test-Path $envFile)) {
         Write-Host "Sem e-mail por enquanto. Para virar admin depois, edite PLATFORM_ADMIN_EMAILS em services\api\.env e reinicie a API." -ForegroundColor Yellow
     }
 }
+
+# JWT_SECRET forte e unico desta maquina. O .env nasce de uma copia do
+# .env.example, cujo segredo e publico/conhecido: com a API aberta na
+# rede local (HOST 0.0.0.0), qualquer aparelho da rede poderia forjar
+# token de login. Se o segredo atual for curto ou o do exemplo, gera
+# um aleatorio de 32 bytes e grava no .env (sessoes abertas caem, e so
+# entrar de novo). Segredo forte ja definido nao e tocado.
+function Garantir-JwtForte {
+    param([string]$Caminho)
+    if (-not (Test-Path $Caminho)) { return }
+    $utf8SemBom = New-Object System.Text.UTF8Encoding($false)
+    $conteudo = [System.IO.File]::ReadAllText(
+        $Caminho, [System.Text.Encoding]::UTF8)
+    $atual = ""
+    if ($conteudo -match '(?m)^JWT_SECRET=(.*)$') {
+        $atual = $matches[1].Trim().Trim('"').Trim("'")
+    }
+    $fraco = ($atual.Length -lt 32) -or
+        ($atual -match '(?i)dev|test|sandbox|exemplo|example|troque|change|placeholder|nao-usar')
+    if (-not $fraco) { return }
+    $bytes = New-Object byte[] 32
+    $rng = New-Object System.Security.Cryptography.RNGCryptoServiceProvider
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    $novo = -join ($bytes | ForEach-Object { $_.ToString("x2") })
+    if ($conteudo -match '(?m)^JWT_SECRET=.*$') {
+        $conteudo = $conteudo -replace '(?m)^JWT_SECRET=.*$',
+            "JWT_SECRET=$novo"
+    } else {
+        $conteudo = $conteudo.TrimEnd() + "`r`nJWT_SECRET=$novo`r`n"
+    }
+    [System.IO.File]::WriteAllText($Caminho, $conteudo, $utf8SemBom)
+    Write-Host "Gerei um JWT_SECRET forte e unico no services\api\.env (o do exemplo e conhecido; nao compartilhe esse arquivo)." -ForegroundColor Yellow
+}
+Garantir-JwtForte $envFile
 
 # Carrega o .env neste processo (migrate e leitura da DATABASE_URL)
 Carregar-Env $envFile
@@ -263,8 +312,20 @@ foreach ($alvo in @(
         Write-Host ""
         Write-Host "Instalando dependencias do $($alvo.Nome) (npm install) - pode demorar na primeira vez..."
         Push-Location $alvo.Pasta
-        & npm install
-        $exitNpm = $LASTEXITCODE
+        if (Test-Path "package-lock.json") {
+            # npm ci instala EXATAMENTE o package-lock (com integridade),
+            # sem resolver versao nova na hora: reproduzivel e auditavel.
+            & npm ci
+            $exitNpm = $LASTEXITCODE
+            if ($exitNpm -ne 0) {
+                Write-Host "npm ci falhou (lock fora de sincronia?); tentando npm install como reserva..." -ForegroundColor Yellow
+                & npm install
+                $exitNpm = $LASTEXITCODE
+            }
+        } else {
+            & npm install
+            $exitNpm = $LASTEXITCODE
+        }
         Pop-Location
         if ($exitNpm -ne 0) {
             Erro-E-Sair "O npm install do $($alvo.Nome) falhou (veja o erro acima). Confira a internet e rode o iniciador de novo."
@@ -285,9 +346,10 @@ $dbUsuario = "pdv"
 $dbNome = "pdv"
 $dbPorta = 5432
 if ($env:DATABASE_URL -match '^postgres(?:ql)?://([^:]+):[^@]*@([^:/]+)(?::(\d+))?/([^?\s]+)') {
-    $dbUsuario = $matches[1]
+    # So aceita nome simples: esses valores viram argumento do pg_isready.
+    if ($matches[1] -match '^[A-Za-z0-9_-]+$') { $dbUsuario = $matches[1] }
     if ($matches[3]) { $dbPorta = [int]$matches[3] }
-    $dbNome = $matches[4]
+    if ($matches[4] -match '^[A-Za-z0-9_-]+$') { $dbNome = $matches[4] }
 }
 
 Write-Host "Esperando o banco ficar pronto (porta $dbPorta)..."
@@ -407,7 +469,10 @@ function Iniciar-Servico {
         $argumentos.RedirectStandardError = $logErr
     }
     $processo = Start-Process @argumentos
-    Set-Content -Path $pidFile -Value $processo.Id -Encoding ASCII
+    # PID + horario de inicio: o parar confere os dois, para nunca
+    # encerrar um processo estranho que reusou o numero do PID.
+    $inicio = $processo.StartTime.ToUniversalTime().Ticks
+    Set-Content -Path $pidFile -Value "$($processo.Id);$inicio" -Encoding ASCII
     Write-Host "$Nome subindo em segundo plano (PID $($processo.Id), log em logs\$Base.log)."
     return $processo
 }
@@ -443,17 +508,19 @@ if ($apiJaNoAr) {
     Write-Host "A API ja esta respondendo em $apiHealth - reaproveitando." -ForegroundColor Yellow
     Write-Host "(Atualizou o codigo? Rode o parar-olho-certo.bat e o iniciador de novo.)"
 } else {
-    $procApi = Iniciar-Servico "API" $apiDir "api" "npx tsx src/server.ts"
+    # Binario local direto (sem npx): npx poderia baixar pacote da rede
+    # se o binario faltasse; aqui so roda o que o npm ci instalou.
+    $procApi = Iniciar-Servico "API" $apiDir "api" ".\node_modules\.bin\tsx.cmd src\server.ts"
 }
 if ($webJaNoAr) {
     Write-Host "O web ja esta respondendo em $webUrl - reaproveitando." -ForegroundColor Yellow
 } else {
-    $procWeb = Iniciar-Servico "Web" $webDir "web" "npx vite --host --port 5173"
+    $procWeb = Iniciar-Servico "Web" $webDir "web" ".\node_modules\.bin\vite.cmd --host --port 5173"
 }
 if ($adminJaNoAr) {
     Write-Host "O painel master ja esta respondendo em $adminUrl - reaproveitando." -ForegroundColor Yellow
 } else {
-    $procAdmin = Iniciar-Servico "Painel master" $adminDir "admin" "npx vite --host --port 5174"
+    $procAdmin = Iniciar-Servico "Painel master" $adminDir "admin" ".\node_modules\.bin\vite.cmd --host --port 5174"
 }
 
 # So abre o navegador com API e web respondendo de verdade. Se um dos

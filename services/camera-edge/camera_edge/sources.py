@@ -92,6 +92,13 @@ class OpenCvFrameSource:
             raise ValueError(
                 "fonte de vídeo exige caminho do arquivo ou URL RTSP "
                 "na config local da câmera")
+        if "://" in source and not source.lower().startswith(
+                ("rtsp://", "rtsps://")):
+            # OpenCV/FFmpeg abriria http/file/etc. da config: só RTSP
+            # (ou caminho de arquivo local, sem esquema) é aceito.
+            raise ValueError(
+                "fonte de vídeo com esquema não suportado: use "
+                "rtsp://... ou caminho de arquivo local")
         try:
             import cv2
         except ImportError as exc:
@@ -106,6 +113,14 @@ class OpenCvFrameSource:
 
     def open(self) -> None:
         capture = self._cv2.VideoCapture(self.source)
+        # Timeout de abertura/leitura (quando o backend suporta): sem
+        # isso uma câmera travada congela o laço e o heartbeat junto.
+        for prop, ms in (("CAP_PROP_OPEN_TIMEOUT_MSEC", 5000),
+                         ("CAP_PROP_READ_TIMEOUT_MSEC", 5000)):
+            try:
+                capture.set(getattr(self._cv2, prop), ms)
+            except Exception:
+                pass
         if not capture.isOpened():
             capture.release()
             raise ConnectionError(

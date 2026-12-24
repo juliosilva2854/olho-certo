@@ -34,11 +34,13 @@ import {
 } from "../lib";
 import { alertMessage, useTenantEvents } from "../realtime";
 import {
+  anonymizeDeliveryCustomer,
   assignDeliveryCourier,
   createCourier,
   createDeliveryPublicToken,
   createPrintJob,
   deliveryOrderAction,
+  exportDeliveryCustomer,
   getDeliveryChannels,
   listCouriers,
   listDeliveryCustomers,
@@ -450,7 +452,9 @@ export function DeliveryPage() {
           onChanged={() => void load()}
         />
       )}
-      {tab === "customers" && <CustomersTab tenantId={tenantId} />}
+      {tab === "customers" && (
+        <CustomersTab tenantId={tenantId} writable={writable} />
+      )}
 
       {rejecting && (
         <Modal title="Recusar pedido" onClose={() => setRejecting(null)}>
@@ -1448,10 +1452,56 @@ function CourierModal({
 
 // ---- Clientes ----
 
-function CustomersTab({ tenantId }: { tenantId: string }) {
+function CustomersTab({
+  tenantId, writable,
+}: {
+  tenantId: string;
+  /** Dono/gerente: pode exportar/anonimizar dados do cliente (LGPD). */
+  writable: boolean;
+}) {
+  const toast = useToast();
   const [customers, setCustomers] = useState<DeliveryCustomer[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
+  const [anonymizing, setAnonymizing] =
+    useState<DeliveryCustomer | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  async function handleExport(customer: DeliveryCustomer) {
+    setBusyId(customer.id);
+    try {
+      const data = await exportDeliveryCustomer(tenantId, customer.id);
+      const url = URL.createObjectURL(new Blob(
+        [JSON.stringify(data, null, 2)],
+        { type: "application/json;charset=utf-8" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `cliente-${customer.id}.json`;
+      link.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast("success", "Dados do cliente exportados (JSON).");
+    } catch (err) {
+      toast("error", errorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function handleAnonymize() {
+    if (!anonymizing) return;
+    setBusyId(anonymizing.id);
+    try {
+      await anonymizeDeliveryCustomer(tenantId, anonymizing.id);
+      toast("success",
+        "Cliente anonimizado: nome, telefone e endereço removidos.");
+      setAnonymizing(null);
+      await load();
+    } catch (err) {
+      toast("error", errorMessage(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -1522,6 +1572,26 @@ function CustomersTab({ tenantId }: { tenantId: string }) {
                         .join(" · ") || "Sem contato cadastrado"}
                     </span>
                   </div>
+                  {writable && (
+                    <div className="page-actions">
+                      <button
+                        type="button"
+                        className="button button-ghost button-small"
+                        disabled={busyId !== null}
+                        onClick={() => void handleExport(customer)}
+                      >
+                        Exportar dados
+                      </button>
+                      <button
+                        type="button"
+                        className="button button-ghost button-small"
+                        disabled={busyId !== null}
+                        onClick={() => setAnonymizing(customer)}
+                      >
+                        Anonimizar
+                      </button>
+                    </div>
+                  )}
                   <div className="delivery-customer-stats">
                     {customer.ordersCount !== null && (
                       <span className="badge badge-status">
@@ -1538,6 +1608,21 @@ function CustomersTab({ tenantId }: { tenantId: string }) {
             </ul>
           )}
         </>
+      )}
+      {anonymizing && (
+        <ConfirmDialog
+          title="Anonimizar cliente"
+          message={
+            `Remover nome, telefone e endereço de “${anonymizing.name}” ` +
+            "e dos pedidos dele? Isso é irreversível (LGPD). " +
+            "Valores e histórico de vendas continuam nos relatórios."
+          }
+          confirmLabel="Anonimizar"
+          busyLabel="Anonimizando…"
+          busy={busyId !== null}
+          onConfirm={() => void handleAnonymize()}
+          onClose={() => setAnonymizing(null)}
+        />
       )}
     </section>
   );

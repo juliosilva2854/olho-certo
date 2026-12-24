@@ -21,14 +21,31 @@ function Parar-PeloPid {
     param([string]$Nome, [string]$Base)
     $pidFile = Join-Path $logDir "$Base.pid"
     if (-not (Test-Path $pidFile)) { return $false }
-    $pidSalvo = (Get-Content $pidFile -ErrorAction SilentlyContinue |
+    $linhaPid = (Get-Content $pidFile -ErrorAction SilentlyContinue |
         Select-Object -First 1)
     Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
-    if ("$pidSalvo" -notmatch '^\d+$') { return $false }
+    # Formato novo: "PID;horario-de-inicio". Confere os dois antes de
+    # encerrar: numero de PID e reusado pelo Windows, e matar pelo
+    # numero sozinho podia encerrar programa de outra pessoa.
+    $partes = "$linhaPid" -split ';'
+    $pidSalvo = $partes[0].Trim()
+    if ($pidSalvo -notmatch '^\d+$') { return $false }
     $processo = Get-Process -Id ([int]$pidSalvo) -ErrorAction SilentlyContinue
     if (-not $processo) {
         Write-Host "$Nome ja estava parado (PID $pidSalvo nao existe mais)."
         return $true
+    }
+    if ($partes.Count -ge 2 -and $partes[1].Trim() -match '^\d+$') {
+        $inicioSalvo = [long]$partes[1].Trim()
+        $inicioReal = $processo.StartTime.ToUniversalTime().Ticks
+        if ([Math]::Abs($inicioReal - $inicioSalvo) -gt 20000000) {
+            Write-Host "$Nome : o PID $pidSalvo agora e de outro processo (comecou em outro horario). Nao vou encerrar nada por ele." -ForegroundColor Yellow
+            return $false
+        }
+    } elseif ($processo.ProcessName -notin @("cmd", "node")) {
+        # Arquivo antigo (so o numero): so encerra se parecer o servico.
+        Write-Host "$Nome : o PID $pidSalvo e do processo '$($processo.ProcessName)', nao parece o Olho Certo. Nao vou encerrar." -ForegroundColor Yellow
+        return $false
     }
     Write-Host "Encerrando $Nome (PID $pidSalvo e processos filhos)..."
     & taskkill.exe /PID $pidSalvo /T /F 2>$null | Out-Null

@@ -1651,6 +1651,7 @@ function ZoneEditorSection({
               <img
                 className="zone-snapshot"
                 src={snapshotUrl}
+                referrerPolicy="no-referrer"
                 alt=""
                 decoding="async"
                 draggable={false}

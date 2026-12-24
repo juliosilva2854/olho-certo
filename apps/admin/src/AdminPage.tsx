@@ -622,6 +622,7 @@ function TenantDetailModal({
   const [noteBody, setNoteBody] = useState("");
   const [confirm, setConfirm] = useState<
     "suspend" | "cancel-subscription" | null>(null);
+  const [noteToDelete, setNoteToDelete] = useState<string | null>(null);
   const [view, setView] = useState<ImpersonationView | null>(null);
 
   const load = useCallback(async () => {
@@ -925,9 +926,7 @@ function TenantDetailModal({
                       type="button"
                       className="button button-small button-ghost"
                       disabled={busy !== null}
-                      onClick={() => void act(`note-${note.id}`, async () => {
-                        await deleteTenantNote(tenantId, note.id);
-                      }, "Nota excluída.")}
+                      onClick={() => setNoteToDelete(note.id)}
                     >
                       Excluir
                     </button>
@@ -1034,6 +1033,22 @@ function TenantDetailModal({
             </button>
           </div>
 
+          {noteToDelete && (
+            <ConfirmDialog
+              title="Excluir nota interna"
+              message="Excluir esta nota interna? Não dá para desfazer."
+              confirmLabel="Excluir nota"
+              busyLabel="Excluindo…"
+              busy={busy !== null}
+              onConfirm={() => void act(
+                `note-${noteToDelete}`,
+                async () => {
+                  await deleteTenantNote(tenantId, noteToDelete);
+                  setNoteToDelete(null);
+                }, "Nota excluída.")}
+              onClose={() => setNoteToDelete(null)}
+            />
+          )}
           {confirm === "suspend" && (
             <ConfirmDialog
               title="Suspender estabelecimento"

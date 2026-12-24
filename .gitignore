@@ -11,3 +11,12 @@ __pycache__/
 *.log
 coverage/
 logs/
+*.pid
+# Config local do camera-edge: tem token do edge e URL RTSP com
+# credencial da câmera — nunca commitar (o exemplo é config.example.json).
+services/camera-edge/config.json
+# Chaves/certificados locais, se um dia existirem na árvore.
+*.pem
+*.key
+*.p12
+*.pfx
