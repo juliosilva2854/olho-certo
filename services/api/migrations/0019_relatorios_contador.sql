@@ -66,9 +66,9 @@ ALTER TABLE tenant_settings
     CHECK (discount_reason_threshold_cents IS NULL
            OR discount_reason_threshold_cents >= 0);
 
--- Índices p/ os relatórios por período (fechamento/cancelamento).
-CREATE INDEX orders_tenant_closed_idx
-  ON orders (tenant_id, closed_at) WHERE status = 'closed';
+-- Índices p/ os relatórios por período (cancelamento). O de
+-- fechamento (orders_tenant_closed_idx) já existe desde a 0006 —
+-- recriá-lo aqui quebrava a migration com 42P07 no banco real.
 CREATE INDEX orders_tenant_cancelled_idx
   ON orders (tenant_id, cancelled_at) WHERE status = 'cancelled';
 CREATE INDEX order_items_cancelled_idx
