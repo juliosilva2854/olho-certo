@@ -38,11 +38,23 @@ export interface Membership {
   userId: string;
   role: Role;
   createdAt: Date;
+  /** Login por PIN (0012): só hash scrypt + lookup HMAC, nunca claro. */
+  pinHash?: string | null;
+  pinLookup?: string | null;
+  pinFailedAttempts?: number;
+  pinLockedUntil?: Date | null;
 }
 export interface MemberView {
   user: { id: string; email: string; name: string };
   role: Role;
   createdAt: Date;
+  /** Tem PIN de terminal definido? (o PIN em si nunca é exposto) */
+  hasPin: boolean;
+}
+/** Membro localizado pelo PIN (login de terminal). */
+export interface PinMember {
+  user: User;
+  membership: Membership;
 }
 export interface RefreshTokenRecord {
   id: string;
@@ -944,6 +956,8 @@ export interface TenantSettings {
   suggestedTipPercent: number | null;
   /** Modo do cardápio digital da casa (0011). */
   menuMode: MenuMode;
+  /** Bloqueio da sessão de PIN por inatividade, min (0012; 0=nunca). */
+  pinAutoLockMinutes: number;
   updatedAt: Date;
 }
 /** Patch parcial: undefined não mexe; null limpa (onde aceito). */
@@ -972,6 +986,7 @@ export const tenantSettingsDefaults = (
   accentColor: "verde", defaultTheme: "auto", density: "comfortable",
   serviceFeePercent: 10, qrMessage: null, showServiceFee: true,
   suggestedTipPercent: null, menuMode: "collective",
+  pinAutoLockMinutes: 5,
 });
 export const userPreferencesDefaults = (
   userId: string,
@@ -1556,6 +1571,26 @@ export interface Store {
   ): Promise<boolean>;
   removeMember(tenantId: string, userId: string): Promise<boolean>;
   countOwners(tenantId: string): Promise<number>;
+  /**
+   * Define/troca o PIN do membro. 'duplicate' = outro membro do
+   * tenant já usa esse PIN (único por tenant p/ identificar a pessoa).
+   */
+  setMemberPin(
+    tenantId: string, userId: string, pinHash: string, pinLookup: string,
+  ): Promise<"ok" | "duplicate" | "not_found">;
+  /** Desativa o PIN do membro (false = membro inexistente). */
+  clearMemberPin(tenantId: string, userId: string): Promise<boolean>;
+  /** Localiza o membro pelo lookup HMAC do PIN neste tenant. */
+  findMemberByPinLookup(
+    tenantId: string, pinLookup: string,
+  ): Promise<PinMember | null>;
+  /** Registra falha/sucesso de PIN (contador + trava temporária). */
+  registerPinAttempt(
+    tenantId: string, userId: string, success: boolean,
+    lockedUntil: Date | null,
+  ): Promise<void>;
+  /** Tenant pelo slug (tela do terminal escolhe o estabelecimento). */
+  getTenantBySlug(slug: string): Promise<Tenant | null>;
   createRefreshToken(
     userId: string,
     tokenHash: string,

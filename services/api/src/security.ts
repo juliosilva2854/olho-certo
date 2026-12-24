@@ -52,15 +52,27 @@ export async function verifyPassword(
 const b64url = (data: Buffer | string) =>
   Buffer.from(data).toString("base64url");
 
+export interface AccessTokenClaims {
+  userId: string;
+  /** "pin" = sessao curta de terminal, presa a um tenant. */
+  authMethod: "password" | "pin";
+  tenantId?: string;
+}
+
 export function signAccessToken(
   userId: string,
   secret: string,
   ttlSeconds: number,
   now = Math.floor(Date.now() / 1000),
+  extra: { authMethod?: "password" | "pin"; tenantId?: string } = {},
 ): string {
   const header = b64url(JSON.stringify({ alg: "HS256", typ: "JWT" }));
   const payload = b64url(
-    JSON.stringify({ sub: userId, iat: now, exp: now + ttlSeconds }),
+    JSON.stringify({
+      sub: userId, iat: now, exp: now + ttlSeconds,
+      ...(extra.authMethod ? { amr: extra.authMethod } : {}),
+      ...(extra.tenantId ? { tid: extra.tenantId } : {}),
+    }),
   );
   const signature = createHmac("sha256", secret)
     .update(`${header}.${payload}`)
@@ -72,7 +84,7 @@ export function verifyAccessToken(
   token: string,
   secret: string,
   now = Math.floor(Date.now() / 1000),
-): { userId: string } | null {
+): AccessTokenClaims | null {
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   const [header, payload, signature] = parts as [string, string, string];
@@ -85,11 +97,15 @@ export function verifyAccessToken(
   try {
     const claims = JSON.parse(
       Buffer.from(payload, "base64url").toString("utf8"),
-    ) as { sub?: unknown; exp?: unknown };
+    ) as { sub?: unknown; exp?: unknown; amr?: unknown; tid?: unknown };
     if (typeof claims.sub !== "string" || typeof claims.exp !== "number")
       return null;
     if (claims.exp <= now) return null;
-    return { userId: claims.sub };
+    return {
+      userId: claims.sub,
+      authMethod: claims.amr === "pin" ? "pin" : "password",
+      tenantId: typeof claims.tid === "string" ? claims.tid : undefined,
+    };
   } catch {
     return null;
   }
@@ -214,4 +230,18 @@ export function verifyImpersonationToken(
   } catch {
     return null;
   }
+}
+
+/**
+ * Índice do PIN por tenant: HMAC com o segredo do servidor. Permite
+ * achar a pessoa só pelo PIN (único no tenant) sem guardar o PIN em
+ * claro nem varrer hashes scrypt. Trocar o segredo invalida os
+ * lookups (o dono redefine os PINs); o hash scrypt continua válido.
+ */
+export function pinLookup(
+  tenantId: string, pin: string, secret: string,
+): string {
+  return createHmac("sha256", secret)
+    .update(`pin:${tenantId}:${pin}`)
+    .digest("hex");
 }

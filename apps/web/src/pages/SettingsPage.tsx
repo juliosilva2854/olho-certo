@@ -5,6 +5,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { errorMessage } from "../api";
+import { publicUrl } from "../public-url";
 import { useAuth } from "../auth";
 import {
   ErrorState,
@@ -68,6 +69,7 @@ export function SettingsPage() {
   // Formulário de operação (taxa/gorjeta).
   const [serviceFee, setServiceFee] = useState("10");
   const [suggestedTip, setSuggestedTip] = useState("0");
+  const [pinAutoLock, setPinAutoLock] = useState("5");
   const [operationError, setOperationError] = useState<string | null>(null);
 
   // Folha de QRs das mesas p/ imprimir (0011).
@@ -86,6 +88,7 @@ export function SettingsPage() {
     setQrMessage(settings.qrMessage ?? "");
     setServiceFee(formatPercentInput(settings.serviceFeePercent));
     setSuggestedTip(formatPercentInput(settings.suggestedTipPercent));
+    setPinAutoLock(String(settings.pinAutoLockMinutes ?? 5));
   }, [settings]);
 
   if (!activeTenant) return null;
@@ -157,10 +160,19 @@ export function SettingsPage() {
     if (tip === null || tip > 100) {
       return setOperationError("Gorjeta sugerida inválida — use de 0 a 100%.");
     }
+    const lockMinutes = Number(pinAutoLock);
+    if (!Number.isInteger(lockMinutes) || lockMinutes < 0 || lockMinutes > 60) {
+      return setOperationError(
+        "Bloqueio do PIN inválido — use de 0 (nunca) a 60 minutos.");
+    }
     setOperationError(null);
     await saveTenant(
       "operation",
-      { serviceFeePercent: fee, suggestedTipPercent: tip },
+      {
+        serviceFeePercent: fee,
+        suggestedTipPercent: tip,
+        pinAutoLockMinutes: lockMinutes,
+      },
       "Operação atualizada. A taxa padrão já vale no próximo fechamento.",
     );
   }
@@ -176,7 +188,7 @@ export function SettingsPage() {
       for (const entry of result.tables) {
         if (!entry.path) continue;
         images[entry.tableId] = await mod.default.toDataURL(
-          `${window.location.origin}${entry.path}`,
+          await publicUrl(entry.path),
           { width: 480, margin: 2,
             color: { dark: "#2e2a24", light: "#ffffff" } });
       }
@@ -430,6 +442,20 @@ export function SettingsPage() {
                     <small>Mostrada ao cliente no cardápio QR. 0 = não sugerir.</small>
                   </label>
                 </div>
+                <label className="field">
+                  <span>Bloqueio automático do PIN (minutos)</span>
+                  <input
+                    value={pinAutoLock}
+                    onChange={(e) =>
+                      setPinAutoLock(e.target.value.replace(/\D/g, ""))}
+                    inputMode="numeric"
+                    placeholder="5"
+                  />
+                  <small>
+                    No terminal da equipe, a sessão de PIN bloqueia
+                    sozinha após esse tempo sem uso. 0 = nunca.
+                  </small>
+                </label>
                 <Switch
                   label="Mostrar a taxa de serviço"
                   hint="Exibe a taxa no cardápio QR e já a inclui no fechamento."

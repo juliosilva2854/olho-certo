@@ -5,7 +5,7 @@ import { MemoryStore } from "../src/memory-store.js";
 
 type App = ReturnType<typeof buildApp>;
 
-function setup(config: { corsOrigins?: string[] } = {}) {
+function setup(config: { corsOrigins?: string[]; nodeEnv?: string } = {}) {
   const store = new MemoryStore();
   const app = buildApp(store, {
     jwtSecret: "segredo-de-teste-com-32-caracteres!!",
@@ -566,8 +566,12 @@ test("CORS: preflight e resposta para origem liberada; outras sem header", async
   });
   assert.equal(evilReal.headers["access-control-allow-origin"], undefined);
 
-  // Lista customizada substitui o padrão.
-  const { app: custom } = setup({ corsOrigins: ["https://app.exemplo.com"] });
+  // Lista customizada substitui o padrão em produção. (Fora de
+  // produção, origens da rede local são liberadas automaticamente —
+  // ver rede-local.test.ts.)
+  const { app: custom } = setup({
+    corsOrigins: ["https://app.exemplo.com"], nodeEnv: "production",
+  });
   const customPreflight = await custom.inject({
     method: "OPTIONS", url: "/health",
     headers: {

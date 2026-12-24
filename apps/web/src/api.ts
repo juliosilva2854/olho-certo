@@ -1,6 +1,6 @@
 // Cliente da API do Olho Certo.
 //
-// - Base: VITE_API_URL (padrão http://localhost:3333).
+// - Base: VITE_API_URL ou o mesmo host do web na porta 3333 (rede local).
 // - Tokens em localStorage; access token vai no header Authorization.
 // - Ao receber 401 numa rota autenticada, tenta UM refresh (rotativo) e
 //   repete a requisição uma vez. Requisições simultâneas compartilham o
@@ -10,10 +10,28 @@
 // - Erros da API vêm como { error: { code, message } } e viram ApiError
 //   com a mensagem já amigável para exibir na tela.
 
-export const API_URL = (
-  (import.meta.env.VITE_API_URL as string | undefined) ??
-  "http://localhost:3333"
-).replace(/\/+$/, "");
+/**
+ * Base da API. VITE_API_URL explícita manda; sem ela, deriva do
+ * endereço em que o web foi aberto: aberto pelo IP da rede
+ * (http://192.168.x.x:5173, celular/outro PC), a API é o mesmo IP na
+ * porta 3333. Antes era "localhost" fixo — no celular isso apontava
+ * para o próprio celular e "a API não comunicava".
+ */
+export function resolveApiUrl(
+  configured: string | undefined,
+  hostname: string,
+  protocol: string,
+): string {
+  if (configured) return configured.replace(/\/+$/, "");
+  const host = hostname || "localhost";
+  return `${protocol === "https:" ? "https" : "http"}://${host}:3333`;
+}
+
+export const API_URL = resolveApiUrl(
+  import.meta.env.VITE_API_URL as string | undefined,
+  typeof window !== "undefined" ? window.location.hostname : "",
+  typeof window !== "undefined" ? window.location.protocol : "http:",
+);
 
 const ACCESS_KEY = "olho-certo.accessToken";
 const REFRESH_KEY = "olho-certo.refreshToken";
@@ -74,6 +92,12 @@ export function getRefreshToken(): string | null {
 export function setTokens(accessToken: string, refreshToken: string): void {
   localStorage.setItem(ACCESS_KEY, accessToken);
   localStorage.setItem(REFRESH_KEY, refreshToken);
+}
+
+/** Sessão de PIN: só access token curto, sem refresh. */
+export function setAccessTokenOnly(accessToken: string): void {
+  localStorage.setItem(ACCESS_KEY, accessToken);
+  localStorage.removeItem(REFRESH_KEY);
 }
 
 export function clearTokens(): void {
@@ -246,25 +270,6 @@ export async function apiText(path: string): Promise<string> {
  * Normaliza respostas de lista: aceita array direto ou objeto com a chave
  * do recurso ({ categories: [...] }), { items: [...] } ou { data: [...] }.
  */
-/**
- * GET com um token específico (impersonação somente-leitura do
- * painel da plataforma): não usa nem altera os tokens da sessão.
- */
-export async function apiWithToken<T>(path: string, token: string): Promise<T> {
-  const res = await fetch(`${API_URL}${path}`, {
-    headers: { authorization: `Bearer ${token}` },
-  });
-  const data: unknown = await res.json().catch(() => null);
-  if (!res.ok) {
-    const error = (data as { error?: { code?: string; message?: string } } | null)
-      ?.error;
-    throw new ApiError(
-      res.status, error?.code ?? "error",
-      error?.message ?? "Algo deu errado. Tente novamente.");
-  }
-  return data as T;
-}
-
 export function unwrapList<T>(data: unknown, key: string): T[] {
   if (Array.isArray(data)) return data as T[];
   if (data && typeof data === "object") {

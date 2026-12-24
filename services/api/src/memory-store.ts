@@ -209,7 +209,7 @@ export class MemoryStore implements Store {
         const u = this.users.get(m.userId)!;
         return {
           user: { id: u.id, email: u.email, name: u.name },
-          role: m.role, createdAt: m.createdAt,
+          role: m.role, createdAt: m.createdAt, hasPin: Boolean(m.pinHash),
         };
       })
       .sort((a, b) => a.user.name.localeCompare(b.user.name));
@@ -226,7 +226,7 @@ export class MemoryStore implements Store {
     this.memberships.push(membership);
     return {
       user: { id: user.id, email: user.email, name: user.name },
-      role, createdAt: membership.createdAt,
+      role, createdAt: membership.createdAt, hasPin: false,
     };
   }
 
@@ -243,6 +243,59 @@ export class MemoryStore implements Store {
       (m) => !(m.tenantId === tenantId && m.userId === userId),
     );
     return this.memberships.length < before;
+  }
+
+  async setMemberPin(
+    tenantId: string, userId: string, pinHash: string, pinLookup: string,
+  ) {
+    const m = await this.getMembership(tenantId, userId);
+    if (!m) return "not_found" as const;
+    const duplicate = this.memberships.some(
+      (other) => other.tenantId === tenantId &&
+        other.userId !== userId && other.pinLookup === pinLookup);
+    if (duplicate) return "duplicate" as const;
+    m.pinHash = pinHash;
+    m.pinLookup = pinLookup;
+    m.pinFailedAttempts = 0;
+    m.pinLockedUntil = null;
+    return "ok" as const;
+  }
+
+  async clearMemberPin(tenantId: string, userId: string) {
+    const m = await this.getMembership(tenantId, userId);
+    if (!m) return false;
+    m.pinHash = null;
+    m.pinLookup = null;
+    m.pinFailedAttempts = 0;
+    m.pinLockedUntil = null;
+    return true;
+  }
+
+  async findMemberByPinLookup(tenantId: string, pinLookup: string) {
+    const m = this.memberships.find(
+      (x) => x.tenantId === tenantId && x.pinLookup === pinLookup);
+    if (!m) return null;
+    const user = this.users.get(m.userId);
+    return user ? { user, membership: m } : null;
+  }
+
+  async registerPinAttempt(
+    tenantId: string, userId: string, success: boolean,
+    lockedUntil: Date | null,
+  ) {
+    const m = await this.getMembership(tenantId, userId);
+    if (!m) return;
+    if (success) {
+      m.pinFailedAttempts = 0;
+      m.pinLockedUntil = null;
+    } else {
+      m.pinFailedAttempts = (m.pinFailedAttempts ?? 0) + 1;
+      m.pinLockedUntil = lockedUntil;
+    }
+  }
+
+  async getTenantBySlug(slug: string) {
+    return [...this.tenants.values()].find((t) => t.slug === slug) ?? null;
   }
 
   async countOwners(tenantId: string) {
@@ -1749,7 +1802,7 @@ export class MemoryStore implements Store {
       tenantId, displayName: null, logoUrl: null, accentColor: "verde",
       defaultTheme: "auto", density: "comfortable", serviceFeePercent: 10,
       qrMessage: null, showServiceFee: true, suggestedTipPercent: null,
-      menuMode: "collective" as const,
+      menuMode: "collective" as const, pinAutoLockMinutes: 5,
       ...existing, ...cleanPatch(patch), updatedAt: now,
     };
     this.tenantSettings.set(tenantId, settings);

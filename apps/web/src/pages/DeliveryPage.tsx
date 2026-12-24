@@ -6,6 +6,7 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { errorMessage } from "../api";
+import { publicUrl } from "../public-url";
 import { useAuth } from "../auth";
 import {
   ConfirmDialog,
@@ -812,12 +813,12 @@ function ChannelsTab({
     try {
       const result = await createDeliveryPublicToken(tenantId);
       const link =
-        result.url ??
-        (result.path
-          ? `${window.location.origin}${result.path.startsWith("/") ? "" : "/"}${result.path}`
+        result.path
+          ? await publicUrl(result.path)
           : result.token
-            ? `${window.location.origin}/delivery/${encodeURIComponent(result.token)}`
-            : null);
+            ? await publicUrl(
+                `/delivery/${encodeURIComponent(result.token)}`)
+            : result.url ?? null;
       if (!link) {
         toast("error", "A API não retornou o link. Tente gerar de novo.");
         return;

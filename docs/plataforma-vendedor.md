@@ -1,12 +1,31 @@
-# Plataforma — painel do vendedor (admin completo)
+# Painel master — plataforma do desenvolvedor/vendedor
 
 Visão do dono do SaaS sobre o Olho Certo, entregue sobre o admin
-básico da fase 5 (migration `0010_platform_billing.sql`). Acesso só
-para `users.platform_role = 'admin'` (bootstrap por
-`PLATFORM_ADMIN_EMAILS`, como antes); qualquer outro usuário
-autenticado — inclusive dono de estabelecimento — recebe **404** em
-todas as rotas `/admin/*`. No web, o item de menu **Plataforma**
-(selo "Vendedor") só aparece para admin.
+básico da fase 5 (migration `0010_platform_billing.sql`).
+
+**É uma plataforma separada do sistema do cliente** (`apps/admin`,
+porta **5174** em dev), não uma aba dentro dele: login próprio,
+sessão própria e bundle próprio — o app do cliente (`apps/web`,
+5173) não contém código, menu nem chamadas `/admin/*` do painel.
+Acesso só para `users.platform_role = 'admin'` (bootstrap por
+`PLATFORM_ADMIN_EMAILS` no `.env` da API); conta que não é admin é
+recusada já no login do painel, sem ver tela nenhuma, e qualquer
+outro usuário autenticado — inclusive dono de estabelecimento —
+recebe **404** em todas as rotas `/admin/*` da API.
+
+Local: o `iniciar-olho-certo.bat` sobe os três (API 3333, cliente
+5173, master 5174) em segundo plano e mostra os endereços em
+`localhost` e no IP da rede. Manual: `cd apps/admin && npm install
+&& npm run dev`.
+
+**Hospedagem depois (subdomínios):** publique cada front no seu
+endereço — ex. `app.olhocerto.com.br` (cliente, `apps/web`),
+`admin.olhocerto.com.br` (master, `apps/admin`) e
+`api.olhocerto.com.br` (API) — com `VITE_API_URL` apontando p/ a
+API nos dois fronts, `CORS_ORIGINS` da API listando os dois domínios
+e `PUBLIC_BASE_URL=https://app.olhocerto.com.br` p/ os links
+gerados. O master pode ainda ficar atrás de VPN/IP allowlist: ele
+não precisa ser público para o cliente funcionar.
 
 > **Cobrança simulada (sandbox).** Nenhum gateway real está
 > conectado: faturas, Pix/boleto/cartão e webhook são fictícios e

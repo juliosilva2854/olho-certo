@@ -31,10 +31,8 @@ import { initials } from "./lib";
 import { AuthPage } from "./pages/AuthPage";
 
 // Telas pesadas sob demanda (code-splitting por rota): quem abre o
-// PDV não baixa Câmeras/Admin/Financeiro junto, e o chunk inicial
+// PDV não baixa Câmeras/Financeiro junto, e o chunk inicial
 // fica bem abaixo do aviso de 500 kB do Vite.
-const AdminPage = lazy(() =>
-  import("./pages/AdminPage").then((m) => ({ default: m.AdminPage })));
 const CamerasPage = lazy(() =>
   import("./pages/CamerasPage").then((m) => ({ default: m.CamerasPage })));
 const CashPage = lazy(() =>
@@ -84,8 +82,7 @@ export type Page =
   | "cash"
   | "team"
   | "integrations"
-  | "settings"
-  | "admin";
+  | "settings";
 
 interface NavItem {
   page: Page;
@@ -125,19 +122,15 @@ const NAV_GROUPS: NavGroup[] = [
   },
 ];
 
-const ADMIN_ITEM: NavItem = {
-  page: "admin",
-  label: "Plataforma",
-  icon: "admin",
-  keywords: "plataforma vendedor mrr clientes planos cobrança " +
-    "assinatura fatura suspender auditoria",
-};
 
 const MOBILE_PRIMARY: Page[] = ["home", "pdv", "delivery", "kds", "cash"];
 
 export function App() {
-  const { status, user, activeTenant, activeTenantSuspended, selectTenant, logout } =
-    useAuth();
+  const {
+    status, activeTenant, activeTenantSuspended, selectTenant, logout,
+    authMethod, pinAutoLockMinutes, lock,
+  } = useAuth();
+  const isPinSession = authMethod === "pin";
   const { settings, sidebarCollapsed, setSidebarCollapsed, savePreferences, preferences } =
     useAppearance();
   const toast = useToast();
@@ -145,7 +138,6 @@ export function App() {
     useSalonAlerts();
   const { activeCount: activeDelivery, receivedCount: receivedDelivery } =
     useDeliveryBadge();
-  const isPlatformAdmin = user?.platformRole === "admin";
   const [page, setPage] = useState<Page>("home");
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
@@ -153,12 +145,18 @@ export function App() {
   const [creatingTenant, setCreatingTenant] = useState(false);
   const landedTenantId = useRef<string | null>(null);
 
+  // O painel master do desenvolvedor é outra plataforma (apps/admin,
+  // porta 5174): nada dele existe neste app do cliente.
   const navGroups = useMemo<NavGroup[]>(
-    () =>
-      isPlatformAdmin
-        ? [...NAV_GROUPS, { label: "Plataforma", items: [ADMIN_ITEM] }]
-        : NAV_GROUPS,
-    [isPlatformAdmin],
+    () => isPinSession
+      ? NAV_GROUPS.map((group) => ({
+          ...group,
+          items: group.items.filter((item) =>
+            !["financial", "team", "integrations", "settings"]
+              .includes(item.page)),
+        })).filter((group) => group.items.length > 0)
+      : NAV_GROUPS,
+    [isPinSession],
   );
   const allNavItems = useMemo(
     () => navGroups.flatMap((group) => group.items),
@@ -186,6 +184,27 @@ export function App() {
     return () => document.removeEventListener("keydown", onKey);
   }, [activeTenant]);
 
+  // Sessão de PIN: bloqueia sozinha após inatividade (configurável
+  // nas Configurações; 0 = nunca). Qualquer toque/tecla renova.
+  const autoLockMinutes =
+    settings?.pinAutoLockMinutes ?? pinAutoLockMinutes;
+  useEffect(() => {
+    if (!isPinSession || status !== "authenticated" ||
+        autoLockMinutes <= 0)
+      return;
+    let timer = window.setTimeout(lock, autoLockMinutes * 60 * 1000);
+    const renew = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(lock, autoLockMinutes * 60 * 1000);
+    };
+    const events = ["pointerdown", "keydown", "touchstart"] as const;
+    events.forEach((e) => window.addEventListener(e, renew, { passive: true }));
+    return () => {
+      window.clearTimeout(timer);
+      events.forEach((e) => window.removeEventListener(e, renew));
+    };
+  }, [isPinSession, status, autoLockMinutes, lock]);
+
   if (status === "loading") {
     return (
       <main className="splash">
@@ -197,26 +216,7 @@ export function App() {
 
   if (status === "anonymous") return <AuthPage />;
 
-  if (!activeTenant) {
-    // Admin da plataforma sem estabelecimento próprio ainda alcança o Admin.
-    if (page === "admin" && isPlatformAdmin) {
-      return (
-        <main className="admin-standalone">
-          <button
-            type="button"
-            className="link-button"
-            onClick={() => setPage("home")}
-          >
-            <Icon name="chevron-left" size={17} /> Voltar aos estabelecimentos
-          </button>
-          <Suspense fallback={<Loading label="Abrindo a plataforma…" />}>
-            <AdminPage />
-          </Suspense>
-        </main>
-      );
-    }
-    return <TenantChooser onOpenAdmin={() => setPage("admin")} />;
-  }
+  if (!activeTenant) return <TenantChooser />;
 
   const cashLocked = !canOperateCash(activeTenant.role);
   const managementLocked = !canWrite(activeTenant.role);
@@ -225,6 +225,8 @@ export function App() {
   const stockLocked = activeTenant.role === "waiter";
   const deliveryLocked = activeTenant.role === "kitchen";
   const isLockedPage = (pageId: Page) =>
+    (isPinSession &&
+      ["financial", "team", "integrations", "settings"].includes(pageId)) ||
     (pageId === "cash" && cashLocked) ||
     (pageId === "financial" && managementLocked) ||
     (pageId === "stock" && stockLocked) ||
@@ -257,9 +259,6 @@ export function App() {
           </span>
         </span>
       );
-    }
-    if (item.page === "admin") {
-      return <span className="nav-badge">plataforma</span>;
     }
     if (item.page === "cameras" && activeAlerts > 0) {
       return (
@@ -360,14 +359,23 @@ export function App() {
       keywords: "ctrl k teclas",
       run: () => setShortcutsOpen(true),
     },
-    {
-      id: "logout",
-      group: "Ações",
-      label: "Sair da conta",
-      icon: "logout",
-      keywords: "logout encerrar sessão",
-      run: () => void logout(),
-    },
+    ...(isPinSession
+      ? [{
+          id: "lock",
+          group: "Ações",
+          label: "Bloquear / trocar usuário",
+          icon: "lock" as IconName,
+          keywords: "bloquear trocar usuario pin terminal sair",
+          run: () => lock(),
+        }]
+      : [{
+          id: "logout",
+          group: "Ações",
+          label: "Sair da conta",
+          icon: "logout" as IconName,
+          keywords: "logout encerrar sessão",
+          run: () => void logout(),
+        }]),
   ];
 
   return (
@@ -476,15 +484,12 @@ export function App() {
 
         {/* key por tenant: trocar de estabelecimento recarrega as telas. */}
         <main
-          className={`shell-content${page === "pdv" || page === "kds" || page === "delivery" || page === "cameras" || page === "admin" ? " shell-content-wide" : ""}`}
+          className={`shell-content${page === "pdv" || page === "kds" || page === "delivery" || page === "cameras" ? " shell-content-wide" : ""}`}
           key={activeTenant.id}
         >
-          {/* Tenant suspenso: aviso claro no lugar das telas (o Admin da
-              plataforma continua acessível para reativar). */}
-          {activeTenantSuspended && page !== "admin" ? (
-            <SuspendedScreen
-              onOpenAdmin={isPlatformAdmin ? () => setPage("admin") : undefined}
-            />
+          {/* Tenant suspenso: aviso claro no lugar das telas. */}
+          {activeTenantSuspended ? (
+            <SuspendedScreen />
           ) : (
             <div className="page-enter" key={page}>
               <Suspense fallback={<Loading label="Abrindo a tela…" />}>
@@ -501,12 +506,6 @@ export function App() {
               {page === "team" && <TeamPage />}
               {page === "integrations" && <IntegrationsPage />}
               {page === "settings" && <SettingsPage />}
-              {page === "admin" &&
-                (isPlatformAdmin ? (
-                  <AdminPage />
-                ) : (
-                  <HomePage onNavigate={setPage} />
-                ))}
               </Suspense>
             </div>
           )}
@@ -799,7 +798,8 @@ function UserMenu({
   onCreateTenant: () => void;
   onShortcuts: () => void;
 }) {
-  const { user, tenants, activeTenant, selectTenant, logout } = useAuth();
+  const { user, tenants, activeTenant, selectTenant, logout, authMethod, lock } =
+    useAuth();
   const { preferences, savePreferences } = useAppearance();
   const toast = useToast();
   const { open, setOpen, ref } = usePopover();
@@ -856,9 +856,6 @@ function UserMenu({
               <span className="user-box-text">
                 <strong>
                   {user.name}
-                  {user.platformRole === "admin" && (
-                    <span className="nav-badge user-platform-badge">plataforma</span>
-                  )}
                 </strong>
                 <span>{user.email}</span>
               </span>
@@ -933,6 +930,7 @@ function UserMenu({
           )}
 
           <div className="menu-separator" />
+          {authMethod !== "pin" && (
           <button
             type="button"
             role="menuitem"
@@ -945,6 +943,7 @@ function UserMenu({
             <Icon name="settings" size={19} />
             Configurações
           </button>
+          )}
           <button
             type="button"
             role="menuitem"
@@ -970,16 +969,31 @@ function UserMenu({
             Atalhos de teclado
           </button>
           <div className="menu-separator" />
-          <button
-            type="button"
-            role="menuitem"
-            className="menu-item menu-item-danger"
-            disabled={busy}
-            onClick={() => void handleLogout()}
-          >
-            <Icon name="logout" size={19} />
-            {busy ? "Saindo…" : "Sair da conta"}
-          </button>
+          {authMethod === "pin" ? (
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item menu-item-danger"
+              onClick={() => {
+                setOpen(false);
+                lock();
+              }}
+            >
+              <Icon name="lock" size={19} />
+              Bloquear / trocar usuário
+            </button>
+          ) : (
+            <button
+              type="button"
+              role="menuitem"
+              className="menu-item menu-item-danger"
+              disabled={busy}
+              onClick={() => void handleLogout()}
+            >
+              <Icon name="logout" size={19} />
+              {busy ? "Saindo…" : "Sair da conta"}
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -991,7 +1005,7 @@ function UserMenu({
  * aviso claro em vez de telas quebradas. Trocar de estabelecimento e
  * sair continuam disponíveis; "verificar de novo" relê o /me.
  */
-function SuspendedScreen({ onOpenAdmin }: { onOpenAdmin?: () => void }) {
+function SuspendedScreen() {
   const { activeTenant, tenants, selectTenant, logout, refreshSession } =
     useAuth();
   const [checking, setChecking] = useState(false);
@@ -1042,15 +1056,6 @@ function SuspendedScreen({ onOpenAdmin }: { onOpenAdmin?: () => void }) {
             <Icon name="refresh" size={17} />
             {checking ? "Verificando…" : "Verificar de novo"}
           </button>
-          {onOpenAdmin && (
-            <button
-              type="button"
-              className="button button-secondary"
-              onClick={onOpenAdmin}
-            >
-              Abrir o painel Plataforma
-            </button>
-          )}
           <button
             type="button"
             className="button button-ghost"
@@ -1082,7 +1087,7 @@ function SuspendedScreen({ onOpenAdmin }: { onOpenAdmin?: () => void }) {
   );
 }
 
-function TenantChooser({ onOpenAdmin }: { onOpenAdmin: () => void }) {
+function TenantChooser() {
   const { user, tenants, selectTenant, logout } = useAuth();
   const [creating, setCreating] = useState(false);
 
@@ -1129,11 +1134,6 @@ function TenantChooser({ onOpenAdmin }: { onOpenAdmin: () => void }) {
         </button>
       </div>
 
-      {user?.platformRole === "admin" && (
-        <button type="button" className="button button-secondary" onClick={onOpenAdmin}>
-          <Icon name="admin" size={18} /> Admin da plataforma
-        </button>
-      )}
 
       <button type="button" className="link-button" onClick={() => void logout()}>
         <Icon name="logout" size={16} /> Sair da conta

@@ -7,9 +7,9 @@ import { errorMessage } from "../api";
 import { useAuth } from "../auth";
 import { Brand } from "../components";
 import { Icon, type IconName } from "../icons";
-import { forgotPassword } from "../resources";
+import { forgotPassword, getTerminal } from "../resources";
 
-type AuthMode = "login" | "register" | "forgot";
+type AuthMode = "login" | "register" | "forgot" | "pin";
 
 export function AuthPage() {
   return (
@@ -178,6 +178,17 @@ export function AuthForm({
         >
           Entrar
         </button>
+        {!lockEmail && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === "pin"}
+            className={mode === "pin" ? "auth-tab active" : "auth-tab"}
+            onClick={() => switchMode("pin")}
+          >
+            PIN da equipe
+          </button>
+        )}
         <button
           type="button"
           role="tab"
@@ -189,6 +200,9 @@ export function AuthForm({
         </button>
       </div>
 
+      {mode === "pin" ? (
+        <PinTerminal />
+      ) : (
       <form onSubmit={handleSubmit} className="form">
         {mode === "register" && (
           <>
@@ -312,6 +326,169 @@ export function AuthForm({
           )}
         </p>
       </form>
+      )}
+    </div>
+  );
+}
+
+
+// Terminal compartilhado: estabelecimento lembrado neste aparelho +
+// teclado numérico grande. Digitar o PIN entra direto com o papel da
+// pessoa (sessão curta, sem áreas sensíveis). O slug é confirmado na
+// API sem listar a equipe.
+const TERMINAL_KEY = "olho-certo.terminalTenant";
+
+function PinTerminal() {
+  const { pinLogin } = useAuth();
+  const [tenant, setTenant] = useState<{ name: string; slug: string } | null>(
+    () => {
+      try {
+        const raw = localStorage.getItem(TERMINAL_KEY);
+        return raw ? (JSON.parse(raw) as { name: string; slug: string }) : null;
+      } catch {
+        return null;
+      }
+    },
+  );
+  const [slug, setSlug] = useState("");
+  const [pin, setPin] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  async function chooseTenant(e: FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    try {
+      const data = await getTerminal(slug.trim().toLowerCase());
+      const chosen = { name: data.tenant.name, slug: data.tenant.slug };
+      localStorage.setItem(TERMINAL_KEY, JSON.stringify(chosen));
+      setTenant(chosen);
+      setPin("");
+    } catch (err) {
+      setError(errorMessage(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitPin(nextPin: string) {
+    if (!tenant || busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await pinLogin(tenant.slug, nextPin);
+    } catch (err) {
+      setError(errorMessage(err));
+      setPin("");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function press(digit: string) {
+    if (busy) return;
+    setError(null);
+    setPin((current) => {
+      const next = (current + digit).slice(0, 6);
+      return next;
+    });
+  }
+
+  if (!tenant) {
+    return (
+      <form onSubmit={chooseTenant} className="form">
+        <p className="muted">
+          Terminal da equipe: informe o código do estabelecimento uma
+          vez — ele fica lembrado neste aparelho. Depois é só digitar
+          o PIN.
+        </p>
+        <label className="field">
+          <span>Código do estabelecimento</span>
+          <input
+            value={slug}
+            onChange={(e) => setSlug(e.target.value)}
+            placeholder="Ex.: bar-do-julio"
+            autoComplete="off"
+            required
+          />
+          <small>É o endereço curto da loja, definido no cadastro.</small>
+        </label>
+        {error && (
+          <div className="alert alert-error" role="alert">{error}</div>
+        )}
+        <button
+          type="submit"
+          className="button button-primary button-block"
+          disabled={busy}
+        >
+          {busy ? "Conferindo…" : "Usar este estabelecimento"}
+        </button>
+      </form>
+    );
+  }
+
+  return (
+    <div className="pin-terminal">
+      <p className="muted">
+        <strong>{tenant.name}</strong> · digite seu PIN para entrar
+      </p>
+      <div className="pin-dots" aria-label={`PIN com ${pin.length} dígitos`}>
+        {[0, 1, 2, 3, 4, 5].map((i) => (
+          <span
+            key={i}
+            className={`pin-dot${i < pin.length ? " pin-dot-filled" : ""}`}
+          />
+        ))}
+      </div>
+      {error && (
+        <div className="alert alert-error" role="alert">{error}</div>
+      )}
+      <div className="pin-keypad">
+        {["1", "2", "3", "4", "5", "6", "7", "8", "9", "limpar", "0", "apagar"]
+          .map((key) => (
+            <button
+              key={key}
+              type="button"
+              className="pin-key"
+              disabled={busy}
+              aria-label={
+                key === "limpar" ? "Limpar PIN"
+                  : key === "apagar" ? "Apagar último dígito" : key
+              }
+              onClick={() => {
+                if (key === "limpar") setPin("");
+                else if (key === "apagar") setPin((p) => p.slice(0, -1));
+                else press(key);
+              }}
+            >
+              {key === "limpar" ? "C" : key === "apagar" ? "⌫" : key}
+            </button>
+          ))}
+      </div>
+      <button
+        type="button"
+        className="button button-primary button-block"
+        disabled={busy || pin.length < 4}
+        onClick={() => void submitPin(pin)}
+      >
+        {busy ? "Entrando…" : "Entrar com PIN"}
+      </button>
+      <p className="auth-switch">
+        Outro estabelecimento?{" "}
+        <button
+          type="button"
+          className="link-button"
+          onClick={() => {
+            localStorage.removeItem(TERMINAL_KEY);
+            setTenant(null);
+            setPin("");
+            setError(null);
+          }}
+        >
+          Trocar
+        </button>
+      </p>
     </div>
   );
 }

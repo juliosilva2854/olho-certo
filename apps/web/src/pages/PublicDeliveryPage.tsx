@@ -7,6 +7,7 @@
 
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 import { errorMessage } from "../api";
+import { publicUrlSync } from "../public-url";
 import {
   Brand,
   EmptyState,
@@ -989,7 +990,8 @@ function TrackingView({
           className="button button-ghost"
           onClick={() => {
             void copyText(
-              `${window.location.origin}/delivery/${encodeURIComponent(token)}/orders/${encodeURIComponent(trackingToken)}`,
+              publicUrlSync(
+                `/delivery/${encodeURIComponent(token)}/orders/${encodeURIComponent(trackingToken)}`),
             ).then((ok) => setCopied(ok));
           }}
         >

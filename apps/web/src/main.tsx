@@ -6,6 +6,7 @@ import { App } from "./App";
 import { AuthProvider } from "./auth";
 import { Brand, EmptyState, Loading, ToastProvider } from "./components";
 import { AppearanceProvider } from "./theme";
+import { warmPublicBaseUrl } from "./public-url";
 // Páginas públicas sob demanda: o cliente do QR não baixa o PDV
 // inteiro, e a equipe não baixa o cardápio público no login.
 const InvitePage = lazy(() =>
@@ -23,6 +24,9 @@ const PublicMenuPage = lazy(() =>
   import("./pages/PublicMenuPage").then(
     (m) => ({ default: m.PublicMenuPage })));
 import "./styles.css";
+
+// Resolve cedo a base dos links p/ outro dispositivo (IP LAN/domínio).
+warmPublicBaseUrl();
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Elemento #root não encontrado");

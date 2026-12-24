@@ -37,7 +37,7 @@ outros eventos, cruzando câmera + estado do pedido no PDV.
 > (sandbox)**: nenhum provedor real conectado, nenhuma nota com valor
 > fiscal). Dashboard interativo do estabelecimento, admin do SaaS
 > (planos/status, suspender/reativar), convite de membro por link e
-> recuperação de senha. 104 testes de API + 27 do camera-edge passando.
+> recuperação de senha. 111 testes de API + 27 do camera-edge passando.
 Nome de trabalho:
 > **Olho Certo** ("Seu salão, no olho certo."). Arquitetura e roadmap:
 > [`docs/arquitetura.md`](docs/arquitetura.md); adaptadores:
@@ -131,27 +131,38 @@ Adaptadores: iFood · Pix/TEF · NFC-e/SAT · impressora ESC/POS · WhatsApp
 
 ## Como rodar
 
-Dois processos em dev: **API na porta 3333** e **web na porta 5173**.
+Três processos em dev: **API na porta 3333**, **web do cliente na
+5173** e **painel master do desenvolvedor na 5174** (plataforma
+separada, `apps/admin` — não é uma aba do sistema do cliente).
 
 ```bash
 # terminal 1 — API (Node 24 + Fastify + PostgreSQL 16)
 cd services/api
 npm install
-npm test                                  # 104 testes, store em memória
+npm test                                  # 111 testes, store em memória
 cp .env.example .env                      # ajuste DATABASE_URL/JWT_SECRET
 export $(grep -v '^#' .env | xargs)
 npm run migrate && npm run dev            # http://localhost:3333/health
 
-# terminal 2 — web (React + Vite)
+# terminal 2 — web do cliente (React + Vite)
 cd apps/web
 npm install
-cp .env.example .env                      # VITE_API_URL=http://localhost:3333
 npm run dev                               # http://localhost:5173
+
+# terminal 3 — painel master (só admin da plataforma)
+cd apps/admin
+npm install
+npm run dev                               # http://localhost:5174
 ```
 
 Sem PostgreSQL à mão, `ALLOW_MEMORY_STORE=1 npm run dev` sobe a API com dados
-em memória só para experimentar (some ao reiniciar). A API libera CORS para
-`http://localhost:5173` por padrão (`CORS_ORIGINS` no `.env` da API).
+em memória só para experimentar (some ao reiniciar). Sem `VITE_API_URL`, os
+fronts chamam a API no mesmo host em que foram abertos (porta 3333), e fora
+de produção a API libera CORS de qualquer origem da rede local — assim web
+e painel master funcionam em `localhost` **e pelo IP da rede** (celular),
+e os links gerados (QR de mesa, delivery próprio, convite) já saem com o
+IP da máquina em vez de `localhost`. Em produção, `PUBLIC_BASE_URL` (API) /
+`VITE_PUBLIC_BASE_URL` (fronts) definem o domínio e nenhum IP interno vaza.
 Detalhes: [`services/api/README.md`](services/api/README.md) e
 [`apps/web/README.md`](apps/web/README.md).
 
@@ -165,11 +176,18 @@ que instalar, com link, se faltar algo —, pergunta se quer `git pull`,
 cria o `services/api/.env` na primeira vez pedindo o e-mail do admin da
 plataforma (`PLATFORM_ADMIN_EMAILS`), roda `npm install` onde faltar,
 sobe o banco (`docker compose up -d db`) e espera ele ficar pronto,
-roda as migrations, abre API (3333) e web (5173) em janelas separadas
-e abre o navegador quando `http://localhost:3333/health` responder.
-Rodar de novo com tudo no ar não abre janela duplicada. Para parar:
-feche as janelas da API/web e rode **`parar-olho-certo.bat`** para
-desligar o banco (os dados ficam no volume do Docker). Pré-requisitos
+roda as migrations e sobe **API (3333), web do cliente (5173) e painel
+master (5174) em segundo plano, sem janela de terminal visível** — logs
+em `logs/api.log`, `logs/web.log` e `logs/admin.log`. O navegador só
+abre depois que os três respondem de verdade; se algo falhar, o
+iniciador mostra o fim do log e não abre tela quebrada. No fim ele
+mostra os endereços separados: sistema do cliente e painel master, em
+`localhost` e no **IP da rede local** (para celular/outros PCs; se o
+celular não abrir, permita o Node.js em rede **privada** no firewall do
+Windows). Rodar de novo com tudo no ar reaproveita o que já responde.
+Para depurar vendo os terminais: `iniciar-olho-certo.bat -Visivel`.
+Para parar tudo (API, web, painel master e banco):
+**`parar-olho-certo.bat`** (os dados ficam no volume do Docker). Pré-requisitos
 na máquina: [Node.js 24 LTS](https://nodejs.org),
 [Docker Desktop](https://www.docker.com/products/docker-desktop) aberto
 e, para atualizar pelo iniciador, [Git](https://git-scm.com/download/win).
@@ -205,7 +223,10 @@ e, para atualizar pelo iniciador, [Git](https://git-scm.com/download/win).
   trial/básico/pro, suspender/reativar tenant), convite de membro por link
   e recuperação de senha com adaptador de e-mail simulado
   (ver `docs/admin-e-dashboard.md`).
-- **Painel Plataforma / vendedor (depois da fase 6)** ✅: planos
+- **Painel master / vendedor (depois da fase 6)** ✅: plataforma
+  **separada** do sistema do cliente (`apps/admin`, porta 5174, login
+  próprio que só aceita admin da plataforma; o app do cliente não
+  carrega nada dele no bundle): planos
   editáveis com preço/limites/recursos aplicados de verdade (409/403
   de upgrade, bypass do admin), assinaturas e faturas de cobrança
   **simulada** (Pix/boleto/cartão sandbox + webhook HMAC idempotente),
@@ -215,6 +236,16 @@ e, para atualizar pelo iniciador, [Git](https://git-scm.com/download/win).
   impersonação somente-leitura cercada (migration 0010; ver
   `docs/plataforma-vendedor.md`). Gateway real, e-mail de cobrança e
   NFS-e da assinatura são os próximos passos comerciais.
+- **Login rápido por PIN (terminal da equipe)** ✅: dono/gerente
+  define PIN de 4–6 dígitos por pessoa na tela Equipe (hash scrypt,
+  único por estabelecimento); no terminal compartilhado, aba "PIN da
+  equipe" com o estabelecimento lembrado no aparelho e teclado
+  numérico grande — entra direto com o papel da pessoa. Sessão curta
+  (60 min, sem refresh), botão bloquear/trocar usuário, bloqueio
+  automático por inatividade configurável (padrão 5 min), trava após
+  tentativas erradas e auditoria. PIN **não** abre financeiro,
+  configurações, equipe, integrações nem o painel master
+  (migration 0012; ver `docs/login-pin-terminal.md`).
 - **UX (entre as fases 4 e 5)** ✅: refatoração visual completa —
   design system acolhedor (creme quente, raios generosos, sombras
   difusas, ícones SVG próprios), tema claro/escuro, customização por

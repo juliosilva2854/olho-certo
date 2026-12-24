@@ -10,7 +10,8 @@ import {
 import {
   hashOpaqueToken, hashPassword, hashRefreshToken, newOpaqueToken,
   newRefreshToken, signAccessToken, signEventTicket,
-  signImpersonationToken, verifyAccessToken, verifyEventTicket,
+  pinLookup, signImpersonationToken, verifyAccessToken,
+  verifyEventTicket,
   verifyImpersonationToken, verifyPassword,
 } from "./security.js";
 import {
@@ -31,6 +32,7 @@ import {
   type FinancePeriod,
 } from "./finance.js";
 import { LogEmailAdapter, type EmailAdapter } from "./email.js";
+import { isPrivateLanOrigin, primaryLanIp } from "./network.js";
 import {
   SANDBOX_DELIVERY_WEBHOOK_SECRET, SANDBOX_WEBHOOK_SECRET,
   SimulatedFiscalProvider, SimulatedPixProvider,
@@ -115,6 +117,8 @@ export interface AppConfig {
   emailAdapter?: EmailAdapter;
   /** Base do web p/ link de recuperação (env APP_BASE_URL). */
   appBaseUrl?: string;
+  /** Base pública p/ links gerados (env PUBLIC_BASE_URL; produção). */
+  publicBaseUrl?: string;
   /** NODE_ENV; 'production' nunca loga link de recuperação. */
   nodeEnv?: string;
   /**
@@ -589,6 +593,7 @@ const putTenantSettingsSchema = z.object({
   suggestedTipPercent: z.number().int().min(0).max(50)
     .nullable().optional(),
   menuMode: menuModeSchema.optional(),
+  pinAutoLockMinutes: z.number().int().min(0).max(60).optional(),
 }).strict();
 const putUserPreferencesSchema = z.object({
   theme: themeSchema.optional(),
@@ -828,6 +833,7 @@ const publicTenantSettings = (
   showServiceFee: s.showServiceFee,
   suggestedTipPercent: s.suggestedTipPercent,
   menuMode: s.menuMode,
+  pinAutoLockMinutes: s.pinAutoLockMinutes ?? 5,
 });
 const publicUserPreferences = (
   p: Omit<UserPreferences, "updatedAt">,
@@ -1379,7 +1385,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     reply.header("Referrer-Policy", "no-referrer");
     reply.header("Cache-Control", "no-store");
     const origin = req.headers.origin;
-    if (origin && corsOrigins.includes(origin)) {
+    // Fora de produção, qualquer origem da rede local é liberada: o
+    // web aberto pelo IP (celular/outro PC) tem origem
+    // http://192.168.x.x:5173, que não está na lista fixa — sem isto
+    // o navegador bloqueia e "a API não comunica". Em produção, só a
+    // lista explícita (CORS_ORIGINS) vale.
+    const originAllowed = origin !== undefined &&
+      (corsOrigins.includes(origin) ||
+        (!isProduction && isPrivateLanOrigin(origin)));
+    if (origin && originAllowed) {
       reply.header("Access-Control-Allow-Origin", origin);
       reply.header("Vary", "Origin");
       reply.header(
@@ -1498,7 +1512,26 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   type AuthedUser = User & {
     /** Presente só no token "ver como" (somente leitura, 1 tenant). */
     impersonation?: { tenantId: string };
+    /** Sessão de PIN do terminal: curta, presa a um tenant. */
+    pinSession?: { tenantId: string };
   };
+
+  /**
+   * Áreas sensíveis que PIN não abre (pedem senha completa, se o
+   * papel permitir): financeiro, configurações (escrita), equipe,
+   * integrações e o painel master. Leitura de settings continua
+   * liberada (aparência/bloqueio automático do terminal).
+   */
+  function pinBlockedPath(method: string, path: string): boolean {
+    if (path.startsWith("/admin/") || path === "/admin") return true;
+    const seg = path.split("/").filter(Boolean);
+    if (seg[0] !== "tenants" || !seg[2]) return false;
+    const resource = seg[2];
+    if (["finance", "members", "invites", "integrations"].includes(resource))
+      return true;
+    if (resource === "settings" && method !== "GET") return true;
+    return false;
+  }
 
   async function requireUser(req: FastifyRequest): Promise<AuthedUser> {
     const header = req.headers.authorization ?? "";
@@ -1508,6 +1541,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     if (claims) {
       const user = await store.findUserById(claims.userId);
       if (!user) throw unauthorized("Usuário não existe mais");
+      if (claims.authMethod === "pin") {
+        if (!claims.tenantId) throw unauthorized("Token inválido ou expirado");
+        const path = req.url.split("?")[0] ?? "";
+        if (pinBlockedPath(req.method, path))
+          throw new ApiError(403, "pin_not_allowed",
+            "Esta área pede a senha completa. Saia do PIN e entre " +
+            "com e-mail e senha para continuar.");
+        return { ...user, pinSession: { tenantId: claims.tenantId } };
+      }
       return user;
     }
     // Token de impersonação somente-leitura do painel: preso a um
@@ -1572,6 +1614,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         tenant,
       };
     }
+    if (user.pinSession && user.pinSession.tenantId !== tenantId)
+      throw notFound("Estabelecimento não encontrado");
     const membership = await store.getMembership(tenantId, user.id);
     if (!membership) throw notFound("Estabelecimento não encontrado");
     // Tenant suspenso (fase 5): bloqueia TODAS as rotas
@@ -1625,7 +1669,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   async function requirePlatformAdmin(req: FastifyRequest) {
     const user = await requireUser(req);
     // Token "ver como" nunca abre o painel da plataforma.
-    if (user.impersonation || user.platformRole !== "admin")
+    if (user.impersonation || user.pinSession ||
+        user.platformRole !== "admin")
       throw notFound();
     return user;
   }
@@ -1687,6 +1732,15 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     const db = await store.ping();
     return reply.status(db ? 200 : 503).send({
       status: db ? "ok" : "degraded", database: db ? "ok" : "unreachable",
+      // P/ o web montar links (QR/delivery/convite) com o IP da rede
+      // local em vez de localhost. Em produção nenhum IP interno vaza:
+      // quem manda é o domínio de PUBLIC_BASE_URL.
+      ...(isProduction
+        ? {}
+        : { lanIp: primaryLanIp() }),
+      ...(config.publicBaseUrl
+        ? { publicBaseUrl: config.publicBaseUrl }
+        : {}),
     });
   });
 
@@ -1770,9 +1824,14 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
   app.get("/me", async (req) => {
     const user = await requireUser(req);
     const tenants = await store.listTenantsForUser(user.id);
+    // Sessão de PIN: só o estabelecimento do terminal aparece.
+    const visible = user.pinSession
+      ? tenants.filter(({ tenant }) => tenant.id === user.pinSession!.tenantId)
+      : tenants;
     return {
       user: publicUser(user),
-      tenants: tenants.map(({ tenant, role }) => publicTenant(tenant, role)),
+      tenants: visible.map(({ tenant, role }) => publicTenant(tenant, role)),
+      authMethod: user.pinSession ? "pin" as const : "password" as const,
     };
   });
 
@@ -1833,6 +1892,7 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
     return {
       members: members.map((m) => ({
         user: m.user, role: m.role, joinedAt: m.createdAt.toISOString(),
+        hasPin: m.hasPin,
       })),
     };
   });
@@ -1854,7 +1914,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       { memberUserId: member.user.id, role: body.role });
     return reply.status(201).send({
       member: { user: member.user, role: member.role,
-                joinedAt: member.createdAt.toISOString() },
+                joinedAt: member.createdAt.toISOString(),
+                hasPin: member.hasPin },
     });
   });
 
@@ -1878,7 +1939,8 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       const members = await store.listMembers(req.params.id);
       const updated = members.find((m) => m.user.id === req.params.userId)!;
       return { member: { user: updated.user, role: updated.role,
-                         joinedAt: updated.createdAt.toISOString() } };
+                         joinedAt: updated.createdAt.toISOString(),
+                         hasPin: updated.hasPin } };
     },
   );
 
@@ -1901,6 +1963,141 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       return reply.status(204).send();
     },
   );
+
+// ---- Login rápido por PIN da equipe (terminal compartilhado) ----
+  // Dono/gerente define o PIN (4-6 dígitos, único no tenant); a pessoa
+  // entra só com o PIN no terminal, com o papel dela, numa sessão
+  // curta presa ao estabelecimento e sem refresh. PIN não abre áreas
+  // sensíveis nem o painel master (ver pinBlockedPath/requireUser).
+  const pinSchema = z.string().regex(/^\d{4,6}$/,
+    "PIN deve ter de 4 a 6 dígitos");
+  const setPinSchema = z.object({ pin: pinSchema }).strict();
+  const PIN_MAX_FAILURES = 5;
+  const PIN_LOCK_MINUTES = 15;
+  const PIN_SESSION_SECONDS = 60 * 60;
+
+  async function requirePinManager(req: FastifyRequest, tenantId: string) {
+    const { user, membership } = await requireMembership(req, tenantId);
+    if (membership.role !== "owner" && membership.role !== "manager")
+      throw forbidden("Só dono ou gerente define PIN da equipe");
+    return { user, membership };
+  }
+
+  app.put<{ Params: { id: string; userId: string } }>(
+    "/tenants/:id/members/:userId/pin", async (req) => {
+      const { user, membership } = await requirePinManager(req, req.params.id);
+      const body = setPinSchema.parse(req.body);
+      const target = await store.getMembership(req.params.id, req.params.userId);
+      if (!target) throw notFound("Membro não encontrado");
+      if (target.role === "owner" && membership.role !== "owner")
+        throw forbidden("Só o dono define o PIN de um dono");
+      const result = await store.setMemberPin(
+        req.params.id, req.params.userId,
+        await hashPassword(body.pin),
+        pinLookup(req.params.id, body.pin, config.jwtSecret),
+      );
+      if (result === "duplicate")
+        throw conflict(
+          "Este PIN já é de outra pessoa neste estabelecimento; " +
+          "escolha outro");
+      if (result === "not_found") throw notFound("Membro não encontrado");
+      await store.audit(req.params.id, user.id, "member.pin_set",
+        { memberUserId: req.params.userId });
+      return { ok: true, hasPin: true };
+    },
+  );
+
+  app.delete<{ Params: { id: string; userId: string } }>(
+    "/tenants/:id/members/:userId/pin", async (req) => {
+      const { user, membership } = await requirePinManager(req, req.params.id);
+      const target = await store.getMembership(req.params.id, req.params.userId);
+      if (!target) throw notFound("Membro não encontrado");
+      if (target.role === "owner" && membership.role !== "owner")
+        throw forbidden("Só o dono desativa o PIN de um dono");
+      await store.clearMemberPin(req.params.id, req.params.userId);
+      await store.audit(req.params.id, user.id, "member.pin_clear",
+        { memberUserId: req.params.userId });
+      return { ok: true, hasPin: false };
+    },
+  );
+
+  /** Tela do terminal: confirma o estabelecimento pelo slug (público,
+   * sem listar equipe) e devolve o bloqueio automático configurado. */
+  app.get<{ Params: { slug: string } }>(
+    "/public/terminal/:slug", async (req) => {
+      const tenant = await store.getTenantBySlug(
+        req.params.slug.trim().toLowerCase());
+      if (!tenant || tenant.status === "suspended") throw notFound(
+        "Estabelecimento não encontrado");
+      const settings = await store.getTenantSettings(tenant.id);
+      return {
+        tenant: { id: tenant.id, name: tenant.name, slug: tenant.slug },
+        pinAutoLockMinutes: settings?.pinAutoLockMinutes ?? 5,
+      };
+    },
+  );
+
+  app.post("/auth/pin-login", async (req) => {
+    const body = z.object({
+      tenantSlug: z.string().trim().min(1).max(80),
+      pin: pinSchema,
+    }).strict().parse(req.body);
+    const slug = body.tenantSlug.toLowerCase();
+    checkRate(`pin:${req.ip}:${slug}`, 20, 15 * 60 * 1000);
+    const tenant = await store.getTenantBySlug(slug);
+    // Erro genérico: não revela estabelecimento nem pessoa.
+    const invalid = () => unauthorized("PIN inválido para este estabelecimento");
+    if (!tenant || tenant.status === "suspended") throw invalid();
+    const found = await store.findMemberByPinLookup(
+      tenant.id, pinLookup(tenant.id, body.pin, config.jwtSecret));
+    const pinHash = found?.membership.pinHash;
+    if (!found || !pinHash) {
+      await store.audit(tenant.id, null, "auth.pin_login_failed",
+        { reason: "unknown_pin" });
+      throw invalid();
+    }
+    const { user, membership } = found;
+    const now = nowFn();
+    if (membership.pinLockedUntil &&
+        membership.pinLockedUntil.getTime() > now.getTime()) {
+      await store.audit(tenant.id, user.id, "auth.pin_login_failed",
+        { reason: "locked" });
+      throw new ApiError(429, "pin_locked",
+        "PIN temporariamente bloqueado por tentativas erradas; " +
+        "aguarde alguns minutos ou peça ao dono para redefinir");
+    }
+    if (!(await verifyPassword(body.pin, pinHash))) {
+      const failures = (membership.pinFailedAttempts ?? 0) + 1;
+      const lockedUntil = failures >= PIN_MAX_FAILURES
+        ? new Date(now.getTime() + PIN_LOCK_MINUTES * 60 * 1000)
+        : null;
+      await store.registerPinAttempt(tenant.id, user.id, false, lockedUntil);
+      await store.audit(tenant.id, user.id, "auth.pin_login_failed",
+        { reason: "wrong_pin", failures, locked: Boolean(lockedUntil) });
+      if (lockedUntil)
+        throw new ApiError(429, "pin_locked",
+          "PIN bloqueado por tentativas erradas; aguarde " +
+          `${PIN_LOCK_MINUTES} minutos ou peça ao dono para redefinir`);
+      throw invalid();
+    }
+    await store.registerPinAttempt(tenant.id, user.id, true, null);
+    await store.audit(tenant.id, user.id, "auth.pin_login",
+      { role: membership.role });
+    const settings = await store.getTenantSettings(tenant.id);
+    return {
+      user: publicUser(user),
+      tenant: publicTenant(tenant, membership.role),
+      tenants: [publicTenant(tenant, membership.role)],
+      authMethod: "pin" as const,
+      pinAutoLockMinutes: settings?.pinAutoLockMinutes ?? 5,
+      accessToken: signAccessToken(
+        user.id, config.jwtSecret, PIN_SESSION_SECONDS,
+        Math.floor(now.getTime() / 1000),
+        { authMethod: "pin", tenantId: tenant.id }),
+      tokenType: "Bearer" as const,
+      expiresIn: PIN_SESSION_SECONDS,
+    };
+  });
 
   // ---- Customização do estabelecimento (migration 0007) ----
   // Leitura: qualquer membro. Escrita: owner/manager (403 p/ demais

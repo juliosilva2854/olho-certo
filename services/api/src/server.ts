@@ -35,6 +35,7 @@ const app = buildApp(store, {
   billingScanSeconds: config.billingScanSeconds,
   platformAdminEmails: config.platformAdminEmails,
   appBaseUrl: config.appBaseUrl,
+  publicBaseUrl: config.publicBaseUrl,
   nodeEnv: config.nodeEnv,
   alertScanSeconds: config.alertScanSeconds,
   logger: true,

@@ -53,7 +53,7 @@ const DEFAULT_SETTINGS = {
   displayName: "Bar do Julio", logoUrl: null, accentColor: "verde",
   defaultTheme: "auto", density: "comfortable", serviceFeePercent: 10,
   qrMessage: null, showServiceFee: true, suggestedTipPercent: null,
-  menuMode: "collective",
+  menuMode: "collective", pinAutoLockMinutes: 5,
 };
 
 test("settings: defaults sem linha (displayName = nome do tenant)", async () => {

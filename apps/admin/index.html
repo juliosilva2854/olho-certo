@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="light" data-accent="verde" data-density="comfortable">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#faf6ef" />
+    <meta name="description" content="Olho Certo — painel master do desenvolvedor." />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cpath d='M5 32C13.5 17.5 22.5 10 32 10s18.5 7.5 27 22c-8.5 14.5-17.5 22-27 22S13.5 46.5 5 32Z' fill='%23e2f2e6' stroke='%232e2a24' stroke-width='4' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='32' r='12.5' fill='%23177245'/%3E%3Cpath d='M25.5 32.8l4.6 4.6 8.4-9.4' fill='none' stroke='white' stroke-width='4.4' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+    <title>Olho Certo — Painel master</title>
+    <script>
+      // Anti-flash de tema (fase 6): aplica tema/acento/densidade
+      // cacheados antes do primeiro paint. Sem cache, segue o sistema.
+      // O AppearanceProvider (src/theme.tsx) mantém este cache.
+      (function () {
+        try {
+          var root = document.documentElement;
+          var cached = JSON.parse(
+            localStorage.getItem("olho-certo.appearance") || "null",
+          );
+          var theme =
+            cached && (cached.theme === "light" || cached.theme === "dark")
+              ? cached.theme
+              : window.matchMedia("(prefers-color-scheme: dark)").matches
+                ? "dark"
+                : "light";
+          root.dataset.theme = theme;
+          root.style.colorScheme = theme;
+          if (cached && cached.accent) root.dataset.accent = cached.accent;
+          if (cached && cached.density) root.dataset.density = cached.density;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute("content", theme === "dark" ? "#171310" : "#faf6ef");
+        } catch (e) {
+          /* sem cache: vale o padrão claro/verde do <html> */
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

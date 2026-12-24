@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorMessage } from "../api";
+import { publicUrl } from "../public-url";
 import { ErrorState, Loading, Modal, useToast } from "../components";
 import { Icon } from "../icons";
 import { getTableQrToken, rotateTableQrToken } from "../resources";
@@ -40,7 +41,21 @@ export function TableQrModal({
     void load();
   }, [load]);
 
-  const fullUrl = qr?.path ? `${window.location.origin}${qr.path}` : null;
+  // Link com IP da rede/domínio (nunca localhost: o QR é p/ o celular).
+  const [fullUrl, setFullUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    if (!qr?.path) {
+      setFullUrl(null);
+      return;
+    }
+    void publicUrl(qr.path).then((url) => {
+      if (!cancelled) setFullUrl(url);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [qr?.path]);
 
   useEffect(() => {
     if (!fullUrl) {

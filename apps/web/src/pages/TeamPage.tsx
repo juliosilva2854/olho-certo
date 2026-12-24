@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { errorMessage } from "../api";
+import { publicUrl } from "../public-url";
 import { useAuth } from "../auth";
 import {
   ConfirmDialog,
   EmptyState,
   ErrorState,
+  Modal,
   SkeletonList,
   useToast,
 } from "../components";
@@ -12,11 +14,13 @@ import { Icon } from "../icons";
 import { copyText, formatDateTime, initials } from "../lib";
 import {
   addMember,
+  clearMemberPin,
   createInvite,
   listInvites,
   listMembers,
   removeMember,
   revokeInvite,
+  setMemberPin,
   updateMemberRole,
 } from "../resources";
 import {
@@ -55,6 +59,7 @@ export function TeamPage() {
   const [inviting, setInviting] = useState(false);
   const [inviteLink, setInviteLink] = useState<string | null>(null);
   const [revoking, setRevoking] = useState<Invite | null>(null);
+  const [pinMember, setPinMember] = useState<Member | null>(null);
 
   const load = useCallback(async () => {
     if (!tenantId) return;
@@ -95,7 +100,7 @@ export function TeamPage() {
     try {
       const { token } = await createInvite(tenantId, inviteEmail.trim(), inviteRole);
       // O token só aparece na criação: monta o link copiável na hora.
-      setInviteLink(`${window.location.origin}/convite/${token}`);
+      setInviteLink(await publicUrl(`/convite/${token}`));
       toast("success", "Convite criado. Copie o link e mande para a pessoa.");
       setInviteEmail("");
       await loadInvites();
@@ -331,6 +336,9 @@ export function TeamPage() {
                     {isMe && <span className="you-tag">você</span>}
                   </strong>
                   <span className="item-meta">{member.user.email}</span>
+                  {member.hasPin && (
+                    <span className="badge">PIN de terminal ativo</span>
+                  )}
                 </div>
                 {canManage && !lockedForMe ? (
                   <label className="field field-inline">
@@ -356,6 +364,16 @@ export function TeamPage() {
                 )}
                 {(canManage && !lockedForMe) || isMe ? (
                   <div className="item-actions">
+                    {canManage && !lockedForMe && (
+                      <button
+                        type="button"
+                        className="button button-small button-ghost"
+                        onClick={() => setPinMember(member)}
+                      >
+                        <Icon name="lock" size={15} />
+                        {member.hasPin ? "Trocar PIN" : "Definir PIN"}
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="button button-small button-ghost button-text-danger"
@@ -377,6 +395,18 @@ export function TeamPage() {
         <p className="muted">
           Só dono e gerente adicionam, mudam papéis ou removem pessoas da equipe.
         </p>
+      )}
+
+      {pinMember && tenantId && (
+        <PinDialog
+          tenantId={tenantId}
+          member={pinMember}
+          onClose={() => setPinMember(null)}
+          onDone={async () => {
+            setPinMember(null);
+            await load();
+          }}
+        />
       )}
 
       {revoking && (
@@ -497,5 +527,129 @@ function RevokeInviteDialog({
       onConfirm={() => void handleConfirm()}
       onClose={onClose}
     />
+  );
+}
+
+/**
+ * PIN de terminal (login rápido da equipe): dono/gerente define,
+ * troca ou desativa. O PIN nunca é exibido depois de salvo — só
+ * entra um novo. Único por estabelecimento.
+ */
+function PinDialog({
+  tenantId,
+  member,
+  onClose,
+  onDone,
+}: {
+  tenantId: string;
+  member: Member;
+  onClose: () => void;
+  onDone: () => Promise<void>;
+}) {
+  const toast = useToast();
+  const [pin, setPin] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function save(e: FormEvent) {
+    e.preventDefault();
+    if (!/^\d{4,6}$/.test(pin)) {
+      setError("O PIN precisa ter de 4 a 6 dígitos, só números.");
+      return;
+    }
+    if (pin !== confirm) {
+      setError("Os dois PINs não conferem.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await setMemberPin(tenantId, member.user.id, pin);
+      toast("success", `PIN de ${member.user.name} definido.`);
+      await onDone();
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  async function disable() {
+    setBusy(true);
+    setError(null);
+    try {
+      await clearMemberPin(tenantId, member.user.id);
+      toast("success", `PIN de ${member.user.name} desativado.`);
+      await onDone();
+    } catch (err) {
+      setError(errorMessage(err));
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal title={`PIN de ${member.user.name}`} onClose={onClose}>
+        <p className="muted">
+          Com o PIN, {member.user.name} entra direto no terminal
+          compartilhado com o papel de {ROLE_LABELS[member.role].toLowerCase()},
+          sem e-mail e senha. A sessão é curta, bloqueia sozinha e não
+          abre financeiro, configurações nem equipe.
+        </p>
+        <form onSubmit={save} className="form">
+          <label className="field">
+            <span>Novo PIN (4 a 6 dígitos)</span>
+            <input
+              inputMode="numeric"
+              autoComplete="off"
+              value={pin}
+              onChange={(e) =>
+                setPin(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              placeholder="Ex.: 1234"
+              required
+            />
+          </label>
+          <label className="field">
+            <span>Repita o PIN</span>
+            <input
+              inputMode="numeric"
+              autoComplete="off"
+              value={confirm}
+              onChange={(e) =>
+                setConfirm(e.target.value.replace(/\D/g, "").slice(0, 6))}
+              required
+            />
+          </label>
+          {error && (
+            <div className="alert alert-error" role="alert">{error}</div>
+          )}
+          <div className="modal-actions">
+            {member.hasPin && (
+              <button
+                type="button"
+                className="button button-ghost button-text-danger"
+                disabled={busy}
+                onClick={() => void disable()}
+              >
+                Desativar PIN
+              </button>
+            )}
+            <button
+              type="button"
+              className="button button-ghost"
+              disabled={busy}
+              onClick={onClose}
+            >
+              Cancelar
+            </button>
+            <button
+              type="submit"
+              className="button button-primary"
+              disabled={busy}
+            >
+              {busy ? "Salvando…" : "Salvar PIN"}
+            </button>
+          </div>
+        </form>
+    </Modal>
   );
 }

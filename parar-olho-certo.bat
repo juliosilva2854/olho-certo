@@ -8,5 +8,5 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0parar-olho-certo.ps1"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0parar-olho-certo.ps1" %*
 exit /b %ERRORLEVEL%

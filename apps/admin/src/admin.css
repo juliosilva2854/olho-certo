@@ -1,0 +1,75 @@
+/* Console do desenvolvedor: mesma identidade do Olho Certo, com
+   moldura própria p/ nunca confundir com o sistema do cliente. */
+
+.admin-boot {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+}
+
+.admin-login {
+  min-height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background:
+    radial-gradient(720px 420px at 15% -10%, var(--accent-soft, #e2f2e6), transparent 60%),
+    var(--bg, #faf6ef);
+}
+
+.admin-login-card {
+  width: min(420px, 100%);
+  display: grid;
+  gap: 14px;
+  padding: 28px;
+}
+
+.admin-login-card h1 {
+  margin: 0;
+  font-size: 1.45rem;
+}
+
+.admin-shell {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+
+.admin-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px clamp(16px, 4vw, 36px);
+  border-bottom: 1px solid var(--border, #e7ded2);
+  background: color-mix(in srgb, var(--surface, #fff) 88%, transparent);
+  backdrop-filter: blur(10px);
+}
+
+.admin-brand,
+.admin-user {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.admin-main {
+  width: min(1240px, 100%);
+  margin: 0 auto;
+  padding: clamp(16px, 3vw, 32px);
+  box-sizing: border-box;
+}
+
+.form-error {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #fdecea;
+  color: #8c2b1f;
+  font-size: 0.92rem;
+}

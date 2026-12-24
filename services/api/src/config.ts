@@ -16,6 +16,12 @@ export interface ServerConfig {
   platformAdminEmails: string[];
   /** Base do web p/ links de e-mail (recuperação de senha). */
   appBaseUrl?: string;
+  /**
+   * Base pública do web p/ links gerados (QR, delivery, convite).
+   * Env PUBLIC_BASE_URL (domínio em produção) tem prioridade sobre
+   * APP_BASE_URL; sem nenhuma, o web usa o IP da rede local em dev.
+   */
+  publicBaseUrl?: string;
   nodeEnv?: string;
   /**
    * Varredura periódica do motor de alertas (segundos).
@@ -64,7 +70,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     // tirar o e-mail da lista NÃO rebaixa quem já foi promovido.
     platformAdminEmails: (env.PLATFORM_ADMIN_EMAILS ?? "")
       .split(",").map((e) => e.trim().toLowerCase()).filter(Boolean),
-    appBaseUrl: env.APP_BASE_URL || undefined,
+    // .env antigo trazia APP_BASE_URL=http://localhost:5173: fora de
+    // produção isso é ignorado, senão os links gerados voltam a ser
+    // localhost e não abrem no celular (vale o IP da rede local).
+    publicBaseUrl: publicBaseUrl(env, isProduction),
+    appBaseUrl: publicBaseUrl(env, isProduction),
     nodeEnv: env.NODE_ENV,
     // Motor de alertas: varredura a cada N segundos (alertas por
     // tempo, ex.: esperando_pedido, disparam mesmo sem evento novo).
@@ -76,4 +86,22 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
       return Number.isFinite(parsed) && parsed >= 0 ? parsed : 60;
     })(),
   };
+}
+
+function publicBaseUrl(
+  env: NodeJS.ProcessEnv, isProduction: boolean,
+): string | undefined {
+  const raw = (env.PUBLIC_BASE_URL || env.APP_BASE_URL || "")
+    .trim().replace(/\/+$/, "");
+  if (!raw) return undefined;
+  if (!isProduction) {
+    try {
+      const host = new URL(raw).hostname.toLowerCase();
+      if (host === "localhost" || host === "127.0.0.1" || host === "::1")
+        return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  return raw;
 }

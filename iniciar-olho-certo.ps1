@@ -12,16 +12,24 @@
 #   4. roda npm install na API e no web, se faltar node_modules
 #   5. sobe o banco (docker compose up -d db) e espera ele ficar pronto
 #   6. carrega o .env e roda as migrations (npm run migrate)
-#   7. abre API (3333) e web (5173) em janelas separadas com titulo
-#   8. espera http://localhost:3333/health e abre o navegador
+#   7. sobe API (3333), web do cliente (5173) e painel master
+#      (5174, plataforma separada) em SEGUNDO PLANO, sem janela
+#      visivel; logs em logs\api.log e logs\web.log, PIDs salvos
+#   8. so abre o navegador depois que /health e o web respondem de
+#      verdade; se algo falhar, mostra o fim do log e nao abre nada
 #
-# Rodar de novo com tudo no ar nao quebra: portas ja em uso sao
-# detectadas e nenhuma janela duplicada e aberta.
+# Para depurar vendo os terminais: iniciar-olho-certo.bat -Visivel
+# Para parar tudo: parar-olho-certo.bat
+# Rodar de novo com tudo no ar nao quebra: servico ja respondendo e
+# reaproveitado, nenhum processo duplicado e aberto.
 #
 # Obs.: textos sem acento de proposito. O PowerShell 5.1 le .ps1 sem BOM
 # como ANSI e acento em UTF-8 viraria caractere quebrado na tela.
 
+param([switch]$Visivel)
+
 $ErrorActionPreference = "Continue"
+if ($env:OLHO_CERTO_VISIVEL -eq "1") { $Visivel = $true }
 
 # ---------------------------------------------------------------- raiz
 $root = $PSScriptRoot
@@ -30,8 +38,10 @@ Set-Location $root
 
 $apiDir = Join-Path $root "services\api"
 $webDir = Join-Path $root "apps\web"
+$adminDir = Join-Path $root "apps\admin"
 $envFile = Join-Path $apiDir ".env"
 $envExample = Join-Path $apiDir ".env.example"
+$logDir = Join-Path $root "logs"
 
 # ------------------------------------------------------------- helpers
 function Pausar {
@@ -131,8 +141,9 @@ Write-Host "Pasta do projeto: $root"
 Write-Host ""
 
 if ((-not (Test-Path (Join-Path $root "docker-compose.yml"))) -or
-    (-not (Test-Path $apiDir)) -or (-not (Test-Path $webDir))) {
-    Erro-E-Sair "Nao achei a estrutura do projeto aqui (docker-compose.yml, services\api, apps\web). Coloque iniciar-olho-certo.bat e .ps1 na raiz do projeto clonado e tente de novo."
+    (-not (Test-Path $apiDir)) -or (-not (Test-Path $webDir)) -or
+    (-not (Test-Path $adminDir))) {
+    Erro-E-Sair "Nao achei a estrutura do projeto aqui (docker-compose.yml, services\api, apps\web, apps\admin). Coloque iniciar-olho-certo.bat e .ps1 na raiz do projeto clonado e tente de novo."
 }
 
 # ------------------------------------------------------- pre-requisitos
@@ -242,8 +253,13 @@ if (-not (Test-Path $envFile)) {
 Carregar-Env $envFile
 
 # ---------------------------------------------------------- npm install
-foreach ($alvo in @(@{ Nome = "API"; Pasta = $apiDir }, @{ Nome = "web"; Pasta = $webDir })) {
-    if (-not (Test-Path (Join-Path $alvo.Pasta "node_modules"))) {
+foreach ($alvo in @(
+    @{ Nome = "API"; Pasta = $apiDir; Bin = "node_modules\.bin\tsx.cmd" },
+    @{ Nome = "web"; Pasta = $webDir; Bin = "node_modules\.bin\vite.cmd" },
+    @{ Nome = "painel master"; Pasta = $adminDir; Bin = "node_modules\.bin\vite.cmd" })) {
+    # node_modules pela metade (ZIP interrompido, install cancelado)
+    # tambem dispara install: confere o executavel, nao so a pasta.
+    if (-not (Test-Path (Join-Path $alvo.Pasta $alvo.Bin))) {
         Write-Host ""
         Write-Host "Instalando dependencias do $($alvo.Nome) (npm install) - pode demorar na primeira vez..."
         Push-Location $alvo.Pasta
@@ -301,81 +317,211 @@ if ($exitMigrate -ne 0) {
     Erro-E-Sair "As migrations falharam (veja o erro acima). Nada foi aberto. Corrija e rode o iniciador de novo."
 }
 
-# ------------------------------------------------- API e web (janelas)
-$apiJaNoAr = Test-HttpOk "http://localhost:3333/health"
-$apiPortaOcupada = Test-PortaEmUso 3333
-$webPortaOcupada = Test-PortaEmUso 5173
+# --------------------------------------- API e web em segundo plano
+# Sem janela visivel (a nao ser com -Visivel, para depurar): logs em
+# logs\api.log / logs\web.log (+ .err.log) e PID em logs\*.pid, que o
+# parar-olho-certo.bat usa para encerrar. Os processos filhos herdam
+# as variaveis do .env ja carregadas neste processo.
+if (-not (Test-Path $logDir)) {
+    New-Item -ItemType Directory -Path $logDir | Out-Null
+}
+if ([string]::IsNullOrWhiteSpace($env:HOST)) { $env:HOST = "0.0.0.0" }
+$apiPorta = 3333
+if ($env:PORT -match '^\d+$') { $apiPorta = [int]$env:PORT }
+$webPorta = 5173
+$adminPorta = 5174
+$apiHealth = "http://localhost:$apiPorta/health"
+$webUrl = "http://localhost:$webPorta"
+$adminUrl = "http://localhost:$adminPorta"
 
-function Abrir-Janela {
-    param([string]$Titulo, [string]$Comando)
-    # -EncodedCommand evita problema de aspas/espacos no caminho da pasta
-    $codificado = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($Comando))
-    Start-Process powershell -WorkingDirectory $root -ArgumentList @(
-        "-NoExit", "-ExecutionPolicy", "Bypass", "-EncodedCommand", $codificado)
+function Get-IpRedeLocal {
+    # IPv4 privado da interface com gateway (a rede de verdade, nao
+    # adaptador virtual do Docker/VirtualBox/Hyper-V).
+    try {
+        $candidatos = @()
+        foreach ($cfg in (Get-NetIPConfiguration -ErrorAction Stop)) {
+            if (-not $cfg.IPv4DefaultGateway) { continue }
+            foreach ($ip in $cfg.IPv4Address) {
+                $endereco = $ip.IPAddress
+                if ($endereco -match '^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)') {
+                    $pontos = 0
+                    if ($endereco -like "192.168.*") { $pontos += 3 }
+                    elseif ($endereco -like "10.*") { $pontos += 2 }
+                    else { $pontos += 1 }
+                    if ($cfg.InterfaceAlias -match 'Virtual|VMware|vEthernet|Docker|Hyper-V|WSL') {
+                        $pontos -= 5
+                    }
+                    $candidatos += [pscustomobject]@{ Ip = $endereco; Pontos = $pontos }
+                }
+            }
+        }
+        if ($candidatos.Count -gt 0) {
+            return ($candidatos | Sort-Object Pontos -Descending |
+                Select-Object -First 1).Ip
+        }
+    } catch {
+        # Sem Get-NetIPConfiguration (Windows antigo): tenta o basico.
+    }
+    try {
+        $ip = [System.Net.Dns]::GetHostAddresses(
+            [System.Net.Dns]::GetHostName()) |
+            Where-Object {
+                $_.AddressFamily -eq 'InterNetwork' -and
+                $_.IPAddressToString -match '^(192\.168\.|10\.|172\.(1[6-9]|2\d|3[01])\.)'
+            } | Select-Object -First 1
+        if ($ip) { return $ip.IPAddressToString }
+    } catch { }
+    return $null
 }
 
-$apiDirEsc = $apiDir.Replace("'", "''")
-$webDirEsc = $webDir.Replace("'", "''")
+function Mostrar-FimDoLog {
+    param([string]$Nome, [string]$Base)
+    foreach ($arquivo in @("$Base.err.log", "$Base.log")) {
+        $caminho = Join-Path $logDir $arquivo
+        if ((Test-Path $caminho) -and
+            (Get-Item $caminho).Length -gt 0) {
+            Write-Host ""
+            Write-Host "--- ultimas linhas de logs\$arquivo ($Nome) ---" -ForegroundColor Yellow
+            Get-Content $caminho -Tail 40 | ForEach-Object { Write-Host $_ }
+            Write-Host "--- fim de logs\$arquivo ---" -ForegroundColor Yellow
+        }
+    }
+}
 
+function Iniciar-Servico {
+    param([string]$Nome, [string]$Pasta, [string]$Base, [string]$Comando)
+    $logOut = Join-Path $logDir "$Base.log"
+    $logErr = Join-Path $logDir "$Base.err.log"
+    $pidFile = Join-Path $logDir "$Base.pid"
+    $argumentos = @{
+        FilePath         = "cmd.exe"
+        ArgumentList     = @("/c", $Comando)
+        WorkingDirectory = $Pasta
+        PassThru         = $true
+    }
+    if ($Visivel) {
+        $argumentos.WindowStyle = "Normal"
+    } else {
+        $argumentos.WindowStyle = "Hidden"
+        $argumentos.RedirectStandardOutput = $logOut
+        $argumentos.RedirectStandardError = $logErr
+    }
+    $processo = Start-Process @argumentos
+    Set-Content -Path $pidFile -Value $processo.Id -Encoding ASCII
+    Write-Host "$Nome subindo em segundo plano (PID $($processo.Id), log em logs\$Base.log)."
+    return $processo
+}
+
+function Parar-ProcessoIniciado {
+    param($Processo, [string]$Base)
+    if ($Processo -and -not $Processo.HasExited) {
+        & taskkill.exe /PID $Processo.Id /T /F 2>$null | Out-Null
+    }
+    $pidFile = Join-Path $logDir "$Base.pid"
+    if (Test-Path $pidFile) { Remove-Item $pidFile -Force }
+}
+
+$apiJaNoAr = Test-HttpOk $apiHealth
+$webJaNoAr = Test-HttpOk $webUrl
+$adminJaNoAr = Test-HttpOk $adminUrl
+
+if ((-not $apiJaNoAr) -and (Test-PortaEmUso $apiPorta)) {
+    Erro-E-Sair "A porta $apiPorta esta ocupada, mas $apiHealth nao responde. Pode ser uma API antiga travada ou outro programa. Rode o parar-olho-certo.bat (ou feche o programa da porta $apiPorta) e tente de novo. Nada foi aberto."
+}
+if ((-not $webJaNoAr) -and (Test-PortaEmUso $webPorta)) {
+    Erro-E-Sair "A porta $webPorta esta ocupada, mas $webUrl nao responde. Rode o parar-olho-certo.bat (ou feche o programa da porta $webPorta) e tente de novo. Nada foi aberto."
+}
+if ((-not $adminJaNoAr) -and (Test-PortaEmUso $adminPorta)) {
+    Erro-E-Sair "A porta $adminPorta esta ocupada, mas $adminUrl nao responde. Rode o parar-olho-certo.bat (ou feche o programa da porta $adminPorta) e tente de novo. Nada foi aberto."
+}
+
+$procApi = $null
+$procWeb = $null
+$procAdmin = $null
+Write-Host ""
 if ($apiJaNoAr) {
-    Write-Host ""
-    Write-Host "A API ja esta no ar em http://localhost:3333 - nao vou abrir outra janela." -ForegroundColor Yellow
-    Write-Host "(Se voce atualizou o codigo agora, feche a janela da API e rode o iniciador de novo para ela pegar a versao nova.)"
-} elseif ($apiPortaOcupada) {
-    Write-Host ""
-    Write-Host "Aviso: a porta 3333 esta ocupada, mas /health nao responde. Pode ser uma API subindo ou outro programa." -ForegroundColor Yellow
-    Write-Host "Nao vou abrir outra janela da API. Se nao subir, feche o que usa a porta 3333 e rode de novo."
+    Write-Host "A API ja esta respondendo em $apiHealth - reaproveitando." -ForegroundColor Yellow
+    Write-Host "(Atualizou o codigo? Rode o parar-olho-certo.bat e o iniciador de novo.)"
 } else {
-    $apiCmd = "`$Host.UI.RawUI.WindowTitle = 'Olho Certo - API (porta 3333)'; " +
-        "Set-Location '$apiDirEsc'; " +
-        "Get-Content .env | ForEach-Object { if (`$_ -match '^\s*([^#=\s]+)\s*=(.*)$') { [Environment]::SetEnvironmentVariable(`$matches[1].Trim(), `$matches[2].Trim(), 'Process') } }; " +
-        "Write-Host 'Olho Certo - API em http://localhost:3333 (Ctrl+C para parar)' -ForegroundColor Green; " +
-        "npm run dev"
-    Write-Host ""
-    Write-Host "Abrindo a API em janela separada (porta 3333)..."
-    Abrir-Janela "Olho Certo - API" $apiCmd
+    $procApi = Iniciar-Servico "API" $apiDir "api" "npx tsx src/server.ts"
 }
-
-if ($webPortaOcupada) {
-    Write-Host "O web ja parece estar no ar em http://localhost:5173 - nao vou abrir outra janela." -ForegroundColor Yellow
+if ($webJaNoAr) {
+    Write-Host "O web ja esta respondendo em $webUrl - reaproveitando." -ForegroundColor Yellow
 } else {
-    $webCmd = "`$Host.UI.RawUI.WindowTitle = 'Olho Certo - Web (porta 5173)'; " +
-        "Set-Location '$webDirEsc'; " +
-        "Write-Host 'Olho Certo - Web em http://localhost:5173 (Ctrl+C para parar)' -ForegroundColor Green; " +
-        "npm run dev"
-    Write-Host "Abrindo o web em janela separada (porta 5173)..."
-    Abrir-Janela "Olho Certo - Web" $webCmd
+    $procWeb = Iniciar-Servico "Web" $webDir "web" "npx vite --host --port 5173"
+}
+if ($adminJaNoAr) {
+    Write-Host "O painel master ja esta respondendo em $adminUrl - reaproveitando." -ForegroundColor Yellow
+} else {
+    $procAdmin = Iniciar-Servico "Painel master" $adminDir "admin" "npx vite --host --port 5174"
 }
 
-# ------------------------------------------- espera a API e abre o site
-if (-not $apiJaNoAr) {
+# So abre o navegador com API e web respondendo de verdade. Se um dos
+# dois morrer ou nao responder, mostra o log e encerra o que subiu -
+# nunca abre tela quebrada calado.
+Write-Host ""
+Write-Host "Esperando API ($apiHealth), web ($webUrl) e painel master ($adminUrl) responderem..."
+$pronto = $false
+$falha = $null
+for ($i = 0; $i -lt 60; $i++) {
+    if ($procApi -and $procApi.HasExited) {
+        $falha = "A API encerrou sozinha (codigo $($procApi.ExitCode))."
+        break
+    }
+    if ($procWeb -and $procWeb.HasExited) {
+        $falha = "O web encerrou sozinho (codigo $($procWeb.ExitCode))."
+        break
+    }
+    if ($procAdmin -and $procAdmin.HasExited) {
+        $falha = "O painel master encerrou sozinho (codigo $($procAdmin.ExitCode))."
+        break
+    }
+    if ((Test-HttpOk $apiHealth) -and (Test-HttpOk $webUrl) -and
+        (Test-HttpOk $adminUrl)) {
+        $pronto = $true
+        break
+    }
+    Start-Sleep -Seconds 2
+}
+if (-not $pronto -and -not $falha) {
+    $falha = "API, web ou painel master nao responderam em 120 segundos."
+}
+if (-not $pronto) {
     Write-Host ""
-    Write-Host "Esperando a API responder em http://localhost:3333/health ..."
-    $apiPronta = $false
-    for ($i = 0; $i -lt 45; $i++) {
-        if (Test-HttpOk "http://localhost:3333/health") { $apiPronta = $true; break }
-        Start-Sleep -Seconds 2
-    }
-    if (-not $apiPronta) {
-        Write-Host "A API ainda nao respondeu depois de 90 segundos." -ForegroundColor Yellow
-        Write-Host "Olhe a janela 'Olho Certo - API': o erro (se houver) esta la."
-        Write-Host "Quando ela subir, abra http://localhost:5173 no navegador."
-        Pausar
-        exit 1
-    }
+    Write-Host "ERRO: $falha" -ForegroundColor Red
+    Mostrar-FimDoLog "API" "api"
+    Mostrar-FimDoLog "web" "web"
+    Mostrar-FimDoLog "painel master" "admin"
+    Write-Host ""
+    Write-Host "Encerrando o que foi iniciado agora. Corrija o erro acima"
+    Write-Host "(logs completos na pasta logs) e rode o iniciador de novo."
+    Write-Host "Para ver os terminais ao vivo: iniciar-olho-certo.bat -Visivel"
+    if ($procApi) { Parar-ProcessoIniciado $procApi "api" }
+    if ($procWeb) { Parar-ProcessoIniciado $procWeb "web" }
+    if ($procAdmin) { Parar-ProcessoIniciado $procAdmin "admin" }
+    Pausar
+    exit 1
 }
 
-# Da um tempinho para o Vite subir antes de abrir o navegador
-for ($i = 0; $i -lt 15; $i++) {
-    if (Test-PortaEmUso 5173) { break }
-    Start-Sleep -Seconds 1
+$ipRede = Get-IpRedeLocal
+Write-Host ""
+Write-Host "Tudo no ar, sem janela de terminal aberta." -ForegroundColor Green
+Write-Host "  Sistema do cliente (neste PC):  $webUrl"
+Write-Host "  Painel master (so voce, admin): $adminUrl" -ForegroundColor Green
+if ($ipRede) {
+    Write-Host "  Cliente na rede (celular):      http://${ipRede}:$webPorta" -ForegroundColor Green
+    Write-Host "  Painel master na rede:          http://${ipRede}:$adminPorta"
+    Write-Host "  Os QRs e links gerados no sistema ja usam esse IP."
+    Write-Host "  Se o celular nao abrir, o Windows pode ter bloqueado no"
+    Write-Host "  firewall: permita o Node.js em rede PRIVADA quando ele perguntar"
+    Write-Host "  (ou em Configuracoes > Firewall > Permitir um aplicativo)."
+} else {
+    Write-Host "  Nao detectei IP de rede local; confira se o PC esta no Wi-Fi/cabo"
+    Write-Host "  da mesma rede do celular para usar os QRs."
 }
-
 Write-Host ""
-Write-Host "Tudo no ar. Abrindo http://localhost:5173 no navegador..." -ForegroundColor Green
-Start-Process "http://localhost:5173"
-
-Write-Host ""
-Write-Host "Para parar: feche as janelas da API e do web (ou Ctrl+C nelas)"
-Write-Host "e, se quiser desligar o banco tambem, rode o parar-olho-certo.bat."
-Pausar "Pressione Enter para fechar esta janela (API e web continuam rodando)"
+Write-Host "Logs: logs\api.log, logs\web.log e logs\admin.log"
+Write-Host "Para parar tudo (API, web, painel master e banco): parar-olho-certo.bat"
+Write-Host "Abrindo $webUrl no navegador..."
+Start-Process $webUrl
+Pausar "Pressione Enter para fechar esta janela (o sistema continua rodando em segundo plano)"

@@ -13,6 +13,7 @@ import {
   clearTokens,
   getAccessToken,
   getRefreshToken,
+  setAccessTokenOnly,
   setSessionExpiredHandler,
   setTenantSuspendedHandler,
   setTokens,
@@ -28,6 +29,14 @@ interface AuthState {
   tenants: Tenant[];
   activeTenant: Tenant | null;
   login: (email: string, password: string) => Promise<void>;
+  /** Login rápido por PIN no terminal compartilhado. */
+  pinLogin: (tenantSlug: string, pin: string) => Promise<void>;
+  /** "pin" = sessão curta de terminal (sem áreas sensíveis). */
+  authMethod: "password" | "pin";
+  /** Bloqueio automático da sessão de PIN (min; 0 = nunca). */
+  pinAutoLockMinutes: number;
+  /** Bloquear/trocar usuário: encerra a sessão e volta ao PIN. */
+  lock: () => void;
   register: (input: {
     tenantName: string;
     name: string;
@@ -71,6 +80,9 @@ interface SessionResponse {
 
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<AuthState["status"]>("loading");
+  const [authMethod, setAuthMethod] =
+    useState<"password" | "pin">("password");
+  const [pinAutoLockMinutes, setPinAutoLockMinutes] = useState(5);
   const [user, setUser] = useState<User | null>(null);
   const [tenants, setTenants] = useState<Tenant[]>([]);
   const [activeTenantId, setActiveTenantId] = useState<string | null>(
@@ -126,6 +138,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const clearSession = useCallback(() => {
     clearTokens();
+    setAuthMethod("password");
     localStorage.removeItem(TENANT_KEY);
     setUser(null);
     setTenants([]);
@@ -167,8 +180,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setStatus("anonymous");
       return;
     }
-    api<{ user: User; tenants: Tenant[] }>("/me")
-      .then((data) => applySession(data.user, data.tenants ?? []))
+    api<{ user: User; tenants: Tenant[]; authMethod?: string }>("/me")
+      .then((data) => {
+        setAuthMethod(data.authMethod === "pin" ? "pin" : "password");
+        applySession(data.user, data.tenants ?? []);
+      })
       .catch(() => clearSession());
   }, [applySession, clearSession]);
 
@@ -180,10 +196,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         auth: false,
       });
       setTokens(data.accessToken, data.refreshToken);
+      setAuthMethod("password");
       applySession(data.user, data.tenants ?? []);
     },
     [applySession],
   );
+
+  const pinLogin = useCallback(
+    async (tenantSlug: string, pin: string) => {
+      const data = await api<{
+        user: User; tenants?: Tenant[]; tenant?: Tenant;
+        accessToken: string; pinAutoLockMinutes?: number;
+      }>("/auth/pin-login", {
+        method: "POST", body: { tenantSlug, pin }, auth: false,
+      });
+      // Sessão de PIN não tem refresh: guarda só o access token curto.
+      setAccessTokenOnly(data.accessToken);
+      setAuthMethod("pin");
+      setPinAutoLockMinutes(data.pinAutoLockMinutes ?? 5);
+      const tenants = data.tenants ?? (data.tenant ? [data.tenant] : []);
+      applySession(data.user, tenants, tenants[0]?.id);
+    },
+    [applySession],
+  );
+
+  const lock = useCallback(() => {
+    clearSession();
+  }, [clearSession]);
 
   const register = useCallback(
     async (input: {
@@ -257,6 +296,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       tenants,
       activeTenant: tenants.find((t) => t.id === activeTenantId) ?? null,
       login,
+      pinLogin,
+      authMethod,
+      pinAutoLockMinutes,
+      lock,
       register,
       logout,
       selectTenant,
@@ -274,6 +317,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       tenants,
       activeTenantId,
       login,
+      pinLogin,
+      authMethod,
+      pinAutoLockMinutes,
+      lock,
       register,
       logout,
       selectTenant,

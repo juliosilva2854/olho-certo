@@ -47,6 +47,8 @@ export interface Member {
   user: User;
   role: Role;
   joinedAt?: string;
+  /** PIN de terminal definido? (o PIN nunca é exposto) */
+  hasPin?: boolean;
 }
 
 export interface Category {
@@ -952,6 +954,7 @@ export interface TenantSettings {
   showServiceFee: boolean;
   suggestedTipPercent: number;
   menuMode: MenuMode;
+  pinAutoLockMinutes: number;
 }
 
 export type TenantSettingsPatch = Partial<

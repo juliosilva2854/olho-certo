@@ -1,8 +1,9 @@
-# Olho Certo - parar o banco (Windows / PowerShell 5.1)
+# Olho Certo - parar tudo (Windows / PowerShell 5.1)
 #
-# Para os containers do docker-compose.yml desta pasta (o banco).
-# A API e o web rodam nas janelas que o iniciador abriu: feche essas
-# janelas (ou aperte Ctrl+C nelas) para parar os dois.
+# Encerra a API e o web que o iniciador subiu em segundo plano (pelos
+# PIDs salvos em logs\api.pid, logs\web.pid e logs\admin.pid; se o
+# arquivo sumiu, procura quem esta nas portas 3333/5173/5174 e so encerra se for processo deste
+# projeto) e para o banco no Docker (os dados ficam no volume).
 # Textos sem acento de proposito (PowerShell 5.1 sem BOM le como ANSI).
 
 $ErrorActionPreference = "Continue"
@@ -10,34 +11,82 @@ $ErrorActionPreference = "Continue"
 $root = $PSScriptRoot
 if ([string]::IsNullOrEmpty($root)) { $root = (Get-Location).Path }
 Set-Location $root
+$logDir = Join-Path $root "logs"
 
 Write-Host "=== Olho Certo - parar ===" -ForegroundColor Green
 Write-Host "Pasta do projeto: $root"
 Write-Host ""
 
-if (-not (Test-Path (Join-Path $root "docker-compose.yml"))) {
-    Write-Host "ERRO: nao achei o docker-compose.yml aqui. Coloque este arquivo na raiz do projeto." -ForegroundColor Red
-    [void](Read-Host "Pressione Enter para fechar")
-    exit 1
+function Parar-PeloPid {
+    param([string]$Nome, [string]$Base)
+    $pidFile = Join-Path $logDir "$Base.pid"
+    if (-not (Test-Path $pidFile)) { return $false }
+    $pidSalvo = (Get-Content $pidFile -ErrorAction SilentlyContinue |
+        Select-Object -First 1)
+    Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
+    if ("$pidSalvo" -notmatch '^\d+$') { return $false }
+    $processo = Get-Process -Id ([int]$pidSalvo) -ErrorAction SilentlyContinue
+    if (-not $processo) {
+        Write-Host "$Nome ja estava parado (PID $pidSalvo nao existe mais)."
+        return $true
+    }
+    Write-Host "Encerrando $Nome (PID $pidSalvo e processos filhos)..."
+    & taskkill.exe /PID $pidSalvo /T /F 2>$null | Out-Null
+    return $true
 }
 
-if ($null -eq (Get-Command docker -ErrorAction SilentlyContinue)) {
-    Write-Host "Docker nao encontrado nesta maquina - nada para parar aqui." -ForegroundColor Yellow
-    Write-Host "Se ele foi desinstalado, baixe em https://www.docker.com/products/docker-desktop"
+function Parar-PelaPorta {
+    param([string]$Nome, [int]$Porta)
+    # Reserva: sem arquivo de PID, procura o dono da porta e so encerra
+    # se a linha de comando apontar para este projeto (nunca mata
+    # programa de outra pessoa que por acaso use a mesma porta).
+    try {
+        $conexoes = Get-NetTCPConnection -LocalPort $Porta `
+            -State Listen -ErrorAction Stop
+    } catch {
+        return
+    }
+    foreach ($conexao in $conexoes) {
+        $dono = $conexao.OwningProcess
+        $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $dono" `
+            -ErrorAction SilentlyContinue
+        $linha = ""
+        if ($proc) { $linha = "$($proc.CommandLine)" }
+        if ($linha -and $linha.IndexOf($root,
+                [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            Write-Host "Encerrando $Nome na porta $Porta (PID $dono)..."
+            & taskkill.exe /PID $dono /T /F 2>$null | Out-Null
+        } elseif ($linha -match 'tsx|vite') {
+            Write-Host "A porta $Porta esta com um processo que parece do Olho Certo (PID $dono), mas nao confirmei a pasta. Nao vou encerrar sozinho; feche manualmente se for o caso." -ForegroundColor Yellow
+        }
+    }
+}
+
+$apiParada = Parar-PeloPid "API" "api"
+$webParado = Parar-PeloPid "Web" "web"
+$adminParado = Parar-PeloPid "Painel master" "admin"
+if (-not $apiParada) { Parar-PelaPorta "API" 3333 }
+if (-not $webParado) { Parar-PelaPorta "Web" 5173 }
+if (-not $adminParado) { Parar-PelaPorta "Painel master" 5174 }
+
+Write-Host ""
+if (-not (Test-Path (Join-Path $root "docker-compose.yml"))) {
+    Write-Host "Nao achei o docker-compose.yml aqui; banco nao foi parado." -ForegroundColor Yellow
+} elseif ($null -eq (Get-Command docker -ErrorAction SilentlyContinue)) {
+    Write-Host "Docker nao encontrado nesta maquina - banco nao foi parado aqui." -ForegroundColor Yellow
 } else {
     & docker compose version 2>$null | Out-Null
     if ($LASTEXITCODE -eq 0) {
-        Write-Host "Parando os containers (docker compose stop)..."
+        Write-Host "Parando o banco (docker compose stop)..."
         & docker compose stop
     } elseif ($null -ne (Get-Command docker-compose -ErrorAction SilentlyContinue)) {
-        Write-Host "Parando os containers (docker-compose stop)..."
+        Write-Host "Parando o banco (docker-compose stop)..."
         & docker-compose stop
     } else {
         Write-Host "Docker sem o Compose (nem 'docker compose' nem 'docker-compose'). Atualize o Docker Desktop." -ForegroundColor Yellow
         [void](Read-Host "Pressione Enter para fechar")
         exit 1
     }
-
     if ($LASTEXITCODE -ne 0) {
         Write-Host "O Docker nao respondeu ao stop. Se o Docker Desktop ja estiver fechado, o banco ja esta parado." -ForegroundColor Yellow
     } else {
@@ -46,6 +95,5 @@ if ($null -eq (Get-Command docker -ErrorAction SilentlyContinue)) {
 }
 
 Write-Host ""
-Write-Host "Lembrete: a API e o web nao param por aqui."
-Write-Host "Feche as janelas 'Olho Certo - API' e 'Olho Certo - Web' (ou Ctrl+C nelas)."
+Write-Host "Tudo parado. Para subir de novo: iniciar-olho-certo.bat"
 [void](Read-Host "Pressione Enter para fechar")

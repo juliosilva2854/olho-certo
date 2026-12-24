@@ -78,6 +78,9 @@ const toPasswordReset = (r: Row): PasswordReset => ({
 });
 const toMembership = (r: Row): Membership => ({
   tenantId: r.tenant_id, userId: r.user_id, role: r.role,
+  pinHash: r.pin_hash ?? null, pinLookup: r.pin_lookup ?? null,
+  pinFailedAttempts: r.pin_failed_attempts ?? 0,
+  pinLockedUntil: asDate(r.pin_locked_until),
   createdAt: r.created_at,
 });
 const toRefresh = (r: Row): RefreshTokenRecord => ({
@@ -195,6 +198,7 @@ const toTenantSettings = (r: Row): TenantSettings => ({
   qrMessage: r.qr_message, showServiceFee: r.show_service_fee,
   suggestedTipPercent: r.suggested_tip_percent,
   menuMode: r.menu_mode ?? "collective",
+  pinAutoLockMinutes: r.pin_auto_lock_minutes ?? 5,
   updatedAt: r.updated_at,
 });
 const toParticipant = (r: Row): OrderParticipant => ({
@@ -607,14 +611,15 @@ export class PgStore implements Store {
 
   async listMembers(tenantId: string): Promise<MemberView[]> {
     const { rows } = await this.pool.query(
-      `SELECT u.id, u.email, u.name, m.role, m.created_at
+      `SELECT u.id, u.email, u.name, m.role, m.created_at,
+              (m.pin_hash IS NOT NULL) AS has_pin
        FROM memberships m JOIN users u ON u.id = m.user_id
        WHERE m.tenant_id = $1 ORDER BY u.name`,
       [tenantId],
     );
     return rows.map((r: Row) => ({
       user: { id: r.id, email: r.email, name: r.name },
-      role: r.role, createdAt: r.created_at,
+      role: r.role, createdAt: r.created_at, hasPin: r.has_pin === true,
     }));
   }
 
@@ -629,7 +634,7 @@ export class PgStore implements Store {
       );
       return {
         user: { id: user.id, email: user.email, name: user.name },
-        role, createdAt: rows[0].created_at,
+        role, createdAt: rows[0].created_at, hasPin: false,
       };
     } catch (err) {
       const e = err as { code?: string };
@@ -654,6 +659,87 @@ export class PgStore implements Store {
       [tenantId, userId],
     );
     return (rowCount ?? 0) > 0;
+  }
+
+  async setMemberPin(
+    tenantId: string, userId: string, pinHash: string, pinLookup: string,
+  ) {
+    try {
+      const { rowCount } = await this.pool.query(
+        `UPDATE memberships
+         SET pin_hash = $3, pin_lookup = $4, pin_failed_attempts = 0,
+             pin_locked_until = NULL, pin_updated_at = now(),
+             updated_at = now()
+         WHERE tenant_id = $1 AND user_id = $2`,
+        [tenantId, userId, pinHash, pinLookup],
+      );
+      return (rowCount ?? 0) > 0 ? "ok" as const : "not_found" as const;
+    } catch (err) {
+      const e = err as { code?: string };
+      if (e.code === "23505") return "duplicate" as const;
+      throw err;
+    }
+  }
+
+  async clearMemberPin(tenantId: string, userId: string) {
+    const { rowCount } = await this.pool.query(
+      `UPDATE memberships
+       SET pin_hash = NULL, pin_lookup = NULL, pin_failed_attempts = 0,
+           pin_locked_until = NULL, pin_updated_at = now(),
+           updated_at = now()
+       WHERE tenant_id = $1 AND user_id = $2`,
+      [tenantId, userId],
+    );
+    return (rowCount ?? 0) > 0;
+  }
+
+  async findMemberByPinLookup(tenantId: string, pinLookup: string) {
+    const { rows } = await this.pool.query(
+      `SELECT m.*, u.email, u.name, u.password_hash, u.platform_role,
+              u.created_at AS user_created_at
+       FROM memberships m JOIN users u ON u.id = m.user_id
+       WHERE m.tenant_id = $1 AND m.pin_lookup = $2`,
+      [tenantId, pinLookup],
+    );
+    if (!rows[0]) return null;
+    const r = rows[0];
+    return {
+      user: {
+        id: r.user_id, email: r.email, name: r.name,
+        passwordHash: r.password_hash,
+        platformRole: r.platform_role ?? "none",
+        createdAt: r.user_created_at,
+      },
+      membership: toMembership(r),
+    };
+  }
+
+  async registerPinAttempt(
+    tenantId: string, userId: string, success: boolean,
+    lockedUntil: Date | null,
+  ) {
+    if (success) {
+      await this.pool.query(
+        `UPDATE memberships
+         SET pin_failed_attempts = 0, pin_locked_until = NULL
+         WHERE tenant_id = $1 AND user_id = $2`,
+        [tenantId, userId],
+      );
+    } else {
+      await this.pool.query(
+        `UPDATE memberships
+         SET pin_failed_attempts = pin_failed_attempts + 1,
+             pin_locked_until = $3
+         WHERE tenant_id = $1 AND user_id = $2`,
+        [tenantId, userId, lockedUntil],
+      );
+    }
+  }
+
+  async getTenantBySlug(slug: string) {
+    const { rows } = await this.pool.query(
+      "SELECT * FROM tenants WHERE slug = $1", [slug]);
+    return rows[0] ? toTenant(rows[0]) : null;
   }
 
   async countOwners(tenantId: string) {
@@ -2625,7 +2711,7 @@ export class PgStore implements Store {
       `INSERT INTO tenant_settings (
          tenant_id, display_name, logo_url, accent_color, default_theme,
          density, service_fee_percent, qr_message, show_service_fee,
-         suggested_tip_percent, menu_mode)
+         suggested_tip_percent, menu_mode, pin_auto_lock_minutes)
        VALUES ($1,
          CASE WHEN $2 THEN $3 ELSE NULL END,
          CASE WHEN $4 THEN $5 ELSE NULL END,
@@ -2636,7 +2722,8 @@ export class PgStore implements Store {
          CASE WHEN $14 THEN $15 ELSE NULL END,
          CASE WHEN $16 THEN $17 ELSE true END,
          CASE WHEN $18 THEN $19::integer ELSE NULL END,
-         CASE WHEN $20 THEN $21::text ELSE 'collective' END)
+         CASE WHEN $20 THEN $21::text ELSE 'collective' END,
+         CASE WHEN $22 THEN $23::integer ELSE 5 END)
        ON CONFLICT (tenant_id) DO UPDATE SET
          display_name = CASE WHEN $2 THEN $3
            ELSE tenant_settings.display_name END,
@@ -2658,6 +2745,8 @@ export class PgStore implements Store {
            ELSE tenant_settings.suggested_tip_percent END,
          menu_mode = CASE WHEN $20 THEN $21::text
            ELSE tenant_settings.menu_mode END,
+         pin_auto_lock_minutes = CASE WHEN $22 THEN $23::integer
+           ELSE tenant_settings.pin_auto_lock_minutes END,
          updated_at = now()
        RETURNING *`,
       [tenantId,
@@ -2670,7 +2759,8 @@ export class PgStore implements Store {
        has(patch.qrMessage), patch.qrMessage ?? null,
        has(patch.showServiceFee), patch.showServiceFee ?? null,
        has(patch.suggestedTipPercent), patch.suggestedTipPercent ?? null,
-       has(patch.menuMode), patch.menuMode ?? null]);
+       has(patch.menuMode), patch.menuMode ?? null,
+       has(patch.pinAutoLockMinutes), patch.pinAutoLockMinutes ?? null]);
     return toTenantSettings(rows[0]);
   }
 
