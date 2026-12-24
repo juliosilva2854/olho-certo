@@ -101,11 +101,40 @@ function Test-PortaEmUso {
 
 function Test-HttpOk {
     param([string]$Url)
+    # Sonda HTTP crua via TcpClient em 127.0.0.1, de proposito SEM
+    # Invoke-WebRequest: ele passa pelo proxy do sistema (WinINET) e
+    # resolve "localhost" por DNS, e em maquina com proxy configurado
+    # a sonda nunca enxerga o servico local - o iniciador ficava
+    # esperando ate o timeout com tudo no ar. Aqui e socket direto:
+    # sem proxy, sem DNS, sem TLS. So le a linha de status.
+    $porta = 80
+    $caminho = "/"
+    if ($Url -match '^https?://[^/:]+(?::(\d+))?(/\S*)?$') {
+        if ($matches[1]) { $porta = [int]$matches[1] }
+        if ($matches[2]) { $caminho = $matches[2] }
+    } else {
+        return $false
+    }
+    $cliente = New-Object System.Net.Sockets.TcpClient
     try {
-        $r = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec 2
-        return ($r.StatusCode -eq 200)
+        $async = $cliente.BeginConnect("127.0.0.1", $porta, $null, $null)
+        if (-not $async.AsyncWaitHandle.WaitOne(1500)) { return $false }
+        $cliente.EndConnect($async)
+        $cliente.SendTimeout = 1500
+        $cliente.ReceiveTimeout = 1500
+        $fluxo = $cliente.GetStream()
+        $pedido = "GET $caminho HTTP/1.1`r`nHost: 127.0.0.1:$porta`r`nConnection: close`r`n`r`n"
+        $bytesPedido = [System.Text.Encoding]::ASCII.GetBytes($pedido)
+        $fluxo.Write($bytesPedido, 0, $bytesPedido.Length)
+        $buffer = New-Object byte[] 1024
+        $lidos = $fluxo.Read($buffer, 0, $buffer.Length)
+        if ($lidos -le 0) { return $false }
+        $resposta = [System.Text.Encoding]::ASCII.GetString($buffer, 0, $lidos)
+        return ($resposta -match '^HTTP/\d+(\.\d+)? 200( |\r|$)')
     } catch {
         return $false
+    } finally {
+        $cliente.Close()
     }
 }
 
@@ -1062,12 +1091,12 @@ if ($apiJaNoAr) {
 if ($webJaNoAr) {
     Write-Host "O web ja esta respondendo em $webUrl - reaproveitando." -ForegroundColor Yellow
 } else {
-    $procWeb = Iniciar-Servico "Web" $webDir "web" ".\node_modules\.bin\vite.cmd --host --port 5173"
+    $procWeb = Iniciar-Servico "Web" $webDir "web" ".\node_modules\.bin\vite.cmd --host --port 5173 --strictPort"
 }
 if ($adminJaNoAr) {
     Write-Host "O painel master ja esta respondendo em $adminUrl - reaproveitando." -ForegroundColor Yellow
 } else {
-    $procAdmin = Iniciar-Servico "Painel master" $adminDir "admin" ".\node_modules\.bin\vite.cmd --host --port 5174"
+    $procAdmin = Iniciar-Servico "Painel master" $adminDir "admin" ".\node_modules\.bin\vite.cmd --host --port 5174 --strictPort"
 }
 
 # So abre o navegador com API e web respondendo de verdade. Se um dos
@@ -1077,6 +1106,10 @@ Write-Host ""
 Write-Host "Esperando API ($apiHealth), web ($webUrl) e painel master ($adminUrl) responderem..."
 $pronto = $false
 $falha = $null
+$apiOk = $apiJaNoAr
+$webOk = $webJaNoAr
+$adminOk = $adminJaNoAr
+$statusAnterior = ""
 for ($i = 0; $i -lt 60; $i++) {
     if ($procApi -and $procApi.HasExited) {
         $falha = "A API encerrou sozinha (codigo $($procApi.ExitCode))."
@@ -1090,15 +1123,29 @@ for ($i = 0; $i -lt 60; $i++) {
         $falha = "O painel master encerrou sozinho (codigo $($procAdmin.ExitCode))."
         break
     }
-    if ((Test-HttpOk $apiHealth) -and (Test-HttpOk $webUrl) -and
-        (Test-HttpOk $adminUrl)) {
+    if (-not $apiOk) { $apiOk = Test-HttpOk $apiHealth }
+    if (-not $webOk) { $webOk = Test-HttpOk $webUrl }
+    if (-not $adminOk) { $adminOk = Test-HttpOk $adminUrl }
+    $statusApi = if ($apiOk) { "ok" } else { "aguardando" }
+    $statusWeb = if ($webOk) { "ok" } else { "aguardando" }
+    $statusAdmin = if ($adminOk) { "ok" } else { "aguardando" }
+    $status = "  API: $statusApi | web: $statusWeb | painel master: $statusAdmin"
+    if ($status -ne $statusAnterior) {
+        Write-Host $status
+        $statusAnterior = $status
+    }
+    if ($apiOk -and $webOk -and $adminOk) {
         $pronto = $true
         break
     }
     Start-Sleep -Seconds 2
 }
 if (-not $pronto -and -not $falha) {
-    $falha = "API, web ou painel master nao responderam em 120 segundos."
+    $faltando = @()
+    if (-not $apiOk) { $faltando += "API ($apiHealth)" }
+    if (-not $webOk) { $faltando += "web ($webUrl)" }
+    if (-not $adminOk) { $faltando += "painel master ($adminUrl)" }
+    $falha = "Nao respondeu em 120 segundos: " + ($faltando -join ", ") + "."
 }
 if (-not $pronto) {
     Write-Host ""

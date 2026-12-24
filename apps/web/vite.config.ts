@@ -54,9 +54,9 @@ const securityHeaders = {
 
 export default defineConfig({
   plugins: [react(), cspMeta()],
-  server: { port: 5173, host: true, headers: securityHeaders },
+  server: { port: 5173, strictPort: true, host: true, headers: securityHeaders },
   preview: {
-    port: 5173, host: true,
+    port: 5173, strictPort: true, host: true,
     headers: {
       ...securityHeaders,
       "Content-Security-Policy": `${CSP}; frame-ancestors 'none'`,
