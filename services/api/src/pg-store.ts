@@ -4312,8 +4312,12 @@ export class PgStore implements Store {
       // Escapa curingas do LIKE: busca literal, igual à memória.
       const escaped = q.trim().toLowerCase().replace(/[\\%_]/g, "\\$&");
       values.push(`%${escaped}%`);
-      values.push(`%${q.replace(/\D/g, "")}%`);
-      filter = `AND (lower(c.name) LIKE $2 OR c.phone LIKE $3)`;
+      const digits = q.replace(/\D/g, "");
+      values.push(digits);
+      // Sem dígito na busca, telefone não casa: LIKE '%%' traria
+      // todos os clientes (a busca por nome viraria listagem geral).
+      filter = `AND (lower(c.name) LIKE $2 OR
+        ($3 <> '' AND c.phone LIKE '%' || $3 || '%'))`;
     }
     const { rows } = await this.pool.query(
       `${PgStore.CUSTOMER_SQL}

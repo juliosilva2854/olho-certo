@@ -2881,11 +2881,14 @@ export class MemoryStore implements Store {
   }
   async listCustomers(tenantId: string, q?: string) {
     const needle = q?.trim().toLowerCase();
+    const digits = needle?.replace(/\D/g, "") ?? "";
     return this.customers
       .filter((c) => c.tenantId === tenantId)
       .filter((c) => !needle ||
         c.name.toLowerCase().includes(needle) ||
-        c.phone.includes(needle.replace(/\D/g, "")))
+        // Busca sem dígito (só nome) não pode casar todo telefone:
+        // includes("") é sempre true (idem LIKE '%%' no PgStore).
+        (digits.length > 0 && c.phone.includes(digits)))
       .sort((a, b) => byName(a.name, b.name))
       .map((c) => this.customerView(c));
   }

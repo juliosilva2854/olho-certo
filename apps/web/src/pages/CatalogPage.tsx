@@ -59,6 +59,9 @@ export function CatalogPage() {
   const [deletingCategory, setDeletingCategory] = useState<Category | null>(null);
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
   const [comboProduct, setComboProduct] = useState<Product | null>(null);
+  // Ativar/desativar em andamento: sem trava, clique duplo manda dois
+  // PATCHes e o segundo desfaz o primeiro.
+  const [togglingId, setTogglingId] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     if (!tenantId) return;
@@ -100,7 +103,8 @@ export function CatalogPage() {
   }, [products, search, categoryFilter, stationFilter]);
 
   async function toggleCategory(category: Category) {
-    if (!tenantId) return;
+    if (!tenantId || togglingId) return;
+    setTogglingId(category.id);
     try {
       const updated = await updateCategory(tenantId, category.id, {
         active: !category.active,
@@ -111,11 +115,14 @@ export function CatalogPage() {
       toast("success", updated.active ? "Categoria ativada." : "Categoria desativada.");
     } catch (err) {
       toast("error", errorMessage(err));
+    } finally {
+      setTogglingId(null);
     }
   }
 
   async function toggleProduct(product: Product) {
-    if (!tenantId) return;
+    if (!tenantId || togglingId) return;
+    setTogglingId(product.id);
     try {
       const updated = await updateProduct(tenantId, product.id, {
         active: !product.active,
@@ -126,6 +133,8 @@ export function CatalogPage() {
       toast("success", updated.active ? "Produto ativado." : "Produto desativado.");
     } catch (err) {
       toast("error", errorMessage(err));
+    } finally {
+      setTogglingId(null);
     }
   }
 
@@ -250,8 +259,8 @@ export function CatalogPage() {
                     <button type="button" className="button button-small button-ghost" onClick={() => setCategoryForm(category)}>
                       <Icon name="edit" size={15} /> Editar
                     </button>
-                    <button type="button" className="button button-small button-ghost" onClick={() => void toggleCategory(category)}>
-                      {category.active ? "Desativar" : "Ativar"}
+                    <button type="button" className="button button-small button-ghost" disabled={togglingId === category.id} onClick={() => void toggleCategory(category)}>
+                      {togglingId === category.id ? "Salvando…" : category.active ? "Desativar" : "Ativar"}
                     </button>
                     <button type="button" className="button button-small button-ghost button-text-danger" onClick={() => setDeletingCategory(category)}>
                       <Icon name="trash" size={15} /> Excluir
@@ -358,8 +367,8 @@ export function CatalogPage() {
                       <button type="button" className="button button-small button-ghost" onClick={() => setProductForm(product)}>
                         <Icon name="edit" size={15} /> Editar
                       </button>
-                      <button type="button" className="button button-small button-ghost" onClick={() => void toggleProduct(product)}>
-                        {product.active ? "Desativar" : "Ativar"}
+                      <button type="button" className="button button-small button-ghost" disabled={togglingId === product.id} onClick={() => void toggleProduct(product)}>
+                        {togglingId === product.id ? "Salvando…" : product.active ? "Desativar" : "Ativar"}
                       </button>
                       <button type="button" className="button button-small button-ghost button-text-danger" onClick={() => setDeletingProduct(product)}>
                         <Icon name="trash" size={15} /> Excluir

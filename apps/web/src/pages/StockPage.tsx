@@ -112,6 +112,7 @@ export function StockPage() {
   const [error, setError] = useState<string | null>(null);
   const [range, setRange] = useState<DashboardRange>("30d");
   const [cmv, setCmv] = useState<StockCmv | null>(null);
+  const [cmvError, setCmvError] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [onlyLow, setOnlyLow] = useState(false);
   const [editing, setEditing] = useState<Ingredient | "new" | null>(null);
@@ -149,8 +150,12 @@ export function StockPage() {
     if (!tenantId || !writable) return;
     try {
       setCmv(await getStockCmv(tenantId, range));
-    } catch {
+      setCmvError(null);
+    } catch (err) {
+      // Sem isto o card mostrava "—" e a aba dizia "sem baixas":
+      // erro de rede parecia período sem movimento.
       setCmv(null);
+      setCmvError(errorMessage(err));
     }
   }, [tenantId, writable, range]);
 
@@ -311,10 +316,21 @@ export function StockPage() {
               {cmv ? formatPrice(cmv.cmvCents) : "—"}
             </span>
             <span className="kpi-hint">
-              {cmv?.cmvPercent !== null && cmv?.cmvPercent !== undefined
-                ? `${formatPercent(cmv.cmvPercent)} da receita`
-                : "sem receita no período para comparar"}
+              {cmvError
+                ? "não deu para carregar o CMV"
+                : cmv?.cmvPercent !== null && cmv?.cmvPercent !== undefined
+                  ? `${formatPercent(cmv.cmvPercent)} da receita`
+                  : "sem receita no período para comparar"}
             </span>
+            {cmvError && (
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => void loadCmv()}
+              >
+                Tentar de novo
+              </button>
+            )}
             <div className="segmented stock-range" role="group" aria-label="Período do CMV">
               {RANGES.map((item) => (
                 <button
@@ -510,7 +526,12 @@ export function StockPage() {
       ) : tab === "recipes" ? (
         <RecipesTab tenantId={tenantId} ingredients={ingredients ?? []} writable={writable} />
       ) : (
-        <MovementsTab movements={movements} cmv={cmv} />
+        <MovementsTab
+          movements={movements}
+          cmv={cmv}
+          cmvError={cmvError}
+          onRetryCmv={() => void loadCmv()}
+        />
       )}
 
       {editing && (
@@ -1223,9 +1244,13 @@ function RecipesTab({
 function MovementsTab({
   movements,
   cmv,
+  cmvError,
+  onRetryCmv,
 }: {
   movements: StockMovement[] | null;
   cmv: StockCmv | null;
+  cmvError: string | null;
+  onRetryCmv: () => void;
 }) {
   if (!movements) return <SkeletonList rows={4} label="Carregando movimentações…" />;
 
@@ -1303,7 +1328,12 @@ function MovementsTab({
         <h2>
           <Icon name="trend" size={19} /> CMV por insumo
         </h2>
-        {!cmv || cmv.byIngredient.length === 0 ? (
+        {cmvError ? (
+          <ErrorState
+            message={`Não deu para carregar o CMV: ${cmvError}`}
+            onRetry={onRetryCmv}
+          />
+        ) : !cmv || cmv.byIngredient.length === 0 ? (
           <p className="muted">
             Sem baixas de estoque no período escolhido. Monte as fichas
             técnicas e venda: o custo de cada insumo aparece aqui.

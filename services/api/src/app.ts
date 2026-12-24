@@ -432,6 +432,23 @@ const transferOrderSchema = z.object({ tableId: uuidSchema });
 const reasonCodeSchema = z.enum(
   ADJUSTMENT_REASON_CODES as
     [AdjustmentReasonCode, ...AdjustmentReasonCode[]]);
+// Data YYYY-MM-DD de verdade (2026-02-30 não passa) e aniversário
+// plausível: vale p/ fechamento, delivery público e fidelidade —
+// antes o fechamento/delivery só conferiam o formato e gravavam
+// aniversário impossível/futuro na conta de fidelidade.
+const dateStrSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/,
+  "Data deve ser YYYY-MM-DD").refine((value) => {
+    const [y, m, d] = value.split("-").map(Number) as
+      [number, number, number];
+    const date = new Date(0);
+    date.setUTCFullYear(y, m - 1, d);
+    return date.getUTCFullYear() === y &&
+      date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
+  }, "Data inválida");
+const birthdaySchema = dateStrSchema.refine((value) => {
+  const year = Number(value.slice(0, 4));
+  return year >= 1900 && year <= new Date().getFullYear();
+}, "Aniversário inválido");
 const closeOrderSchema = z.object({
   discountPercent: percentSchema.nullable().optional(),
   discountCents: moneyCentsSchema.nullable().optional(),
@@ -445,8 +462,7 @@ const closeOrderSchema = z.object({
     .nullable().optional(),
   customerName: z.string().trim().min(1).max(120)
     .nullable().optional(),
-  customerBirthday: z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
-    .nullable().optional(),
+  customerBirthday: birthdaySchema.nullable().optional(),
   couponCode: z.string().trim().min(3).max(40)
     .nullable().optional(),
   redeemPoints: z.number().int().min(0).max(10_000_000).optional(),
@@ -1330,8 +1346,7 @@ const publicDeliveryOrderSchema = z.object({
   redeemPoints: z.number().int().min(0).max(10_000_000).optional(),
   loyaltyCode: z.string().trim().min(4).max(20)
     .nullable().optional(),
-  birthday: z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
-    .nullable().optional(),
+  birthday: birthdaySchema.nullable().optional(),
   fulfillment: z.enum(["delivery", "pickup"]).optional(),
   address: addressSchema.optional(),
   paymentMethod: paymentMethodSchema.optional(),
@@ -1445,14 +1460,6 @@ const listStockMovementsQuerySchema = z.object({
   to: z.string().trim().max(40).optional(),
 });
 
-const dateStrSchema = z.string().regex(/^\d{4}-\d{2}-\d{2}$/,
-  "Data deve ser YYYY-MM-DD").refine((value) => {
-    const [y, m, d] = value.split("-").map(Number) as
-      [number, number, number];
-    const date = new Date(Date.UTC(y, m - 1, d));
-    return date.getUTCFullYear() === y &&
-      date.getUTCMonth() === m - 1 && date.getUTCDate() === d;
-  }, "Data inválida");
 const financialCategorySchema = z.string().trim().min(1).max(80);
 const createFinancialEntrySchema = z.object({
   type: z.enum(["receita", "despesa"]),
@@ -1611,10 +1618,6 @@ const availabilityQuerySchema = z.object({
 // com senha completa. Aplicar (preview/benefício na comanda):
 // owner/manager/cashier/waiter. Cozinha sem acesso (403). Saldo só
 // com telefone + código de acesso (link público) — nunca só telefone.
-const birthdaySchema = dateStrSchema.refine((value) => {
-  const year = Number(value.slice(0, 4));
-  return year >= 1900 && year <= new Date().getFullYear();
-}, "Aniversário inválido");
 const couponCodeSchema = z.string().trim().min(3).max(40)
   .regex(/^[A-Za-z0-9][A-Za-z0-9_-]*$/,
     "Código do cupom só pode ter letras, números, hífen e underline");
@@ -2151,11 +2154,37 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
       const rawBody = typeof body === "string" ? body : "";
       (req as FastifyRequest & { rawBody?: string }).rawBody = rawBody;
       if (!rawBody.trim()) return done(null, {});
+      let parsed: unknown;
       try {
-        done(null, JSON.parse(rawBody));
+        parsed = JSON.parse(rawBody);
       } catch {
-        done(badRequest("JSON inválido"), undefined);
+        return done(badRequest("JSON inválido"), undefined);
       }
+      // Byte NUL em qualquer texto do corpo: o Postgres recusa
+      // (22021, viraria 500) e nenhum campo legítimo o usa. Recusa
+      // aqui, igual p/ MemoryStore e PgStore, em vez de gravar na
+      // memória e explodir só em produção.
+      const stack: unknown[] = [parsed];
+      while (stack.length > 0) {
+        const value = stack.pop();
+        if (typeof value === "string") {
+          if (value.includes("\u0000"))
+            return done(badRequest(
+              "Dados inválidos: caractere de controle não permitido"),
+              undefined);
+        } else if (Array.isArray(value)) {
+          stack.push(...value);
+        } else if (value !== null && typeof value === "object") {
+          for (const [key, entry] of Object.entries(value)) {
+            if (key.includes("\u0000"))
+              return done(badRequest(
+                "Dados inválidos: caractere de controle não permitido"),
+                undefined);
+            stack.push(entry);
+          }
+        }
+      }
+      done(null, parsed);
     },
   );
 
@@ -2185,6 +2214,16 @@ export function buildApp(store: Store, config: AppConfig): FastifyInstance {
         "produção; conecte um provedor real para receber");
   }
   app.addHook("onRequest", async (req, reply) => {
+    // %00 na URL (path/query): idem corpo — NUL não é id, token nem
+    // busca legítima, e no Postgres viraria erro 22021/500.
+    if (/%00/i.test(req.url ?? ""))
+      return reply.status(400).send({
+        error: {
+          code: "bad_request",
+          message: "Dados inválidos: caractere de controle " +
+            "não permitido",
+        },
+      });
     // Headers de segurança em toda resposta (API JSON/DANFE/CSV):
     // sem sniffing de conteúdo, sem embutir em iframe de terceiros,
     // sem vazar URL (com token público) no Referer e sem cache de

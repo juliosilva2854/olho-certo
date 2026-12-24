@@ -56,6 +56,33 @@ export class ApiError extends Error {
   }
 }
 
+// A API nomeia o campo inválido pelo nome interno (priceCents,
+// categoryId...). Na tela, o rótulo em português ajuda a achar o
+// campo; caminho desconhecido fica como veio.
+const FIELD_LABELS: Record<string, string> = {
+  name: "nome", email: "e-mail", password: "senha", phone: "telefone",
+  priceCents: "preço", amountCents: "valor", categoryId: "categoria",
+  productId: "produto", tableId: "mesa", areaId: "área",
+  station: "praça", quantity: "quantidade", partySize: "pessoas",
+  reservedAt: "data/hora da reserva", discountValue: "valor do desconto",
+  code: "código", role: "papel", status: "status", type: "tipo",
+  description: "descrição", label: "rótulo", seats: "lugares",
+  sortOrder: "ordem", openingFloatCents: "fundo de caixa",
+  countedCents: "valor contado", tenantName: "nome do estabelecimento",
+  tenantSlug: "endereço do estabelecimento", customerName: "nome do cliente",
+  customerPhone: "telefone do cliente", minStock: "estoque mínimo",
+  unitCostCents: "custo unitário", dueDate: "vencimento",
+  paidAt: "data do pagamento", days: "dias", points: "pontos",
+  reason: "motivo", address: "endereço", neighborhood: "bairro",
+  street: "rua", number: "número", slug: "identificador",
+  graceDays: "dias de tolerância", trialEndsAt: "fim do teste",
+};
+
+function fieldLabel(path: string): string {
+  const last = path.split(".").filter((part) => !/^\d+$/.test(part)).pop();
+  return (last && FIELD_LABELS[last]) || path;
+}
+
 /** Mensagem amigável de qualquer erro (API, rede ou inesperado). */
 export function errorMessage(err: unknown): string {
   if (err instanceof ApiError) {
@@ -67,9 +94,10 @@ export function errorMessage(err: unknown): string {
       const details = err.details as unknown as
         | Array<{ path?: string; message?: string }> | undefined;
       const first = Array.isArray(details) ? details[0] : undefined;
-      if (first?.message && !err.message.includes(first.message))
-        return `Dados inválidos: ${first.path ? `${first.path} — ` : ""}` +
-          first.message;
+      if (first?.message) {
+        const label = first.path ? `${fieldLabel(first.path)} — ` : "";
+        return `Dados inválidos: ${label}${first.message}`;
+      }
     }
     return err.message;
   }

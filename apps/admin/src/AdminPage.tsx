@@ -48,7 +48,8 @@ export function AdminPage() {
   const [tab, setTab] = useState<Tab>("overview");
   const [overview, setOverview] = useState<PlatformOverview | null>(null);
   const [overviewError, setOverviewError] = useState<string | null>(null);
-  const [plans, setPlans] = useState<PlatformPlan[]>([]);
+  const [plans, setPlans] = useState<PlatformPlan[] | null>(null);
+  const [plansError, setPlansError] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [evaluating, setEvaluating] = useState(false);
 
@@ -63,8 +64,11 @@ export function AdminPage() {
   const loadPlans = useCallback(async () => {
     try {
       setPlans(await listPlatformPlans());
-    } catch {
-      // A aba Planos mostra o próprio erro ao carregar de novo.
+      setPlansError(null);
+    } catch (err) {
+      // Sem guardar o erro, a aba Planos ficava no skeleton
+      // "Carregando planos…" para sempre.
+      setPlansError(errorMessage(err));
     }
   }, []);
 
@@ -149,17 +153,22 @@ export function AdminPage() {
         />
       )}
       {tab === "clients" && (
-        <ClientsTab plans={plans} onOpenTenant={setSelectedId} />
+        <ClientsTab plans={plans ?? []} onOpenTenant={setSelectedId} />
       )}
       {tab === "plans" && (
-        <PlansTab plans={plans} onChanged={() => void loadPlans()} />
+        <PlansTab
+          plans={plans}
+          error={plansError}
+          onRetry={() => void loadPlans()}
+          onChanged={() => void loadPlans()}
+        />
       )}
       {tab === "audit" && <AuditTab />}
 
       {selectedId && (
         <TenantDetailModal
           tenantId={selectedId}
-          plans={plans}
+          plans={plans ?? []}
           onClose={() => setSelectedId(null)}
           onChanged={() => void loadOverview()}
         />
@@ -1085,9 +1094,11 @@ function TenantDetailModal({
 }
 
 function PlansTab({
-  plans, onChanged,
+  plans, error, onRetry, onChanged,
 }: {
-  plans: PlatformPlan[];
+  plans: PlatformPlan[] | null;
+  error: string | null;
+  onRetry: () => void;
   onChanged: () => void;
 }) {
   const [editing, setEditing] = useState<PlatformPlan | "new" | null>(null);
@@ -1108,8 +1119,19 @@ function PlansTab({
         plano. Limites e recursos valem na hora para quem assina;
         editar o preço não recobra faturas já geradas.
       </p>
-      {plans.length === 0 ? (
+      {error && !plans ? (
+        <ErrorState
+          message={`Não deu para carregar os planos: ${error}`}
+          onRetry={onRetry}
+        />
+      ) : !plans ? (
         <SkeletonList rows={3} label="Carregando planos…" />
+      ) : plans.length === 0 ? (
+        <EmptyState
+          icon="box"
+          title="Nenhum plano cadastrado"
+          message="Crie o primeiro plano para poder atribuir aos estabelecimentos."
+        />
       ) : (
         <div className="platform-plans">
           {plans.map((plan) => (

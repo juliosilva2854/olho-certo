@@ -142,6 +142,9 @@ function Carregar-Env {
     param([string]$Caminho)
     if (-not (Test-Path $Caminho)) { return }
     # Lista fechada: so as variaveis que a API conhece entram no processo.
+    # Mantenha em sincronia com services/api/src/config.ts (+ LOG_LEVEL
+    # em app.ts): variavel fora da lista e ignorada em silencio, pois a
+    # API nao le o .env sozinha - quem carrega e este iniciador.
     # Sem isso, um .env adulterado (ex.: vindo num ZIP) podia definir
     # PATH, NODE_OPTIONS, ComSpec etc. e sequestrar os comandos que este
     # iniciador roda em seguida (git, npm, docker, node).
@@ -150,7 +153,12 @@ function Carregar-Env {
         "CORS_ORIGINS", "ALLOW_MEMORY_STORE", "PIX_WEBHOOK_SECRET",
         "DELIVERY_WEBHOOK_SECRET", "BILLING_WEBHOOK_SECRET",
         "PLATFORM_ADMIN_EMAILS", "PUBLIC_BASE_URL", "APP_BASE_URL",
-        "ALERT_SCAN_SECONDS", "BILLING_SCAN_SECONDS")
+        "ALERT_SCAN_SECONDS", "BILLING_SCAN_SECONDS",
+        "GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET",
+        "GOOGLE_REDIRECT_URI", "GOOGLE_ALLOWED_RETURN_ORIGINS",
+        "TOTP_ENCRYPTION_KEY", "RETENTION_SCAN_SECONDS",
+        "OCCUPANCY_RETENTION_DAYS", "RESOLVED_ALERT_RETENTION_DAYS",
+        "AUDIT_RETENTION_DAYS", "TRUST_PROXY", "LOG_LEVEL")
     foreach ($linha in (Get-Content $Caminho)) {
         if ($linha -match '^\s*([^#=\s]+)\s*=(.*)$') {
             $nome = $matches[1].Trim()

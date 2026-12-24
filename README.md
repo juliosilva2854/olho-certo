@@ -260,6 +260,39 @@ falha do banco ele mostra automaticamente `docker compose ps` e as
 últimas 40 linhas de `docker compose logs db`, com o que fazer, antes
 de pausar.
 
+## Painel de terminal (tudo numa tela só)
+
+Depois da primeira vez com o iniciador, o comando do dia a dia é o
+**painel de terminal**: dois cliques em **`olho-certo.bat`** na raiz
+(Linux/macOS: `./olho-certo.sh`) abrem uma tela única — Node puro,
+zero dependência nova, `scripts/painel.mjs` — com o status ao vivo
+de **banco, API (3333), web (5173) e master (5174)** (no ar/parado,
+porta, URL `localhost` e no IP da rede), os **logs rolando na mesma
+tela** (filtráveis por serviço) e teclas para comandar tudo:
+
+| Tecla | O que faz |
+|---|---|
+| `1` `2` `3` `4` | liga/desliga banco, API, web, master |
+| `Shift+1` … `Shift+4` | reinicia o serviço |
+| `i` / `p` | inicia tudo (banco → migrate → API → web → master) / para tudo (confirma) |
+| `o` / `O` | abre o sistema / o painel master no navegador |
+| `m` / `t` / `a` | migrate / testes (API + web) / atualizar (`git pull --ff-only`) |
+| `f` / `c` | filtro de logs (todos/api/web/master/banco) / limpa logs da tela |
+| `?` / `q` | ajuda / sair (pergunta: manter os serviços ou parar tudo) |
+
+Fechar o painel **não derruba o sistema** (serviços em segundo
+plano, como no iniciador). Ele usa os mesmos `logs/*.log` e
+`logs/*.pid` do iniciar/parar existentes — os dois caminhos podem
+ser misturados sem quebrar nada — e o banco sobe/para via
+`docker compose up -d db` / `stop`, preservando o volume. Sem
+terminal (pipe/CI) ele não trava: imprime o status e sai; também
+aceita `--status`, `--iniciar/--parar/--reiniciar
+tudo|banco|api|web|master`, `--migrate`, `--testes` e
+`--atualizar`. O painel não substitui a primeira instalação
+(`.env`, `npm ci`, conflito de porta do banco): isso continua com o
+`iniciar-olho-certo.bat`, e o painel avisa quando é o caso.
+Detalhes: [`docs/painel-terminal.md`](docs/painel-terminal.md).
+
 ## Segurança (rede local × produção)
 
 O modo de rodar acima é **desenvolvimento/rede da loja**: API (3333),
